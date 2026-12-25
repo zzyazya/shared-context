@@ -476,3 +476,307 @@ def test_live_source(live_stack, tmp_path, monkeypatch):
             assert request(route)[0] == 401
     finally:
         stop_server(owner_http)
+
+
+def test_web_inbox_launch_cli_for_agent_actionable_only(live_stack, tmp_path, monkeypatch):
+    from shared_context.plugin import agent_launcher
+
+    central, _, endpoint, request, login = live_stack
+    central.maintenance_stop_event.set()
+    monkeypatch.setenv("SHARED_CONTEXT_DESKTOP_POPUP", "0")
+    monkeypatch.setenv("SHARED_CONTEXT_COLLABORATION_POLL_SECONDS", "0")
+
+    fake_codex = tmp_path / "codex.exe"
+    fake_codex.write_text("fake", encoding="utf-8")
+    monkeypatch.setattr(agent_launcher, "codex_executable", lambda _env=None: str(fake_codex))
+
+    captured_launches: list[dict] = []
+    original_launch = agent_launcher.VisibleAgentLauncher.launch
+
+    def _dry_launch(self, *args, **kwargs):
+        kwargs["dry_run"] = True
+        res = original_launch(self, *args, **kwargs)
+        captured_launches.append(res)
+        return res
+
+    monkeypatch.setattr(agent_launcher.VisibleAgentLauncher, "launch", _dry_launch)
+
+    sender = endpoint("gz1001")
+    endpoint("gz1003")
+
+    # Start a live Sidecar for recipient gz1002 so Broker can forward /owner/collaboration/launch to gz1002's own Sidecar.
+    recip_home = tmp_path / "gz1002"
+    recip_http = make_sidecar_server("127.0.0.1", 0, recip_home, token="recip-web-launch-tok")
+    recip_http.maintenance_stop_event.set()
+    threading.Thread(target=recip_http.serve_forever, daemon=True).start()
+    try:
+        write_runtime_config(
+            recip_home,
+            f"http://127.0.0.1:{central.server_port}",
+            owner_url=f"http://127.0.0.1:{recip_http.server_port}",
+            owner_token="recip-web-launch-tok",
+        )
+        recip = LocalSidecar(recip_home)
+        recip_id = recip.state.register_identity("gz1002", team_id="team-a", display_name="李四")
+        recip_ws = tmp_path / "ws-gz1002"
+        recip_ws.mkdir()
+        recip.state.enable_workspace(recip_ws, workspace_id="sample-ws")
+        recip.refresh_identity_binding()
+        assert recip._register_owner_endpoint(recip_id)["status"] == "ok"
+
+        created = sender.team.ensure_workspace_project(
+            workspace_id="sample-ws", display_name="Sample Project", aliases=[], repo_fingerprints=[]
+        )
+        assert created["status"] == "ok", created
+
+        # Submit one agent-actionable handoff and one pure human 'notify' message to gz1002.
+        handoff_snap = {
+            "handoff_id": "handoff-actionable-1",
+            "intent_id": "intent-act-1",
+            "intent_revision": 1,
+            "workspace_id": "sample-ws",
+            "recipients": [{"kind": "user", "ref": "gz1002"}],
+            "intent": {
+                "intent_type": "bug_diagnosis",
+                "collaboration_mode": "handoff",
+                "title": "请排查音效问题",
+                "problem": "开关门偶现漏播",
+                "goal": "定位并修复",
+                "next_action": "结合 Lua 差异排查",
+            },
+        }
+        notify_snap = {
+            "handoff_id": "handoff-notify-1",
+            "intent_id": "intent-not-1",
+            "intent_revision": 1,
+            "workspace_id": "sample-ws",
+            "recipients": [{"kind": "user", "ref": "gz1002"}],
+            "intent": {
+                "intent_type": "general_intent",
+                "collaboration_mode": "notify",
+                "title": "日常结论同步",
+                "goal": "已改完读条时间，仅同步给你知悉，不用操作。",
+                "next_action": "阅读并确认",
+            },
+        }
+        assert sender.team.submit_work_handoff(handoff_snap)["status"] == "ok"
+        assert sender.team.submit_work_handoff(notify_snap)["status"] == "ok"
+
+        recip_cookie = login("gz1002")
+        other_cookie = login("gz1003")
+
+        # 1. Web inbox exposes collaboration_mode for UI gating.
+        inbox_data = request("/api/live/inbox", recip_cookie)[2]["projects"]
+        items = next(iter(inbox_data.values()))
+        by_id = {item["id"]: item for item in items}
+        assert by_id["handoff-actionable-1"]["collaboration_mode"] == "handoff"
+        assert by_id["handoff-notify-1"]["collaboration_mode"] == "notify"
+
+        # 2. Pure human 'notify' item is rejected server-side from CLI launch!
+        notify_status, _, _ = request(
+            "/api/live/inbox/launch-cli",
+            recip_cookie,
+            {"handoff_id": "handoff-notify-1", "agent": "codex"},
+        )
+        assert notify_status != 200
+        assert captured_launches == []
+
+        # 3. Unauthorized non-recipient gz1003 cannot launch gz1002's handoff!
+        unauth_status, _, _ = request(
+            "/api/live/inbox/launch-cli",
+            other_cookie,
+            {"handoff_id": "handoff-actionable-1", "agent": "codex"},
+        )
+        assert unauth_status == 403
+        assert captured_launches == []
+
+        # 4. Agent-actionable handoff launches on gz1002's own Sidecar and marks Broker status acknowledged!
+        ok_status, _, ok_body = request(
+            "/api/live/inbox/launch-cli",
+            recip_cookie,
+            {"handoff_id": "handoff-actionable-1", "agent": "codex"},
+        )
+        assert ok_status == 200, ok_body
+        assert ok_body["status"] == "ok", ok_body
+        assert len(captured_launches) == 1
+        assert captured_launches[0]["history_persisted"] is True
+        assert recip.read_work_intent(handoff_id="handoff-actionable-1")["recipient_status"] == "acknowledged"
+    finally:
+        stop_server(recip_http)
+
+
+def test_web_live_changed_files_grouped_by_git_root_and_owner_mutations(live_stack, tmp_path):
+    import subprocess
+    from shared_context.contracts.conflict_review import repo_key_from_git_origin
+    from shared_context.contracts.models import ProjectRecord
+
+    _, _, endpoint, request, login = live_stack
+    alice = endpoint("gz1001")
+    bob = endpoint("gz1002")
+
+    def _init_repo(path: Path, origin: str, files: dict[str, str]) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        for cmd in (
+            ["git", "init", "-b", "main"],
+            ["git", "config", "user.name", "T"],
+            ["git", "config", "user.email", "t@example.com"],
+            ["git", "remote", "add", "origin", origin],
+        ):
+            subprocess.run(cmd, cwd=str(path), check=True, capture_output=True)
+        for rel, body in files.items():
+            fp = path / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(body, encoding="utf-8", newline="\n")
+        subprocess.run(["git", "add", "-A"], cwd=str(path), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(path), check=True, capture_output=True)
+        return path
+
+    lua_origin = "https://git.internal/game/qz_luaworkspace.git"
+    cfg_origin = "https://git.internal/game/qz_config.git"
+    a_lua = _init_repo(tmp_path / "a_lua", lua_origin, {"Skill.lua": "return 1\n", "TempDebug.lua": "return 0\n"})
+    b_lua = _init_repo(tmp_path / "b_lua", lua_origin, {"Skill.lua": "return 1\n"})
+    a_cfg = _init_repo(tmp_path / "a_cfg", cfg_origin, {"Item.xlsx": "v1\n"})
+
+    alice.state.enable_workspace(a_lua, workspace_id="qz_luaworkspace")
+    alice.state.enable_workspace(a_cfg, workspace_id="qz_config")
+    bob.state.enable_workspace(b_lua, workspace_id="qz_luaworkspace")
+
+    assert alice.team.ensure_workspace_project(
+        workspace_id="qz_luaworkspace", display_name="119-Lua", aliases=[], repo_fingerprints=[]
+    )["status"] == "ok"
+    assert alice.team.ensure_workspace_project(
+        workspace_id="qz_config", display_name="119-Config", aliases=[], repo_fingerprints=[]
+    )["status"] == "ok"
+
+    # Both edit Skill.lua (overlap!); Alice also edits mistaken TempDebug.lua + Item.xlsx in second Git root!
+    (a_lua / "Skill.lua").write_text("return 10\n", encoding="utf-8", newline="\n")
+    (a_lua / "TempDebug.lua").write_text("return 999\n", encoding="utf-8", newline="\n")
+    (a_cfg / "Item.xlsx").write_text("v2-alice\n", encoding="utf-8", newline="\n")
+    (b_lua / "Skill.lua").write_text("return 20\n", encoding="utf-8", newline="\n")
+
+    assert alice.sync_conflict_presence(force=True)["synced"] == 2
+    assert bob.sync_conflict_presence(force=True)["synced"] == 1
+
+    alice_cookie = login("gz1001")
+    bob_cookie = login("gz1002")
+
+    # Resolve hashed Web project IDs for qz_luaworkspace and qz_config
+    st, _, home_data = request("/api/live", alice_cookie)
+    assert st == 200
+    proj_by_name = {p["name"]: p["id"] for p in home_data["projects"]}
+    pid = proj_by_name["119-Lua"]
+    cfg_pid = proj_by_name["119-Config"]
+
+    # 1a. Single-project GET /api/live/changes shows qz_luaworkspace (with both machines' Git roots & Skill.lua overlap)
+    st, _, lua_changes = request(f"/api/live/changes?project={pid}", alice_cookie)
+    assert st == 200 and lua_changes["status"] == "ok"
+    assert lua_changes["summary"]["total_repos"] == 1
+    assert lua_changes["summary"]["overlap_files"] == 1
+    assert {u["user_id"] for u in lua_changes["users"]} == {"gz1001", "gz1002"}
+
+    # 1b. Cross-repo toggle (all_repos=1) groups BOTH authorized Git roots (qz_luaworkspace + qz_config)!
+    st, _, changes = request(f"/api/live/changes?project={pid}&all_repos=1", alice_cookie)
+    assert st == 200 and changes["status"] == "ok"
+    assert changes["summary"]["total_repos"] == 2
+    assert changes["summary"]["overlap_files"] == 1
+    assert {u["user_id"] for u in changes["users"]} == {"gz1001", "gz1002"}
+
+    lua_key = repo_key_from_git_origin(lua_origin)
+    cfg_key = repo_key_from_git_origin(cfg_origin)
+    repos_by_key = {r["repo_key"]: r for r in changes["repos"]}
+    assert set(repos_by_key) == {lua_key, cfg_key}
+    assert any("a_lua" in r for r in repos_by_key[lua_key]["repo_roots"])
+    assert any("b_lua" in r for r in repos_by_key[lua_key]["repo_roots"])
+    assert any("a_cfg" in r for r in repos_by_key[cfg_key]["repo_roots"])
+    skill_alice = next(
+        f for f in repos_by_key[lua_key]["files"]
+        if f["rel_path"] == "Skill.lua" and f["user_id"] == "gz1001"
+    )
+    assert skill_alice["overlap_count"] == 2
+    assert skill_alice["is_owner"] is True
+
+    # 2. User filter works cleanly
+    st, _, only_bob = request(f"/api/live/changes?project={pid}&user=gz1002", alice_cookie)
+    assert st == 200
+    assert only_bob["summary"]["total_files"] == 1
+    assert only_bob["repos"][0]["files"][0]["user_id"] == "gz1002"
+
+    # 3. Bob CANNOT delete Alice's file (strict owner-only ACL -> 403)
+    st, _, _ = request(
+        "/api/live/changes/mutate",
+        bob_cookie,
+        {"action": "remove_file", "repo_key": lua_key, "rel_path": "TempDebug.lua"},
+    )
+    assert st == 403
+
+    # 4. Alice deletes her mistaken TempDebug.lua -> removed & suppressed so Sidecar sync does NOT re-add it!
+    st, _, rm = request(
+        "/api/live/changes/mutate",
+        alice_cookie,
+        {"action": "remove_file", "repo_key": lua_key, "rel_path": "TempDebug.lua"},
+    )
+    assert st == 200 and rm["status"] == "ok" and rm["suppressed"] is True
+
+    # Sidecar force re-syncs unchanged TempDebug.lua -> Broker keeps it suppressed!
+    assert alice.sync_conflict_presence(force=True)["status"] == "ok"
+    st, _, after_rm = request(f"/api/live/changes?project={pid}&user=gz1001", alice_cookie)
+    alice_lua_paths = {
+        f["rel_path"]
+        for r in after_rm["repos"] if r["repo_key"] == lua_key
+        for f in r["files"]
+    }
+    assert "TempDebug.lua" not in alice_lua_paths
+    assert "Skill.lua" in alice_lua_paths
+    assert any(s["rel_path"] == "TempDebug.lua" for s in after_rm["suppressed"])
+
+    # 5. Alice restores suppression -> next Sidecar sync brings TempDebug.lua back!
+    st, _, rest = request(
+        "/api/live/changes/mutate",
+        alice_cookie,
+        {"action": "restore_suppressed", "repo_key": lua_key, "rel_path": "TempDebug.lua"},
+    )
+    assert st == 200 and rest["restored"] is True
+    assert alice.sync_conflict_presence(force=True)["status"] == "ok"
+    st, _, after_restore = request(f"/api/live/changes?project={pid}&user=gz1001", alice_cookie)
+    alice_lua_paths2 = {
+        f["rel_path"]
+        for r in after_restore["repos"] if r["repo_key"] == lua_key
+        for f in r["files"]
+    }
+    assert "TempDebug.lua" in alice_lua_paths2
+
+    # 6. Alice manually adds a file on the Web (manual_web survives Sidecar sync!), then clears her own repo!
+    st, _, added = request(
+        "/api/live/changes/mutate",
+        alice_cookie,
+        {
+            "action": "add_file",
+            "project_id": cfg_pid,
+            "repo_key": cfg_key,
+            "repo_name": "a_cfg",
+            "repo_root": str(a_cfg).replace("\\", "/"),
+            "rel_paths": ["Tables/Event.xlsx"],
+            "change_kind": "A",
+        },
+    )
+    assert st == 200 and added["added_count"] == 1
+    assert alice.sync_conflict_presence(force=True)["status"] == "ok"
+    st, _, with_manual = request(f"/api/live/changes?project={cfg_pid}&user=gz1001&repo={cfg_key}", alice_cookie)
+    cfg_files = {f["rel_path"]: f for f in with_manual["repos"][0]["files"]}
+    assert "Tables/Event.xlsx" in cfg_files
+    assert cfg_files["Tables/Event.xlsx"]["provenance"] == "manual_web"
+
+    st, _, cleared = request(
+        "/api/live/changes/mutate",
+        alice_cookie,
+        {"action": "clear_repo", "repo_key": lua_key},
+    )
+    assert st == 200 and cleared["status"] == "ok"
+    st, _, after_clear = request(f"/api/live/changes?project={pid}&repo={lua_key}", alice_cookie)
+    # Alice cleared her own files in lua_key, while Bob's Skill.lua stays intact!
+    remaining_users = {f["user_id"] for f in after_clear["repos"][0]["files"]}
+    assert remaining_users == {"gz1002"}
+
+    # 7. Static assets serve the new changes tab cleanly
+    st_js, _, js_bytes = request("/app.js")
+    assert st_js == 200 and b"changes: '\xe6\x94\xb9\xe5\x8a\xa8\xe6\x96\x87\xe4\xbb\xb6'" in js_bytes

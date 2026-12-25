@@ -268,22 +268,70 @@ class CollaborationLocalStore:
             return [item for item in items if item.get("status") == "pending"]
         return items
 
+    def mark_notifications_handled(
+        self,
+        event_keys: list[str],
+        *,
+        status: str = "handled",
+    ) -> list[str]:
+        clean_keys = {str(k or "").strip() for k in event_keys if str(k or "").strip()}
+        if not clean_keys:
+            return []
+        updated: list[str] = []
+        with self._lock():
+            data = _read_json_dict(self.notification_queue_path, {"items": []})
+            items = [item for item in data.get("items", []) if isinstance(item, dict)]
+            ts = now_iso()
+            for item in items:
+                ek = str(item.get("event_key") or "").strip()
+                if ek in clean_keys:
+                    item["status"] = status
+                    item["handled_at"] = ts
+                    updated.append(ek)
+            if updated:
+                _atomic_write_json(self.notification_queue_path, {"items": items})
+        return updated
+
     def mark_notification_handled(self, event_key: str, *, status: str = "handled") -> bool:
         clean_key = str(event_key or "").strip()
         if not clean_key:
             return False
-        changed = False
+        return bool(self.mark_notifications_handled([clean_key], status=status))
+
+    def mark_handoff_notifications_handled(
+        self,
+        handoff_id: str,
+        *,
+        status: str = "handled",
+        include_previews: bool = True,
+    ) -> list[str]:
+        clean_hid = str(handoff_id or "").strip()
+        if not clean_hid:
+            return []
+        target_handoff_key = f"handoff:{clean_hid}"
+        updated: list[str] = []
         with self._lock():
             data = _read_json_dict(self.notification_queue_path, {"items": []})
             items = [item for item in data.get("items", []) if isinstance(item, dict)]
+            ts = now_iso()
             for item in items:
-                if item.get("event_key") == clean_key:
+                if item.get("status") != "pending":
+                    continue
+                ek = str(item.get("event_key") or "").strip()
+                notif = item.get("notification") if isinstance(item.get("notification"), dict) else {}
+                is_handoff = ek == target_handoff_key
+                is_preview = (
+                    include_previews
+                    and str(notif.get("event_type") or "") == "reply_preview"
+                    and str(notif.get("handoff_id") or "").strip() == clean_hid
+                )
+                if is_handoff or is_preview:
                     item["status"] = status
-                    item["handled_at"] = now_iso()
-                    changed = True
-            if changed:
+                    item["handled_at"] = ts
+                    updated.append(ek)
+            if updated:
                 _atomic_write_json(self.notification_queue_path, {"items": items})
-        return changed
+        return updated
 
     # ------------------------------------------------------------------
     # Pending Hook Injections (for Antigravity PreInvocation / Codex etc.)
@@ -370,6 +418,23 @@ class CollaborationLocalStore:
                     changed = True
             if changed:
                 _atomic_write_json(self.pending_injections_path, {"items": items})
+                claimed_reply_keys = {
+                    f"reply:{str(c.get('reply_id') or '').strip()}"
+                    for c in claimed
+                    if str(c.get("reply_id") or "").strip()
+                }
+                if claimed_reply_keys:
+                    q_data = _read_json_dict(self.notification_queue_path, {"items": []})
+                    q_items = [q for q in q_data.get("items", []) if isinstance(q, dict)]
+                    q_changed = False
+                    ts = now_iso()
+                    for q_item in q_items:
+                        if q_item.get("status") == "pending" and q_item.get("event_key") in claimed_reply_keys:
+                            q_item["status"] = "hook_injected"
+                            q_item["handled_at"] = ts
+                            q_changed = True
+                    if q_changed:
+                        _atomic_write_json(self.notification_queue_path, {"items": q_items})
         return claimed
 
     def peek_session_injections(

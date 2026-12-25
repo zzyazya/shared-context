@@ -67,6 +67,8 @@ def post(config, route, payload, *, session="", device=None, binary=False):
                 "web_design_curation_forbidden",
                 "web_method_owner_required",
                 "work_handoff_recipient_not_found",
+                "conflict_file_owner_required",
+                "web_conflict_project_forbidden",
                 "web_read_only",
             }:
                 raise Forbidden("当前账号无权执行此操作")

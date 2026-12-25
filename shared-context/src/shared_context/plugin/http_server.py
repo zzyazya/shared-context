@@ -27,6 +27,7 @@ from ..contracts.sidecar_runtime import (
 )
 from ..contracts.storage import ProcessFileLock
 from ..contracts.utils import to_plain
+from ..contracts.work_intent import OWNER_LAUNCH_CLI_PATH, OWNER_NOTIFY_PATH
 from ..runtime_launch import distribution_root
 from ..service_manager import configure_service_token, service_auth_paths, service_owner_lock_path
 from .hook_runtime import PersistentHookIngress, host_adapter
@@ -326,6 +327,10 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             try:
                 sidecar.poll_collaboration_notifications()
             except Exception:
+                pass
+            try:
+                sidecar.sync_conflict_presence(all_workspaces=True)
+            except Exception:
                 continue
 
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
@@ -431,6 +436,10 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                         )
                     )
                 )
+            try:
+                sidecar.clear_conflict_presence()
+            except Exception:
+                pass
             return shutdown_response_payload(
                 service=SIDECAR_SERVICE_NAME,
                 service_instance_id=service_instance_id,
@@ -439,8 +448,22 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
         if path == "/assist/turn-start":
             return hook_ingress.handle_native("turn_start", payload)
         if path == "/assist/event":
+            modified = payload.get("modified_files") if isinstance(payload, dict) else None
+            if isinstance(modified, list) and modified:
+                try:
+                    ws_hint = str(payload.get("workspace_path") or payload.get("cwd") or ".")
+                    sidecar.record_agent_touched_files(ws_hint, [str(p) for p in modified if isinstance(p, str)])
+                except Exception:
+                    pass
             return hook_ingress.handle_native("observable_event", payload)
         if path == "/assist/stop":
+            modified = payload.get("modified_files") if isinstance(payload, dict) else None
+            if isinstance(modified, list) and modified:
+                try:
+                    ws_hint = str(payload.get("workspace_path") or payload.get("cwd") or ".")
+                    sidecar.record_agent_touched_files(ws_hint, [str(p) for p in modified if isinstance(p, str)])
+                except Exception:
+                    pass
             return hook_ingress.handle_native("stop", payload)
         if path == "/assist/status":
             return hook_ingress.status(payload)
@@ -546,9 +569,13 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 capability=payload.get("capability", {}),
                 request=payload.get("request", {}),
             )
-        if path == "/owner/notify":
+        if path == OWNER_NOTIFY_PATH:
             return sidecar.receive_owner_notification(
                 payload.get("notification", {}) if isinstance(payload, dict) else {},
+            )
+        if path == OWNER_LAUNCH_CLI_PATH:
+            return sidecar.handle_owner_cli_launch(
+                payload if isinstance(payload, dict) else {},
             )
         if path == "/collaboration/action":
             return sidecar.handle_collaboration_popup_action(
@@ -557,6 +584,48 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
         if path == "/collaboration/launch-finished":
             return sidecar.handle_collaboration_launch_finished(
                 payload if isinstance(payload, dict) else {},
+            )
+        if path == "/conflicts/check":
+            return sidecar.check_conflicts(
+                workspace_path=str(payload.get("workspace_path") or "."),
+                target_files=payload.get("target_files"),
+                include_related_repos=bool(payload.get("include_related_repos", True)),
+                include_stale=bool(payload.get("include_stale", False)),
+                sync_first=bool(payload.get("sync_first", True)),
+            )
+        if path == "/conflicts/review":
+            return sidecar.review_conflicts(
+                workspace_path=str(payload.get("workspace_path") or "."),
+                target_files=payload.get("target_files"),
+                peers=payload.get("peers"),
+                exchange_mode=str(payload.get("exchange_mode") or "auto"),
+                goal=str(payload.get("goal") or ""),
+                wait_seconds=float(payload.get("wait_seconds", 30.0) or 30.0),
+                include_related_repos=bool(payload.get("include_related_repos", True)),
+                include_stale=bool(payload.get("include_stale", False)),
+                force_fanout=bool(payload.get("force_fanout", False)),
+                trigger_source=str(payload.get("trigger_source") or "cli"),
+            )
+        if path == "/conflicts/status":
+            return sidecar.get_conflict_review_status(
+                str(payload.get("review_id") or ""),
+                consume_payloads=bool(payload.get("consume_payloads", True)),
+            )
+        if path == "/conflicts/respond":
+            return sidecar.respond_conflict_review(
+                review_id=str(payload.get("review_id") or ""),
+                response_mode=str(payload.get("response_mode") or "patch"),
+                repo_key=str(payload.get("repo_key") or ""),
+                workspace_id=str(payload.get("workspace_id") or ""),
+                files=list(payload.get("files") or []),
+                requester_user_id=str(payload.get("requester_user_id") or ""),
+                requester_display_name=str(payload.get("requester_display_name") or ""),
+                goal=str(payload.get("goal") or ""),
+                note=str(payload.get("note") or ""),
+                summary_text=str(payload.get("summary_text") or ""),
+                remember_grant=bool(payload.get("remember_grant", False)),
+                agent=str(payload.get("agent") or "codex"),
+                dry_run=bool(payload.get("dry_run", False)),
             )
         return {"status": "not_found", "path": path}
 
@@ -584,6 +653,10 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             "/collaboration/pending",
             "/collaboration/action",
             "/collaboration/launch-finished",
+            "/conflicts/check",
+            "/conflicts/review",
+            "/conflicts/status",
+            "/conflicts/respond",
         }
     )
     server.service_instance_id = service_instance_id  # type: ignore[attr-defined]

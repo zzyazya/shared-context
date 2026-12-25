@@ -62,7 +62,11 @@
 
 Unity 面板只列出已实现的抽取方式。Codex、Claude Code、Cursor、Antigravity、CodeMaker 的 Agent 接入清单与后台推理能力分开维护。切换抽取方式不会切换中央服模型。中央服若配置 `SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE=member`，仍只读取同一服务地址上保存的 Chat Completions 凭据。清除这把 Key 会影响中央服。
 
-「检测 CLI」核对程序、必要参数、服务商配置和官方登录状态。「测试推理」调用当前选择的模型，发送一道固定算术题，验证 JSON 结构及答案，不读取项目内容，不保存修改。Windows 可用环境变量 `SHARED_CONTEXT_CODEX_CLI_BIN` 指向 `codex.exe`，更改后重启 Unity 和本机服务。
+「检测 CLI」核对程序、必要参数、服务商配置和官方登录状态。Windows 上检测通过后还会显示 CLI 来源、版本和协作终端的启动策略，检测本身不会创建交互会话。「测试推理」调用当前选择的模型，发送一道固定算术题，验证 JSON 结构及答案，不读取项目内容，不保存修改。
+
+Windows 自动查找时优先使用 Codex 桌面版内置的 CLI，其次查找 PATH、npm 和 WindowsApps 别名。可用环境变量 `SHARED_CONTEXT_CODEX_CLI_BIN` 指向指定的 `codex.exe`。本机服务启动时会传递已解析的路径，安装或切换版本后可重启 Unity 和本机服务以重新检测。
+
+协作终端新建或续接交互会话时，如果所选 CLI 的 `--help` 列出 `--no-daemon`，则使用该参数独立运行，避免桌面版因缺少完整 CLI 包而无法启动后台服务。旧版不支持该参数或探测失败时保留原命令。快速查询和后台推理仍使用 `codex exec`。
 
 ### CLI 后台任务与排查
 

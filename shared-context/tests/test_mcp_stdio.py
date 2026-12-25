@@ -38,7 +38,7 @@ def test_sdk_v2_stdio_discovers_and_calls_consumer_tools(tmp_path: Path) -> None
             assert client.server_info.version == __version__
             listing = await client.list_tools()
             assert {tool.name for tool in listing.tools} == set(CONSUMER_MCP_TOOL_NAMES)
-            assert len(listing.tools) == 10
+            assert len(listing.tools) == 11
 
             consult = next(tool for tool in listing.tools if tool.name == "consult_context")
             assert consult.input_schema["type"] == "object"

@@ -52,7 +52,11 @@ from ..contracts.generated_read import (
 )
 from ..contracts.handbook import validate_user_handbook_read_selector
 from ..contracts.identity import USER_ID_BODY, USER_ID_FORMAT, USER_ID_PATTERN, normalize_user_id
-from ..contracts.work_intent import normalize_recipients, work_intent_id
+from ..contracts.work_intent import (
+    normalize_recipients,
+    work_handoff_display_name,
+    work_intent_id,
+)
 from ..contracts.work_media import MEDIA_MAX_BYTES, MEDIA_TOTAL_BYTES, MEDIA_TYPES, receive_media, validate_media_id
 from ..contracts.query import (
     bounded_search_query_terms,
@@ -8959,6 +8963,44 @@ class LocalSidecar:
             )
         return {"media_id": media_id, "file_name": path.name, "size_bytes": version.st_size}
 
+    def list_work_handoff_recipients(
+        self,
+        workspace_path: str = ".",
+        *,
+        workspace_id: str = "",
+        include_self: bool = False,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        policies = self.state.get_policies()
+        if not policies.route_enabled or not policies.team_broker_enabled:
+            return {"status": "forbidden", "reason": "work_handoff_broker_disabled"}
+        ws = (
+            self.state.find_workspace(workspace_id=workspace_id)
+            if str(workspace_id or "").strip()
+            else self.state.find_workspace(workspace_path=Path(workspace_path or "."), exact=False)
+        )
+        if ws is None and not str(workspace_id or "").strip():
+            enabled = [item for item in self.state.list_workspaces() if item.enabled]
+            if len(enabled) == 1:
+                ws = enabled[0]
+        if ws is None or not ws.enabled:
+            return {"status": "workspace_required", "reason": "work_intent_enabled_workspace_required"}
+        self._ensure_central_team_client()
+        if not isinstance(self.team, HttpTeamBrokerClient):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_not_configured"}
+        try:
+            return self.team.list_work_handoff_members(
+                ws.workspace_id, include_self=bool(include_self)
+            )
+        except HTTPError as exc:
+            reason = http_error_reason(exc)
+            code_status = "forbidden" if exc.code in {401, 403} else "central_unavailable"
+            return {"status": code_status, "reason": reason}
+        except (OSError, RequestBudgetExceeded):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_unavailable"}
+
     def handoff_work_intent(
         self,
         *,
@@ -8968,27 +9010,71 @@ class LocalSidecar:
         expected_revision: int,
         next_action: str = "",
         confirmed_by_user: bool = False,
+        broadcast: bool = False,
+        exclude_recipients: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required"}
+        raw_recipients = list(recipients or [])
+        is_broadcast = bool(broadcast) or any(
+            isinstance(item, dict) and str(item.get("kind") or "").strip() == "broadcast"
+            for item in raw_recipients
+        )
+        if is_broadcast and not any(
+            isinstance(item, dict) and str(item.get("kind") or "").strip() == "broadcast"
+            for item in raw_recipients
+        ):
+            raw_recipients.append({"kind": "broadcast", "ref": "all"})
+        recipient_list = normalize_recipients(raw_recipients)
+        exclude_list = [
+            item
+            for item in normalize_recipients(exclude_recipients or [])
+            if item.get("kind") in {"user", "display_name"}
+        ]
         if confirmed_by_user is not True:
-            return {"status": "confirmation_required", "reason": "work_handoff_user_instruction_required"}
+            preview_payload: dict[str, Any] = {
+                "status": "confirmation_required",
+                "reason": "work_handoff_user_instruction_required",
+            }
+            if is_broadcast:
+                preview_payload["broadcast"] = True
+                try:
+                    draft_preview = self.work_intents.get(owner_user_id=identity.user_id, intent_id=intent_id)
+                    ws_preview = self.state.find_workspace(workspace_id=draft_preview["workspace_id"])
+                    if ws_preview is not None and ws_preview.enabled:
+                        resolved_preview = self._resolve_work_handoff_recipients(
+                            ws_preview.workspace_id,
+                            recipient_list,
+                            exclude_recipients=exclude_list,
+                            sender_user_id=identity.user_id,
+                        )
+                        if resolved_preview.get("status") == "ok":
+                            members = resolved_preview.get("resolved_members") or []
+                            preview_payload["target_recipients"] = members
+                            preview_payload["recipient_count"] = len(members)
+                except Exception:
+                    pass
+            return preview_payload
         if not self._work_handoff_upload_allowed():
             return {"status": "forbidden", "reason": "work_handoff_sharing_disabled"}
-        recipient_list = normalize_recipients(recipients)
         if not recipient_list:
             return {"status": "needs_recipient", "reason": "work_handoff_recipient_required"}
         draft = self.work_intents.get(owner_user_id=identity.user_id, intent_id=intent_id)
         workspace = self.state.find_workspace(workspace_id=draft["workspace_id"])
         if workspace is None or not workspace.enabled:
             return {"status": "workspace_required", "reason": "work_intent_enabled_workspace_required"}
-        resolution = {}
+        resolution: dict[str, Any] = {}
 
-        def resolve(recipients: list[dict[str, str]]) -> list[dict[str, str]]:
-            result = self._resolve_work_handoff_recipients(workspace.workspace_id, recipients)
-            resolution.update(result)
-            return result.get("recipients", []) if result["status"] == "ok" else []
+        def resolve(target_recipients: list[dict[str, str]]) -> list[dict[str, str]]:
+            resolved = self._resolve_work_handoff_recipients(
+                workspace.workspace_id,
+                target_recipients,
+                exclude_recipients=exclude_list,
+                sender_user_id=identity.user_id,
+            )
+            resolution.update(resolved)
+            return resolved.get("recipients", []) if resolved.get("status") == "ok" else []
 
         try:
             result = self.work_intents.handoff(
@@ -9001,9 +9087,26 @@ class LocalSidecar:
                 resolve_recipients=resolve,
             )
         except ValueError:
-            if resolution and resolution["status"] != "ok":
+            if resolution and resolution.get("status") != "ok":
                 return resolution
             raise
+        resolved_recipients = resolution.get("recipients") or []
+        if not resolved_recipients and result.get("handoff_id"):
+            try:
+                stored_rec = self.work_intents.handoff_record(identity.user_id, str(result["handoff_id"]))
+                snap_recipients = (stored_rec.get("snapshot") or {}).get("recipients") or []
+                resolved_recipients = [
+                    item for item in snap_recipients if isinstance(item, dict) and item.get("kind") == "user"
+                ]
+            except Exception:
+                resolved_recipients = []
+        if not resolved_recipients:
+            resolved_recipients = [
+                item for item in recipient_list if item.get("kind") == "user"
+            ]
+        resolved_members = resolution.get("resolved_members") or [
+            {"user_id": item["ref"]} for item in resolved_recipients
+        ]
         self.audit.record(
             "work_intent_handoff",
             identity.user_id,
@@ -9013,7 +9116,8 @@ class LocalSidecar:
             resource_id=intent_id,
             payload={
                 "handoff_id": result.get("handoff_id", ""),
-                "recipient_count": len(recipient_list),
+                "recipient_count": len(resolved_recipients),
+                "broadcast": is_broadcast,
             },
         )
         delivery = self._deliver_work_handoff(identity, result["handoff_id"])
@@ -9035,16 +9139,60 @@ class LocalSidecar:
             )
         except Exception:
             pass
-        return {**result, **delivery}
+        return {
+            **result,
+            **delivery,
+            **({"broadcast": True} if is_broadcast else {}),
+            "recipient_count": len(resolved_members),
+            "recipients": resolved_members,
+        }
 
     def _resolve_work_handoff_recipients(
-        self, workspace_id: str, recipients: list[dict[str, str]]
+        self,
+        workspace_id: str,
+        recipients: list[dict[str, str]],
+        *,
+        exclude_recipients: list[dict[str, str]] | None = None,
+        sender_user_id: str = "",
     ) -> dict[str, Any]:
         names = [item["ref"] for item in recipients if item["kind"] == "display_name"]
         direct = [item for item in recipients if item["kind"] == "user"]
-        if not names:
-            return {"status": "ok", "recipients": direct}
-        if isinstance(self.team, HttpTeamBrokerClient):
+        has_broadcast = any(item["kind"] == "broadcast" for item in recipients)
+        excludes = list(exclude_recipients or [])
+        if not names and not has_broadcast and not excludes:
+            return {
+                "status": "ok",
+                "recipients": direct,
+                "resolved_members": [{"user_id": item["ref"]} for item in direct],
+            }
+        self._ensure_central_team_client()
+        if not isinstance(self.team, HttpTeamBrokerClient):
+            return {"status": "unavailable", "reason": "work_handoff_recipient_lookup_unavailable"}
+
+        resolved_users: list[dict[str, str]] = list(direct)
+        member_profiles: dict[str, dict[str, Any]] = {}
+
+        if has_broadcast:
+            try:
+                member_res = self.team.list_work_handoff_members(
+                    workspace_id, include_self=False
+                )
+            except HTTPError as exc:
+                return {"status": "unavailable", "reason": http_error_reason(exc)}
+            except (OSError, RequestBudgetExceeded):
+                return {"status": "unavailable", "reason": "work_handoff_broker_unavailable"}
+            if member_res.get("status") != "ok":
+                return member_res
+            for member in member_res.get("members", []):
+                if not isinstance(member, dict):
+                    continue
+                uid = str(member.get("user_id") or "").strip()
+                if not uid:
+                    continue
+                member_profiles[uid] = member
+                resolved_users.append({"kind": "user", "ref": uid})
+
+        if names:
             try:
                 result = self.team.resolve_work_handoff_recipients(workspace_id, names)
             except HTTPError as exc:
@@ -9052,10 +9200,85 @@ class LocalSidecar:
             except (OSError, RequestBudgetExceeded):
                 return {"status": "unavailable", "reason": "work_handoff_broker_unavailable"}
             if result.get("status") == "ok":
-                return {"status": "ok", "recipients": [*direct, *result["recipients"]]}
-            if result.get("status") == "needs_recipient":
+                resolved_users.extend(result["recipients"])
+            elif result.get("status") == "needs_recipient":
                 return result
-        return {"status": "unavailable", "reason": "work_handoff_recipient_lookup_unavailable"}
+            else:
+                return {"status": "unavailable", "reason": str(result.get("reason") or "work_handoff_recipient_lookup_unavailable")}
+
+        excluded_uids: set[str] = {
+            item["ref"] for item in excludes if item.get("kind") == "user"
+        }
+        if has_broadcast and sender_user_id:
+            excluded_uids.add(sender_user_id)
+        exclude_names = [
+            item["ref"] for item in excludes if item.get("kind") == "display_name"
+        ]
+        if exclude_names:
+            unmatched_exclude_names: list[str] = []
+            for raw_name in exclude_names:
+                norm = work_handoff_display_name(raw_name)
+                matched_local = [
+                    uid
+                    for uid, prof in member_profiles.items()
+                    if norm and work_handoff_display_name(prof.get("display_name") or "") == norm
+                ]
+                if matched_local:
+                    excluded_uids.update(matched_local)
+                else:
+                    unmatched_exclude_names.append(raw_name)
+            if unmatched_exclude_names:
+                try:
+                    ex_res = self.team.resolve_work_handoff_recipients(
+                        workspace_id, unmatched_exclude_names
+                    )
+                    if ex_res.get("status") == "ok":
+                        for item in ex_res.get("recipients", []):
+                            if isinstance(item, dict) and item.get("ref"):
+                                excluded_uids.add(str(item["ref"]))
+                except Exception:
+                    pass
+
+        deduped: list[dict[str, str]] = []
+        seen_uids: set[str] = set()
+        for item in resolved_users:
+            uid = str(item.get("ref") or "").strip()
+            if not uid or uid in excluded_uids or uid in seen_uids:
+                continue
+            seen_uids.add(uid)
+            deduped.append({"kind": "user", "ref": uid})
+
+        if not deduped:
+            return {
+                "status": "no_eligible_recipients",
+                "reason": (
+                    "work_handoff_broadcast_no_other_members"
+                    if has_broadcast
+                    else "work_handoff_recipient_required"
+                ),
+                "workspace_id": workspace_id,
+            }
+
+        resolved_members: list[dict[str, Any]] = []
+        for item in deduped:
+            uid = item["ref"]
+            prof = member_profiles.get(uid)
+            if prof:
+                resolved_members.append(
+                    {
+                        "user_id": uid,
+                        "display_name": str(prof.get("display_name") or ""),
+                        "job_title": str(prof.get("job_title") or ""),
+                        "online": bool(prof.get("online", False)),
+                    }
+                )
+            else:
+                resolved_members.append({"user_id": uid})
+        return {
+            "status": "ok",
+            "recipients": deduped,
+            "resolved_members": resolved_members,
+        }
 
     def _work_handoff_upload_allowed(self) -> bool:
         policies = self.state.get_policies()
@@ -9176,6 +9399,7 @@ class LocalSidecar:
         policies = self.state.get_policies()
         if not policies.route_enabled or not policies.team_broker_enabled:
             return {"status": "forbidden", "reason": "work_handoff_broker_disabled"}
+        self._ensure_central_team_client()
         if not isinstance(self.team, HttpTeamBrokerClient):
             return {"status": "central_unavailable", "reason": "work_handoff_broker_not_configured"}
         try:
@@ -9202,16 +9426,28 @@ class LocalSidecar:
         policies = self.state.get_policies()
         if not policies.route_enabled or not policies.team_broker_enabled:
             return {"status": "forbidden", "reason": "work_handoff_broker_disabled"}
+        self._ensure_central_team_client()
         if not isinstance(self.team, HttpTeamBrokerClient):
             return {"status": "central_unavailable", "reason": "work_handoff_broker_not_configured"}
         try:
-            return self.team.update_work_handoff_status(handoff_id, status, note)
+            result = self.team.update_work_handoff_status(handoff_id, status, note)
         except HTTPError as exc:
             reason = http_error_reason(exc)
             code_status = "forbidden" if exc.code in {401, 403} else "central_unavailable"
             return {"status": code_status, "reason": reason}
         except (OSError, RequestBudgetExceeded):
             return {"status": "central_unavailable", "reason": "work_handoff_broker_unavailable"}
+        clean_status = str(status or "").strip().lower()
+        if result.get("status") == "ok" and clean_status in {"acknowledged", "resolved"}:
+            try:
+                self.collaboration.store.mark_handoff_notifications_handled(
+                    handoff_id,
+                    status=clean_status,
+                    include_previews=False,
+                )
+            except Exception:
+                pass
+        return result
 
     @property
     def collaboration(self) -> Any:
@@ -9301,6 +9537,15 @@ class LocalSidecar:
                 "audit_prompt_sha256": audit_prompt_sha256,
             },
         )
+        if result.get("status") == "ok":
+            try:
+                self.collaboration.store.mark_handoff_notifications_handled(
+                    handoff_id,
+                    status="replied",
+                    include_previews=True,
+                )
+            except Exception:
+                pass
         return result
 
     def list_work_handoff_replies(self, limit: int = 20) -> dict[str, Any]:
@@ -9364,6 +9609,14 @@ class LocalSidecar:
     ) -> dict[str, Any]:
         return self.collaboration.handle_popup_action(payload, dry_run=dry_run)
 
+    def handle_owner_cli_launch(
+        self,
+        payload: dict[str, Any],
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return self.collaboration.handle_owner_cli_launch(payload, dry_run=dry_run)
+
     def handle_collaboration_launch_finished(
         self,
         payload: dict[str, Any],
@@ -9371,6 +9624,127 @@ class LocalSidecar:
         spawn_ui: bool = True,
     ) -> dict[str, Any]:
         return self.collaboration.handle_launch_finished(payload, spawn_ui=spawn_ui)
+
+    @property
+    def conflicts(self) -> Any:
+        coord = getattr(self, "_conflict_coordinator", None)
+        if coord is None:
+            from .conflict_coordinator import ConflictReviewCoordinator
+
+            coord = ConflictReviewCoordinator(self)
+            self._conflict_coordinator = coord
+        return coord
+
+    def sync_conflict_presence(
+        self,
+        workspace_path: str | Path | None = None,
+        *,
+        force: bool = False,
+        all_workspaces: bool = True,
+    ) -> dict[str, Any]:
+        return self.conflicts.sync_workspace_presence(
+            workspace_path=workspace_path,
+            force=force,
+            all_workspaces=all_workspaces,
+        )
+
+    def clear_conflict_presence(self, *, repo_key: str = "") -> dict[str, Any]:
+        return self.conflicts.clear_all_presence(repo_key=repo_key)
+
+    def record_agent_touched_files(
+        self,
+        workspace_path: str | Path,
+        files: list[str],
+    ) -> int:
+        return self.conflicts.record_agent_touched_files(workspace_path, files)
+
+    def check_conflicts(
+        self,
+        workspace_path: str = ".",
+        *,
+        target_files: list[str] | None = None,
+        include_related_repos: bool = True,
+        include_stale: bool = False,
+        sync_first: bool = True,
+    ) -> dict[str, Any]:
+        return self.conflicts.check_conflicts(
+            workspace_path,
+            target_files=target_files,
+            include_related_repos=include_related_repos,
+            include_stale=include_stale,
+            sync_first=sync_first,
+        )
+
+    def review_conflicts(
+        self,
+        workspace_path: str = ".",
+        *,
+        target_files: list[str] | None = None,
+        peers: list[str] | None = None,
+        exchange_mode: str = "auto",
+        goal: str = "",
+        wait_seconds: float = 30.0,
+        include_related_repos: bool = True,
+        include_stale: bool = False,
+        force_fanout: bool = False,
+        trigger_source: str = "ai",
+    ) -> dict[str, Any]:
+        return self.conflicts.review_conflicts(
+            workspace_path,
+            target_files=target_files,
+            peers=peers,
+            exchange_mode=exchange_mode,
+            goal=goal,
+            wait_seconds=wait_seconds,
+            include_related_repos=include_related_repos,
+            include_stale=include_stale,
+            force_fanout=force_fanout,
+            trigger_source=trigger_source,
+        )
+
+    def get_conflict_review_status(
+        self,
+        review_id: str,
+        *,
+        consume_payloads: bool = True,
+    ) -> dict[str, Any]:
+        return self.conflicts.get_review_status(
+            review_id,
+            consume_payloads=consume_payloads,
+        )
+
+    def respond_conflict_review(
+        self,
+        *,
+        review_id: str,
+        response_mode: str,
+        repo_key: str = "",
+        workspace_id: str = "",
+        files: list[str] | None = None,
+        requester_user_id: str = "",
+        requester_display_name: str = "",
+        goal: str = "",
+        note: str = "",
+        summary_text: str = "",
+        remember_grant: bool = False,
+        agent: str = "codex",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return self.conflicts.respond_to_review_request(
+            review_id=review_id,
+            response_mode=response_mode,
+            repo_key=repo_key,
+            workspace_id=workspace_id,
+            files=list(files or []),
+            requester_user_id=requester_user_id,
+            requester_display_name=requester_display_name,
+            goal=goal,
+            note=note,
+            summary_text=summary_text,
+            remember_grant=remember_grant,
+            agent=agent,
+            dry_run=dry_run,
+        )
 
     def get_module_brief(
         self,

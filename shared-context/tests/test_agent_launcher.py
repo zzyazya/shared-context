@@ -172,6 +172,53 @@ def test_build_codex_argv_never_skips_chat_history_and_supports_resume(
         assert forbidden not in [part.casefold() for part in resume_argv]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows collaboration terminal")
+@pytest.mark.parametrize("resume", ["", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
+@pytest.mark.parametrize("mode,support", [
+    ("interactive", True), ("interactive", False), ("interactive", None), ("quick_query", True),
+])
+def test_codex_runner_uses_validated_interactive_flags_only(tmp_path, monkeypatch, resume, mode, support):
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    paths.ensure()
+    workspace = tmp_path / "project with spaces"
+    workspace.mkdir()
+    executable = str(tmp_path / "app" / "resources" / "codex.exe")
+    monkeypatch.setattr(agent_launcher, "codex_executable", lambda env: executable)
+    probes = []
+
+    def probe(path):
+        probes.append(path)
+        return support
+
+    monkeypatch.setattr(agent_launcher, "codex_no_daemon_support", probe)
+    prompt = f"{COLLABORATION_INBOUND_PREFIX}\n仅从提示文件中读取"
+    result = VisibleAgentLauncher(paths).launch(
+        actor_user_id="gz10002", agent="codex", workspace_path=workspace,
+        prompt_text=prompt, handoff_id="work-handoff_codex", mode=mode,
+        resume_session_id=resume, image_paths=["it's a test.png"], dry_run=True,
+    )
+    preview = result["cli_argv_preview"]
+    runner = Path(result["launch_command"][-1]).read_text(encoding="utf-8-sig")
+    assert prompt not in runner
+    assert preview[0] == executable
+    assert probes == ([executable] if mode == "interactive" else [])
+    expected = ["--no-daemon"] if mode == "interactive" and support else []
+    if mode == "quick_query":
+        expected.append("exec")
+        assert result["reply_output_file"] in preview
+        assert "$promptText | & " in runner
+    if resume:
+        expected.append("resume")
+        assert resume in preview
+    else:
+        assert "'-i', 'it''s a test.png'" in runner
+    assert preview[1:1 + len(expected)] == expected
+    assert preview.count("--no-daemon") == expected.count("--no-daemon")
+    parts = ["'" + arg.replace("'", "''") + "'" for arg in preview[1:-1]]
+    parts.append("'-'" if mode == "quick_query" else "$promptText")
+    assert "$cliArgs = @(" + ", ".join(parts) + ")" in runner
+
+
 def test_visible_launcher_records_audit_archive_and_antigravity_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -17,6 +17,7 @@ const savedKey = () => live ? `${storageKey}:${viewer}:${project.id}` : `${stora
 const labels = {
   home: '项目概览', work: '工作进度', designs: '设计演进', docs: '项目知识',
   members: '团队成员', methods: '个人蒸馏', activity: '最近动态', saved: '我的收藏', feedback: '同步给我',
+  changes: '改动文件',
 }
 const intentTypes = {
   bug_diagnosis: { label: 'Bug 诊断', icon: 'bug', problem: '实际表现', goal: '预期表现' },
@@ -82,6 +83,10 @@ let showingChanges = false
 let originalRequest
 let mailbox = null
 let inboxLoading = false
+let changesData = null
+let changesLoading = false
+let changesProjectId = ''
+const changesFilter = { user: '', repo: '', overlapOnly: false, allRepos: false, query: '' }
 const readReceipts = new Set()
 const incoming = (entry = project) => mailbox?.projects[entry.id] || []
 const records = () => [...project.items, ...project.members, ...incoming()]
@@ -186,7 +191,7 @@ function frame(content) {
         <span class="thumbnail ${project.id}"></span><strong>${project.name}</strong>${icon('switch', 16)}
       </button>
       <nav>
-        ${navSection('工作空间', ['home', 'work', 'designs', 'feedback', 'docs', 'members'])}
+        ${navSection('工作空间', ['home', 'work', 'designs', 'feedback', 'changes', 'docs', 'members'])}
         ${navSection('团队空间', ['methods', 'activity', 'saved'])}
       </nav>
       <div class="sidebar-footer">
@@ -477,10 +482,309 @@ function designInboxLink() {
   </a>`
 }
 
+function formatRelativeEpoch(epoch) {
+  const ts = Number(epoch || 0)
+  if (!ts) return '—'
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts))
+  if (diff < 60) return '刚刚'
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`
+  return `${Math.floor(diff / 86400)} 天前`
+}
+
+async function loadChangedFiles(silent = false) {
+  if (!live || !project) return
+  if (changesLoading) return
+  changesLoading = true
+  const pid = project.id
+  if (!silent && page === 'changes') render()
+  try {
+    const args = new URLSearchParams({ project: pid, include_stale: '1' })
+    if (changesFilter.allRepos) args.set('all_repos', '1')
+    const res = await fetch(`${api}/changes?${args}`, { cache: 'no-store', signal: AbortSignal.timeout(10000) })
+    if (res.status === 401) return endSession()
+    if (!res.ok) throw Error('changes_unavailable')
+    changesData = await res.json()
+    changesProjectId = pid
+  } catch {
+    if (!silent) notify('暂时无法加载改动文件列表，请稍后重试')
+  } finally {
+    changesLoading = false
+    if (page === 'changes' && !currentItem && !overlay.open) render()
+  }
+}
+
+async function mutateChangedFile(payload, successMsg) {
+  if (!live || !project) return false
+  try {
+    const res = await sessionRequest('changes/mutate', payload)
+    if (res.status === 401) return endSession(), false
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok || (body.status && body.status !== 'ok')) {
+      notify(body.error || body.reason || '操作失败，请刷新后重试')
+      return false
+    }
+    notify(successMsg)
+    await loadChangedFiles(true)
+    return true
+  } catch {
+    notify('操作未完成，请检查中央服连接后重试')
+    return false
+  }
+}
+
+function showAddChangedFileDialog() {
+  if (!live || !project) return
+  const existingRepos = (changesData?.repos || []).map(r => ({
+    repo_key: r.repo_key || '',
+    repo_name: r.repo_name || '',
+    primary_root: r.primary_root || r.repo_name || '',
+    branch: (r.branches && r.branches[0]) || 'main',
+    origin_url: r.origin_url || '',
+  }))
+  const repoOptions = [
+    ...existingRepos.map((r, i) => `<option value="${i}">${escapeText(r.repo_name)} · ${escapeText(r.primary_root)}</option>`),
+    '<option value="__custom__">+ 自定义新的 Git 根目录…</option>',
+  ].join('')
+  const defaultCustom = existingRepos.length === 0
+  showDialog(
+    '手动登记改动文件',
+    `<form class="changes-form" id="addChangedFileForm">
+      <label>所属 Git 根目录
+        <select name="repo_choice" id="addRepoChoice">${repoOptions}</select>
+      </label>
+      <div id="customRepoFields" class="${defaultCustom ? '' : 'hidden'}">
+        <label>Git 根目录路径或名称
+          <input name="repo_root" type="text" placeholder="例如 F:/project/qz_luaworkspace 或 qz_config" maxlength="240">
+        </label>
+        <div class="changes-form-row">
+          <label>仓库显示名（可选）
+            <input name="repo_name" type="text" placeholder="例如 qz_config" maxlength="100">
+          </label>
+          <label>分支（可选）
+            <input name="branch" type="text" value="main" maxlength="80">
+          </label>
+        </div>
+      </div>
+      <label>变更类型
+        <select name="change_kind">
+          <option value="M">M · 修改</option>
+          <option value="A">A · 新增</option>
+          <option value="D">D · 删除</option>
+        </select>
+      </label>
+      <label>仓库内相对文件路径（支持一次粘贴多行）
+        <textarea name="rel_paths" rows="5" required placeholder="例如：\nAssets/Scripts/Battle/Skill.lua\nTables/Item.xlsx"></textarea>
+      </label>
+      <p class="changes-form-hint">手动登记的文件仅归属你本人账号，随时可在列表中移除，72 小时无续期自动过期。</p>
+      <div class="changes-form-actions">
+        <button type="button" class="pill-btn" data-action="close">取消</button>
+        <button type="submit" class="pill-btn accent">${icon('plus', 14)}确认添加</button>
+      </div>
+    </form>`,
+    'search-dialog'
+  )
+  const form = overlay.querySelector('#addChangedFileForm')
+  const choice = overlay.querySelector('#addRepoChoice')
+  const customBox = overlay.querySelector('#customRepoFields')
+  choice.onchange = () => {
+    customBox.classList.toggle('hidden', choice.value !== '__custom__')
+  }
+  form.onsubmit = async event => {
+    event.preventDefault()
+    const rawLines = String(form.elements.rel_paths.value || '')
+      .split(/\r?\n/)
+      .map(s => s.trim())
+      .filter(Boolean)
+    if (!rawLines.length) return notify('请至少填写一个相对文件路径')
+    const payload = {
+      action: 'add_file',
+      project_id: project.id,
+      change_kind: form.elements.change_kind.value || 'M',
+      rel_paths: rawLines,
+    }
+    if (choice.value === '__custom__') {
+      const rootVal = String(form.elements.repo_root.value || '').trim()
+      const nameVal = String(form.elements.repo_name.value || '').trim()
+      if (!rootVal && !nameVal) return notify('请填写 Git 根目录路径或仓库名')
+      payload.repo_root = rootVal
+      payload.repo_name = nameVal || rootVal.replace(/\\/g, '/').split('/').filter(Boolean).pop() || project.name
+      payload.branch = String(form.elements.branch.value || 'main').trim() || 'main'
+    } else {
+      const picked = existingRepos[Number(choice.value)]
+      if (picked) {
+        payload.repo_key = picked.repo_key
+        payload.repo_name = picked.repo_name
+        payload.repo_root = picked.primary_root
+        payload.origin_url = picked.origin_url
+        payload.branch = picked.branch
+      }
+    }
+    const submitBtn = form.querySelector('button[type=submit]')
+    submitBtn.disabled = true
+    const ok = await mutateChangedFile(payload, `已登记 ${rawLines.length} 个改动文件`)
+    submitBtn.disabled = false
+    if (ok) closeDialog()
+  }
+}
+
+function changesView() {
+  if (!live) {
+    return `<div class="card empty">${empty('改动文件视图仅在连接中央服的真实工作空间中可用，用于实时查看团队成员按 Git 根目录分组的本地活跃改动与冲突预警。')}</div>`
+  }
+  if (changesLoading && (!changesData || changesProjectId !== project.id)) {
+    return `<div class="card empty"><p class="loading">正在获取本项目各成员的改动文件…</p></div>`
+  }
+  const data = (changesProjectId === project.id && changesData) || {
+    repos: [], users: [], suppressed: [], summary: { total_files: 0, total_repos: 0, overlap_files: 0, my_files: 0, suppressed_count: 0 },
+  }
+  const reposAll = data.repos || []
+  const usersAll = data.users || []
+  const suppressedAll = data.suppressed || []
+  const summary = data.summary || {}
+
+  if (changesFilter.repo && !reposAll.some(r => r.repo_key === changesFilter.repo)) {
+    changesFilter.repo = ''
+  }
+  if (changesFilter.user && changesFilter.user !== viewer && !usersAll.some(u => u.user_id === changesFilter.user)) {
+    changesFilter.user = ''
+  }
+
+  const kw = changesFilter.query.trim().toLowerCase()
+  const visibleRepos = []
+  let shownFileCount = 0
+  for (const repo of reposAll) {
+    if (changesFilter.repo && repo.repo_key !== changesFilter.repo) continue
+    const matchedFiles = (repo.files || []).filter(f => {
+      if (changesFilter.user && f.user_id !== changesFilter.user) return false
+      if (changesFilter.overlapOnly && !(f.overlap_count > 1)) return false
+      if (kw) {
+        const hay = `${f.rel_path} ${f.display_name} ${f.user_id} ${f.repo_root || ''} ${f.branch || ''} ${f.meta_tag || ''}`.toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
+      return true
+    })
+    if (matchedFiles.length) {
+      shownFileCount += matchedFiles.length
+      visibleRepos.push({ ...repo, visibleFiles: matchedFiles })
+    }
+  }
+
+  const hotnessLabel = { hot: '活跃', warm: '今日', stale: '陈旧' }
+  const provLabel = { agent_touched: 'AI 改动', manual_web: '手动登记', substantive_local: '本地改动' }
+
+  const userPills = [
+    `<button class="pill-btn ${!changesFilter.user ? 'active' : ''}" data-action="changes-user" data-user="">全部成员 <b>${Number(summary.total_files || 0)}</b></button>`,
+    `<button class="pill-btn ${changesFilter.user === viewer ? 'active' : ''}" data-action="changes-user" data-user="${escapeText(viewer)}">只看我 <b>${Number(summary.my_files || 0)}</b></button>`,
+    ...usersAll
+      .filter(u => u.user_id !== viewer)
+      .map(u => `<button class="pill-btn ${changesFilter.user === u.user_id ? 'active' : ''}" data-action="changes-user" data-user="${escapeText(u.user_id)}">
+        <i class="chg-dot ${u.online ? 'online' : 'offline'}"></i>${escapeText(u.display_name || u.user_id)} <b>${Number(u.file_count || 0)}</b></button>`),
+  ].join('')
+
+  const repoSelectHtml = `<select id="changesRepoSelect" class="changes-select" aria-label="按 Git 根目录筛选">
+    <option value="">全部 Git 根目录 (${reposAll.length})</option>
+    ${reposAll.map(r => `<option value="${escapeText(r.repo_key)}" ${changesFilter.repo === r.repo_key ? 'selected' : ''}>${escapeText(r.repo_name)} · ${escapeText(r.primary_root)} (${r.file_count})</option>`).join('')}
+  </select>`
+
+  const toolbar = `<section class="card changes-toolbar">
+    <div class="changes-stats">
+      <span>共 <b>${Number(summary.total_files || 0)}</b> 个活跃改动</span>
+      <span><b>${Number(summary.total_repos || 0)}</b> 个 Git 根目录</span>
+      <span class="${summary.overlap_files ? 'chg-stat-warn' : ''}"><b>${Number(summary.overlap_files || 0)}</b> 处多人撞车</span>
+      <div class="changes-toolbar-actions">
+        <button class="pill-btn" data-action="changes-refresh">${icon('refresh', 14)}刷新</button>
+        <button class="pill-btn accent" data-action="changes-add">${icon('plus', 14)}添加改动文件</button>
+      </div>
+    </div>
+    <div class="changes-people" aria-label="按成员筛选改动文件">${userPills}</div>
+    <div class="changes-controls">
+      ${repoSelectHtml}
+      <button class="pill-btn ${changesFilter.overlapOnly ? 'active' : ''}" data-action="changes-overlap">⚠ 仅看多人撞车</button>
+      <button class="pill-btn ${changesFilter.allRepos ? 'active' : ''}" data-action="changes-all-repos" title="跨当前账号已授权的全部项目/仓库查看">全部已授权仓库</button>
+      <input id="changesPathSearch" class="changes-search" type="search" value="${escapeText(changesFilter.query)}" placeholder="按路径、成员或分支过滤…" autocomplete="off">
+    </div>
+  </section>`
+
+  const repoCards = visibleRepos.length ? visibleRepos.map(repo => {
+    const roots = repo.repo_roots || []
+    const rootDisplay = repo.primary_root || repo.repo_name
+    const multiRootsHint = roots.length > 1 ? `<div class="changes-repo-sub">多机根目录：${roots.map(r => `<code>${escapeText(r)}</code>`).join(' · ')}</div>` : ''
+    const originHint = repo.origin_url ? `<span class="changes-origin">${escapeText(repo.origin_url)}</span>` : ''
+    const branchPills = (repo.branches || []).map(b => `<span class="chg-branch">${escapeText(b)}</span>`).join('')
+    const overlapBadge = repo.overlap_file_count ? `<span class="chg-overlap-pill">⚠ ${repo.overlap_file_count} 处撞车</span>` : ''
+    const ownInRepo = repo.visibleFiles.some(f => f.is_owner)
+    const rows = repo.visibleFiles.map(f => {
+      const kindCls = f.change_kind === 'A' ? 'add' : f.change_kind === 'D' ? 'del' : 'mod'
+      const others = (f.overlap_others || []).map(p => escapeText(p.display_name || p.user_id)).join('、')
+      const overlapTag = f.overlap_count > 1 ? `<span class="chg-tag warn" title="与 ${others} 重合">⚠ ${f.overlap_count}人撞车${others ? `（${others}）` : ''}</span>` : ''
+      const excelTag = f.is_excel ? '<span class="chg-tag excel">Excel表</span>' : ''
+      const metaTag = f.meta_tag ? `<span class="chg-tag meta">${escapeText(f.meta_tag)}</span>` : ''
+      const provTag = `<span class="chg-tag prov-${escapeText(f.provenance)}">${provLabel[f.provenance] || '本地改动'}</span>`
+      const hotTag = `<span class="chg-hot ${escapeText(f.hotness)}">${hotnessLabel[f.hotness] || f.hotness}</span>`
+      const userRootSub = f.repo_root && f.repo_root !== rootDisplay ? `<small class="chg-user-root">${escapeText(f.repo_root)}</small>` : ''
+      const opCell = f.is_owner
+        ? `<button class="pill-btn danger chg-del-btn" data-action="changes-remove" data-repo="${escapeText(repo.repo_key)}" data-path="${escapeText(f.rel_path)}" title="从改动列表移除（误上传时可用）">${icon('trash', 13)}移除</button>`
+        : '<span class="chg-readonly">—</span>'
+      return `<tr class="${f.overlap_count > 1 ? 'is-overlap' : ''}">
+        <td class="chg-path-cell">
+          <span class="chg-kind ${kindCls}">${escapeText(f.change_kind)}</span>
+          <code class="chg-relpath">${escapeText(f.rel_path)}</code>
+          <span class="chg-tags">${overlapTag}${excelTag}${metaTag}${provTag}</span>
+        </td>
+        <td class="chg-user-cell">
+          <span><i class="chg-dot ${f.online ? 'online' : 'offline'}"></i>${escapeText(f.display_name)}${f.is_owner ? '（我）' : ''}</span>
+          ${userRootSub}
+        </td>
+        <td class="chg-branch-cell"><span>${escapeText(f.branch || 'HEAD')}</span></td>
+        <td class="chg-time-cell">${hotTag}<small>${formatRelativeEpoch(f.mtime_epoch)}</small></td>
+        <td class="chg-op-cell">${opCell}</td>
+      </tr>`
+    }).join('')
+    return `<section class="card changes-repo-card">
+      <div class="changes-repo-head">
+        <div class="changes-repo-title">
+          <span class="glyph blue">${icon('folder', 18)}</span>
+          <div>
+            <div class="changes-repo-name">
+              <strong>${escapeText(repo.repo_name)}</strong>
+              <code class="changes-root-path">${escapeText(rootDisplay)}</code>
+              ${branchPills}${overlapBadge}
+            </div>
+            ${originHint}${multiRootsHint}
+          </div>
+        </div>
+        <div class="changes-repo-right">
+          <span class="changes-repo-count">${repo.visibleFiles.length} 个文件</span>
+          ${ownInRepo ? `<button class="pill-btn danger" data-action="changes-clear-repo" data-repo="${escapeText(repo.repo_key)}" data-name="${escapeText(repo.repo_name)}">${icon('trash', 13)}清空我在本仓</button>` : ''}
+        </div>
+      </div>
+      <div class="changes-table-wrap">
+        <table class="changes-table">
+          <thead><tr><th>改动文件</th><th>成员</th><th>分支</th><th>活跃度</th><th>本人管理</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </section>`
+  }).join('') : `<div class="card">${empty(reposAll.length ? '当前筛选条件下没有匹配的改动文件。' : '当前项目暂无成员上报本地改动文件。可等待本机插件自动同步，或点击右上角「添加改动文件」手动登记。')}</div>`
+
+  const suppressedBox = suppressedAll.length ? `<details class="card changes-suppressed">
+    <summary>我已移除/忽略的误上传文件 · ${suppressedAll.length} 条（7 天内不会自动重传，重新编辑后自动恢复）</summary>
+    <ul>${suppressedAll.map(item => `<li>
+      <div><strong>${escapeText(item.repo_name)}</strong>${item.repo_root ? ` <code class="changes-root-mini">${escapeText(item.repo_root)}</code>` : ''} · <code>${escapeText(item.rel_path)}</code></div>
+      <button class="pill-btn" data-action="changes-restore" data-repo="${escapeText(item.repo_key)}" data-path="${escapeText(item.rel_path)}">恢复追踪</button>
+    </li>`).join('')}</ul>
+  </details>` : ''
+
+  return `${toolbar}${repoCards}${suppressedBox}`
+}
+
 function listing() {
   let content
   if (page === 'feedback') {
     content = feedbackList()
+  } else if (page === 'changes') {
+    content = changesView()
   } else if (page === 'members') {
     content = cardGrid(project.members)
   } else if (page === 'activity') {
@@ -560,15 +864,35 @@ function designEditions(item) {
     </a>`).join('')}</nav>`
 }
 
+function isAgentActionableHandoff(item) {
+  if (!item || item.kind !== 'feedback') return false
+  return (item.collaboration_mode || 'handoff') !== 'notify'
+}
+
+function preferredCliAgent() {
+  const saved = localStorage.getItem('sc-web:cli-agent') || 'codex'
+  return ['codex', 'antigravity', 'claude-code'].includes(saved) ? saved : 'codex'
+}
+
 function curationBar(item) {
   if (!live) return ''
   if (item.kind === 'feedback') {
     const st = item.recipient_status || 'pending'
+    const actionable = isAgentActionableHandoff(item)
+    const selectedAgent = preferredCliAgent()
     return `<div class="curation-bar">
       <span class="curation-label">跟进状态：${inboxStatusBadge(item)}</span>
       <button class="pill-btn ${st === 'acknowledged' ? 'active' : ''}" data-action="inbox-ack">✓ 确认接收</button>
       <button class="pill-btn ${st === 'resolved' ? 'active' : ''}" data-action="inbox-resolve">✔ 标记已解决</button>
-      <button class="pill-btn accent" data-action="copy-codex">复制 Codex 启动指令</button>
+      ${actionable ? `<button class="pill-btn" data-action="copy-codex">复制 Codex 启动指令</button>
+      <span class="cli-launch-group">
+        <select class="cli-agent-select" id="cliAgentSelect" aria-label="选择启动的 Agent">
+          <option value="codex" ${selectedAgent === 'codex' ? 'selected' : ''}>Codex</option>
+          <option value="antigravity" ${selectedAgent === 'antigravity' ? 'selected' : ''}>Antigravity</option>
+          <option value="claude-code" ${selectedAgent === 'claude-code' ? 'selected' : ''}>Claude Code</option>
+        </select>
+        <button class="pill-btn accent" data-action="launch-cli">▶ 一键启动 CLI</button>
+      </span>` : ''}
     </div>`
   }
   if (item.kind === 'methods' && item.is_owner) {
@@ -602,7 +926,7 @@ function detail(item, original) {
     const type = intentTypes[item.intent_type]
     body = `${badge(item)}<h1>${item.title}</h1>
       <div class="meta">${avatar(person, 25)}${person.title} 同步给我 · ${module?.name || project.name} · ${item.date}</div>
-      ${live ? curationBar(item) : '<div class="curation-bar"><button class="pill-btn accent" data-action="copy-codex">复制 Codex 启动指令</button></div>'}
+      ${live ? curationBar(item) : (isAgentActionableHandoff(item) ? '<div class="curation-bar"><button class="pill-btn accent" data-action="copy-codex">复制 Codex 启动指令</button></div>' : '')}
       ${readerTabs(item, original)}
       <section class="next-action"><h3>需要我跟进</h3><p>${item.next_action}</p></section>`
     body += original ? '<div id="source" aria-live="polite">正在读取原文…</div>'
@@ -914,6 +1238,9 @@ function render() {
   window.scrollTo(0, item ? 0 : positions.get(view) || 0)
   lastView = view
   if (original || currentDocument || showingChanges) readOriginal(item)
+  if (live && page === 'changes' && !item && (!changesData || changesProjectId !== project.id) && !changesLoading) {
+    loadChangedFiles()
+  }
 }
 
 function closeDialog() {
@@ -1016,6 +1343,46 @@ async function updateInboxStatus(status) {
   currentItem.recipient_status = status
   render()
   notify(status === 'resolved' ? '已标记为已解决' : '已确认接收')
+}
+
+async function launchCliFromWeb(button) {
+  if (!live || !currentItem || !isAgentActionableHandoff(currentItem)) return
+  const select = document.getElementById('cliAgentSelect')
+  const agent = select ? select.value : preferredCliAgent()
+  localStorage.setItem('sc-web:cli-agent', agent)
+  const agentLabels = { codex: 'Codex', antigravity: 'Antigravity', 'claude-code': 'Claude Code' }
+  const label = agentLabels[agent] || agent
+  const prevText = button?.textContent || '▶ 一键启动 CLI'
+  if (button) {
+    button.disabled = true
+    button.textContent = '启动中…'
+  }
+  try {
+    const res = await sessionRequest('inbox/launch-cli', {
+      handoff_id: currentItem.id,
+      agent,
+      auto_reply: false,
+    })
+    if (res.status === 401) return endSession()
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      return notify(body.error || `启动 ${label} 失败`)
+    }
+    if (currentItem.recipient_status !== 'resolved') {
+      currentItem.recipient_status = 'acknowledged'
+      render()
+    }
+    if (body.status === 'fallback_clipboard') {
+      notify(`已复制指令并唤起本机 ${label} 桌面端`)
+    } else {
+      notify(`已在本机终端启动 ${label} CLI`)
+    }
+  } finally {
+    if (button && button.isConnected) {
+      button.disabled = false
+      button.textContent = prevText
+    }
+  }
 }
 
 async function submitVote(vote) {
@@ -1227,6 +1594,7 @@ function connect() {
     'inbox-ack': () => updateInboxStatus('acknowledged'),
     'inbox-resolve': () => updateInboxStatus('resolved'),
     'copy-codex': copyCodexPrompt,
+    'launch-cli': btn => launchCliFromWeb(btn),
     'toggle-archive': toggleArchive,
     'edit-summary': editSummary,
     'method-confirm': () => runMethodAction('confirm'),
@@ -1240,6 +1608,43 @@ function connect() {
       <a href="#${entry.id}/home"><span class="thumbnail ${entry.id}"></span>${entry.name}${unreadCount(entry)}${entry === project ? icon('check') : ''}</a>`).join('')}</div>`),
     news: notifications,
     'refresh-inbox': loadInbox,
+    'changes-refresh': () => loadChangedFiles(),
+    'changes-add': showAddChangedFileDialog,
+    'changes-user': btn => {
+      changesFilter.user = btn.dataset.user || ''
+      render()
+    },
+    'changes-overlap': () => {
+      changesFilter.overlapOnly = !changesFilter.overlapOnly
+      render()
+    },
+    'changes-all-repos': () => {
+      changesFilter.allRepos = !changesFilter.allRepos
+      changesFilter.repo = ''
+      loadChangedFiles()
+    },
+    'changes-remove': async btn => {
+      const repoKey = btn.dataset.repo || ''
+      const relPath = btn.dataset.path || ''
+      if (!repoKey || !relPath) return
+      btn.disabled = true
+      await mutateChangedFile({ action: 'remove_file', repo_key: repoKey, rel_path: relPath }, '已移除该文件（不会自动重传）')
+    },
+    'changes-clear-repo': async btn => {
+      const repoKey = btn.dataset.repo || ''
+      const repoName = btn.dataset.name || repoKey
+      if (!repoKey) return
+      if (!confirm(`确定要清空你在「${repoName}」下登记的全部改动文件吗？`)) return
+      btn.disabled = true
+      await mutateChangedFile({ action: 'clear_repo', repo_key: repoKey }, `已清空你在 ${repoName} 的改动文件`)
+    },
+    'changes-restore': async btn => {
+      const repoKey = btn.dataset.repo || ''
+      const relPath = btn.dataset.path || ''
+      if (!repoKey || !relPath) return
+      btn.disabled = true
+      await mutateChangedFile({ action: 'restore_suppressed', repo_key: repoKey, rel_path: relPath }, '已恢复追踪，本机下次同步生效')
+    },
     'read-all': () => {
       markRead(pending())
       render()
@@ -1257,7 +1662,7 @@ function connect() {
     const btn = event.target.closest('[data-action]')
     const action = btn?.dataset.action
     if (action === 'vote') submitVote(btn.dataset.vote)
-    else if (action && actions[action]) actions[action]()
+    else if (action && actions[action]) actions[action](btn)
     if (event.target === overlay) {
       const bounds = overlay.getBoundingClientRect()
       if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) closeDialog()
@@ -1281,11 +1686,27 @@ function connect() {
     closeDialog()
   })
   shell.addEventListener('change', event => {
+    if (event.target.id === 'changesRepoSelect') {
+      changesFilter.repo = event.target.value || ''
+      render()
+      return
+    }
     if (event.target.id !== 'group') return
     params.delete('p')
     if (event.target.value) params.set('group', event.target.value)
     else params.delete('group')
     location.hash = pageLink(page, params.toString())
+  })
+  shell.addEventListener('input', event => {
+    if (event.target.id !== 'changesPathSearch') return
+    changesFilter.query = event.target.value || ''
+    const pos = event.target.selectionStart
+    render()
+    const nextInput = shell.querySelector('#changesPathSearch')
+    if (nextInput) {
+      nextInput.focus()
+      if (typeof pos === 'number') nextInput.setSelectionRange(pos, pos)
+    }
   })
   window.addEventListener('hashchange', render)
   window.addEventListener('storage', event => {
@@ -1428,6 +1849,7 @@ async function refreshProject(manual = false) {
     if (manual) {
       notify('已重新获取中央服数据')
       loadInbox()
+      if (page === 'changes') loadChangedFiles(true)
     }
   } catch {
     notify('刷新失败，当前仍显示上次获取的数据')

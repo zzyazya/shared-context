@@ -92,6 +92,7 @@ def build(
                 "--collect-data", "mcp", "--hidden-import", "orjson",
                 "--hidden-import", "tkinter",
                 "--hidden-import", "tkinter.ttk",
+                "--hidden-import", "tkinter.font",
                 "--hidden-import", "shared_context.plugin.desktop_notifier",
                 "--hidden-import", "shared_context.plugin.collaboration_runtime",
                 "--hidden-import", "shared_context.plugin.collaboration_state",

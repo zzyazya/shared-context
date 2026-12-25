@@ -436,7 +436,7 @@ def test_unchanged_registration_prunes_existing_backups_without_rewriting(
 def test_consumer_mcp_surface_covers_product_flows_not_operator_diagnostics() -> None:
     enabled = set(CONSUMER_MCP_TOOL_NAMES)
 
-    assert len(CONSUMER_MCP_TOOL_NAMES) == len(enabled) == 10
+    assert len(CONSUMER_MCP_TOOL_NAMES) == len(enabled) == 11
     assert {
         "shared_context_setup",
         "consult_context",
@@ -448,6 +448,7 @@ def test_consumer_mcp_surface_covers_product_flows_not_operator_diagnostics() ->
         "query_project_progress",
         "update_project_progress",
         "get_module_brief",
+        "review_conflicts",
     } == enabled
     assert {
         "consume_user_handbook_tool",

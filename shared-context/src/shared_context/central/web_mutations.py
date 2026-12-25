@@ -14,6 +14,7 @@ from ..contracts.http_server import HttpConflictError
 from ..contracts.llm_transport import is_truthy_env
 from ..contracts.llm_usage import usage_summary
 from ..contracts.utils import stable_id
+from ..contracts.work_intent import AGENT_ACTIONABLE_COLLABORATION_MODES
 from .artifact_registry import artifact_steward_batching_enabled
 from .feedback_store import CentralFeedbackStore
 from .generated_assets import GeneratedAssetConflictError, generated_command_payload_hash
@@ -32,6 +33,58 @@ def handle_web_inbox_status(
     if not handoff_id or status not in {"pending", "acknowledged", "resolved"}:
         raise ValueError("web_inbox_status_invalid")
     return work_handoffs.update_recipient_status(principal, handoff_id, status, note)
+
+
+def handle_web_inbox_launch_cli(
+    principal: AuthenticatedPrincipal,
+    payload: Mapping[str, Any],
+    *,
+    work_handoffs: CentralWorkHandoffs,
+    broker: Any,
+    can_access_artifact: Callable[[dict[str, Any]], bool],
+) -> dict[str, Any]:
+    handoff_id = str(payload.get("handoff_id") or "").strip()
+    agent = str(payload.get("agent") or "codex").strip().lower()
+    auto_reply = payload.get("auto_reply", False)
+    if not handoff_id or agent not in {"codex", "antigravity", "claude-code"} or not isinstance(auto_reply, bool):
+        raise ValueError("web_inbox_launch_invalid")
+    entry = work_handoffs.read(principal, handoff_id, can_access_artifact)
+    if entry.get("status") != "ok":
+        raise PermissionError("work_handoff_recipient_not_found")
+    collaboration_mode = str(entry.get("collaboration_mode") or "handoff").strip().lower()
+    if collaboration_mode not in AGENT_ACTIONABLE_COLLABORATION_MODES:
+        raise ValueError("web_inbox_launch_not_agent_actionable")
+    mode = "quick_query" if collaboration_mode == "quick_query" else "interactive"
+    result = broker.launch_owner_cli(
+        principal.user_id,
+        {
+            "actor_user_id": principal.user_id,
+            "handoff_id": handoff_id,
+            "workspace_id": str(entry.get("workspace_id") or ""),
+            "collaboration_mode": collaboration_mode,
+            "agent": agent,
+            "mode": mode,
+            "auto_reply": auto_reply,
+            "source": "web_workspace",
+        },
+        preferred_endpoint_id=principal.endpoint_id,
+    )
+    if result.get("status") in {"ok", "fallback_clipboard"} and str(entry.get("recipient_status") or "") != "resolved":
+        try:
+            work_handoffs.update_recipient_status(
+                principal,
+                handoff_id,
+                "acknowledged",
+                note=f"已从网页端通过 {agent} 启动处理",
+            )
+        except Exception:
+            pass
+    return {
+        "handoff_id": handoff_id,
+        "agent": agent,
+        "collaboration_mode": collaboration_mode,
+        **result,
+    }
 
 
 def handle_web_feedback(

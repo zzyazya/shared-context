@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -655,6 +656,21 @@ def codex_executable(env: Mapping[str, str] | None = None) -> str:
         return str(hint)
     if os.name != "nt":
         return shutil.which("codex", path=source.get("PATH")) or "codex"
+    desktop = _desktop_codex()
+    if desktop:
+        return desktop
+    appx_root = Path(source.get("ProgramFiles", r"C:/Program Files")) / "WindowsApps"
+    if appx_root.is_absolute():
+        try:
+            candidates = appx_root.glob("OpenAI.Codex_*/app/resources/codex.exe")
+            latest = max(
+                (path for path in candidates if path.is_file()),
+                key=lambda path: path.stat().st_mtime, default=None,
+            )
+            if latest:
+                return str(latest)
+        except OSError:
+            pass
     for directory in source.get("PATH", "").split(os.pathsep):
         folder = Path(directory.strip('"'))
         if folder.is_absolute() and (folder / "codex.exe").is_file():
@@ -665,9 +681,6 @@ def codex_executable(env: Mapping[str, str] | None = None) -> str:
             executable = folder / "vendor/x86_64-pc-windows-msvc/codex/codex.exe"
             if executable.is_file():
                 return str(executable)
-    desktop = _desktop_codex()
-    if desktop:
-        return desktop
     fixed_paths = [
         Path.home() / "AppData/Local/Microsoft/WindowsApps/codex.exe",
         Path(source.get("LOCALAPPDATA", "")) / "Microsoft/WindowsApps/codex.exe",
@@ -675,18 +688,7 @@ def codex_executable(env: Mapping[str, str] | None = None) -> str:
     for path in fixed_paths:
         if path.is_absolute() and path.is_file():
             return str(path)
-    appx_root = Path(source.get("ProgramFiles", r"C:/Program Files")) / "WindowsApps"
-    if not appx_root.is_absolute():
-        return ""
-    try:
-        candidates = sorted(
-            appx_root.glob("OpenAI.Codex_*/app/resources/codex.exe"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-    except OSError:
-        candidates = []
-    return str(candidates[0]) if candidates else ""
+    return ""
 
 
 def _desktop_codex() -> str:
@@ -746,6 +748,30 @@ def codex_cli_failure_code(error: Exception) -> str:
     return "codex_cli_failed"
 
 
+@lru_cache(maxsize=16)
+def _probe_codex_no_daemon(executable: str, mtime_ns: int, size: int) -> bool:
+    result = subprocess.run(
+        [executable, "--help"], stdin=subprocess.DEVNULL, capture_output=True,
+        timeout=3, check=True, env=codex_child_env(), cwd=tempfile.gettempdir(),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return b"--no-daemon" in result.stdout.split()
+
+
+def codex_no_daemon_support(executable: str) -> bool | None:
+    try:
+        path = Path(executable)
+        if not path.is_absolute():
+            resolved = shutil.which(executable)
+            if not resolved:
+                return None
+            path = Path(resolved)
+        stat = path.stat()
+        return _probe_codex_no_daemon(str(path), stat.st_mtime_ns, stat.st_size)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def codex_cli_status() -> dict[str, Any]:
     executable = codex_executable()
     if not executable:
@@ -772,7 +798,26 @@ def codex_cli_status() -> dict[str, Any]:
         return {"status": "error", "reason": "codex_cli_timeout"}
     except OSError:
         return {"status": "error", "reason": "codex_cli_missing"}
-    return {"status": "ok", "reason": "codex_cli_ready", "provider": provider.name, "default_model": provider.model}
+    status: dict[str, Any] = {
+        "status": "ok", "reason": "codex_cli_ready", "provider": provider.name, "default_model": provider.model,
+    }
+    if os.name == "nt":
+        path = Path(executable).as_posix().casefold()
+        if path.endswith("/app/resources/codex.exe"):
+            status["cli_source"] = "desktop"
+        elif "/node_modules/@openai/codex/" in path or path.endswith("/npm/codex.cmd"):
+            status["cli_source"] = "npm"
+        else:
+            status["cli_source"] = "other"
+        status["supports_no_daemon"] = codex_no_daemon_support(executable)
+        try:
+            version = probe("--version")
+            match = re.fullmatch(rb"codex(?:-cli)?\s+([0-9][\w.+-]*)", version.stdout.strip())
+            if not version.returncode and match:
+                status["cli_version"] = match[1].decode("ascii")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return status
 
 
 def build_codex_cli_prompt(

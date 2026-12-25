@@ -12,7 +12,7 @@ from typing import Any, Mapping
 from uuid import uuid4
 
 from ..contracts.audit import AuditLog
-from ..contracts.llm_transport import codex_executable, is_cli_sandbox_path
+from ..contracts.llm_transport import codex_executable, codex_no_daemon_support, is_cli_sandbox_path
 from ..contracts.paths import ContextPaths
 from ..contracts.utils import now_iso
 from ..contracts.work_intent import (
@@ -20,6 +20,7 @@ from ..contracts.work_intent import (
     COLLABORATION_REPLY_PREFIX,
     FORBIDDEN_COLLABORATION_CLI_FLAGS,
 )
+from ..contracts.conflict_review import INTERNAL_CONFLICT_REVIEW_MARKER
 from .collaboration_state import CollaborationLocalStore
 
 
@@ -36,6 +37,7 @@ def validate_collaboration_prompt_attribution(prompt_text: str) -> None:
     if not (
         stripped.startswith(COLLABORATION_INBOUND_PREFIX)
         or stripped.startswith(COLLABORATION_REPLY_PREFIX)
+        or stripped.startswith(INTERNAL_CONFLICT_REVIEW_MARKER)
     ):
         raise ValueError("collaboration_prompt_missing_attribution_prefix")
 
@@ -386,6 +388,8 @@ def build_agent_cli_argv(
             for image in images:
                 argv.extend(["-i", image])
             argv.append(prompt_text)
+        if os.name == "nt" and clean_mode == "interactive" and codex_no_daemon_support(executable):
+            argv.insert(1, "--no-daemon")
     elif clean_agent == "claude-code":
         executable = claude_cli_executable(env)
         if not executable:
@@ -419,7 +423,7 @@ def _build_windows_runner_script(
     *,
     launch_id: str,
     agent: str,
-    executable: str,
+    argv: list[str],
     mode: str,
     workspace_path: Path,
     prompt_file: Path,
@@ -428,57 +432,19 @@ def _build_windows_runner_script(
     handoff_id: str,
     thread_id: str,
     resume_session_id: str,
-    image_paths: list[str],
     auto_reply_on_exit: bool,
     sidecar_callback_url: str,
     sidecar_token: str,
     audit_prompt_sha256: str,
+    extra_env: Mapping[str, str] | None = None,
 ) -> str:
     """Generate a UTF-8 PowerShell runner script that keeps the CLI fully visible
     and persists all turns into the agent's standard local chat history."""
 
-    arg_lines: list[str] = []
-    use_stdin_pipe = False
-    if agent == "codex":
-        skip_git = not (workspace_path / ".git").exists()
-        if resume_session_id:
-            if mode == "quick_query":
-                use_stdin_pipe = True
-                parts = ["'exec'", "'resume'"]
-                if skip_git:
-                    parts.append("'--skip-git-repo-check'")
-                parts.extend(["'-o'", _ps_quote(str(reply_output_file)), _ps_quote(resume_session_id), "'-'"])
-                arg_lines = ["$cliArgs = @(" + ", ".join(parts) + ")"]
-            else:
-                arg_lines = [
-                    "$cliArgs = @('resume', '--include-non-interactive', '-C', "
-                    + _ps_quote(str(workspace_path))
-                    + ", "
-                    + _ps_quote(resume_session_id)
-                    + ", $promptText)"
-                ]
-        elif mode == "quick_query":
-            use_stdin_pipe = True
-            parts = ["'exec'", "'-C'", _ps_quote(str(workspace_path))]
-            if skip_git:
-                parts.append("'--skip-git-repo-check'")
-            for img in image_paths:
-                parts.extend(["'-i'", _ps_quote(img)])
-            parts.extend(["'-o'", _ps_quote(str(reply_output_file)), "'-'"])
-            arg_lines = ["$cliArgs = @(" + ", ".join(parts) + ")"]
-        else:
-            parts = ["'-C'", _ps_quote(str(workspace_path))]
-            for img in image_paths:
-                parts.extend(["'-i'", _ps_quote(img)])
-            parts.append("$promptText")
-            arg_lines = ["$cliArgs = @(" + ", ".join(parts) + ")"]
-    elif agent == "claude-code":
-        if resume_session_id:
-            arg_lines = ["$cliArgs = @('--resume', " + _ps_quote(resume_session_id) + ", $promptText)"]
-        else:
-            arg_lines = ["$cliArgs = @($promptText)"]
-    else:
-        arg_lines = ["$cliArgs = @($promptText)"]
+    executable = argv[0]
+    use_stdin_pipe = agent == "codex" and mode == "quick_query"
+    parts = [_ps_quote(argument) for argument in argv[1:-1]]
+    parts.append("'-'" if use_stdin_pipe else "$promptText")
 
     callback_block = ""
     if sidecar_callback_url and sidecar_token:
@@ -492,10 +458,17 @@ try {{
 }}
 """
 
+    extra_env_lines = [
+        f"$env:{k} = {_ps_quote(str(v))}"
+        for k, v in (extra_env or {}).items()
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))
+    ]
+
     return "\n".join(
         [
             "$ErrorActionPreference = 'Continue'",
             "Remove-Item Env:SHARED_CONTEXT_INTERNAL_LLM_CALL -ErrorAction SilentlyContinue",
+            *extra_env_lines,
             "try { chcp 65001 | Out-Null } catch {}",
             "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)",
             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
@@ -509,7 +482,7 @@ try {{
             "Write-Host '============================================================' -ForegroundColor Cyan",
             "$startedEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()",
             f"$promptText = [string][System.IO.File]::ReadAllText({_ps_quote(str(prompt_file))}, [System.Text.Encoding]::UTF8)",
-            *arg_lines,
+            "$cliArgs = @(" + ", ".join(parts) + ")",
             (f"$promptText | & {_ps_quote(executable)} @cliArgs" if use_stdin_pipe else f"& {_ps_quote(executable)} @cliArgs"),
             "$exitCode = $LASTEXITCODE",
             "$replyText = ''",
@@ -563,6 +536,7 @@ class VisibleAgentLauncher:
         sidecar_callback_url: str = "",
         sidecar_token: str = "",
         window_title: str = "",
+        extra_env: Mapping[str, str] | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         validate_collaboration_prompt_attribution(prompt_text)
@@ -573,6 +547,8 @@ class VisibleAgentLauncher:
         clean_mode = str(mode or "interactive").strip().casefold()
         effective_thread = str(thread_id or handoff_id).strip()
         archive = self.store.archive_prompt(prompt_text, label=f"{clean_agent}-{clean_mode}")
+        launch_id = f"launch-{uuid4().hex[:12]}"
+        reply_output_file = self.store.launches_dir / f"{launch_id}.reply.md"
 
         # Always copy to clipboard as an immediate convenience? Only when requested or
         # when falling back to GUI app, so we don't clobber clipboard unnecessarily on CLI launch.
@@ -584,11 +560,7 @@ class VisibleAgentLauncher:
                 mode=clean_mode,
                 resume_session_id=resume_session_id,
                 image_paths=image_paths,
-                reply_output_path=(
-                    self.store.launches_dir / "probe.reply.md"
-                    if clean_mode == "quick_query"
-                    else None
-                ),
+                reply_output_path=reply_output_file if clean_mode == "quick_query" else None,
                 home=self.paths.root,
             )
         except FileNotFoundError as exc:
@@ -639,10 +611,8 @@ class VisibleAgentLauncher:
                 **archive,
             }
 
-        launch_id = f"launch-{uuid4().hex[:12]}"
         self.store.launches_dir.mkdir(parents=True, exist_ok=True)
         prompt_file = self.store.launches_dir / f"{launch_id}.prompt.txt"
-        reply_output_file = self.store.launches_dir / f"{launch_id}.reply.md"
         result_file = self.store.launches_dir / f"{launch_id}.result.json"
         runner_file = self.store.launches_dir / f"{launch_id}.ps1"
         prompt_file.write_text(prompt_text, encoding="utf-8")
@@ -652,7 +622,7 @@ class VisibleAgentLauncher:
             script_text = _build_windows_runner_script(
                 launch_id=launch_id,
                 agent=clean_agent,
-                executable=executable,
+                argv=argv,
                 mode=clean_mode,
                 workspace_path=ws,
                 prompt_file=prompt_file,
@@ -661,11 +631,11 @@ class VisibleAgentLauncher:
                 handoff_id=handoff_id,
                 thread_id=effective_thread,
                 resume_session_id=resume_session_id,
-                image_paths=list(image_paths or []),
                 auto_reply_on_exit=auto_reply_on_exit,
                 sidecar_callback_url=sidecar_callback_url,
                 sidecar_token=sidecar_token,
                 audit_prompt_sha256=archive["prompt_sha256"],
+                extra_env=extra_env,
             )
             # UTF-8 with BOM so Windows PowerShell 5.1 always decodes Chinese text accurately.
             runner_file.write_text(script_text, encoding="utf-8-sig")
@@ -711,6 +681,9 @@ class VisibleAgentLauncher:
         pid = 0
         if not dry_run:
             env = build_collaboration_child_env()
+            if extra_env:
+                for ek, ev in extra_env.items():
+                    env[str(ek)] = str(ev)
             popen_kwargs: dict[str, Any] = {"cwd": str(ws), "env": env}
             if os.name == "nt":
                 # Explicitly visible console; NEVER CREATE_NO_WINDOW.

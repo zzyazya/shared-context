@@ -628,3 +628,362 @@ def test_notify_human_message_reading_card_quick_reply_and_optional_ai_escalatio
         if srv_b is not None:
             stop_server(srv_b)
         stop_server(broker)
+
+
+def test_popup_dismiss_batch_copy_mcp_and_hook_prevent_resurfacing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_MCP_SURFACE", "consumer")
+    monkeypatch.setenv("SHARED_CONTEXT_DESKTOP_POPUP", "0")
+    monkeypatch.setenv("SHARED_CONTEXT_COLLABORATION_POLL_SECONDS", "0")
+
+    broker = start_broker(tmp_path / "team")
+    broker_url = f"http://127.0.0.1:{broker.server_port}"
+    srv_a = srv_b = None
+    try:
+        home_a = tmp_path / "home-a"
+        home_b = tmp_path / "home-b"
+        srv_a, sidecar_a, _ = _start_live_sidecar(home_a, broker_url, user_id="gz10001", display_name="张三")
+        srv_b, sidecar_b, _ = _start_live_sidecar(home_b, broker_url, user_id="gz10002", display_name="李四")
+        ws_a = tmp_path / "ws-a"
+        ws_b = tmp_path / "ws-b"
+        ws_a.mkdir()
+        ws_b.mkdir()
+        sidecar_a.state.enable_workspace(ws_a, workspace_id="proj-dismiss")
+        sidecar_b.state.enable_workspace(ws_b, workspace_id="proj-dismiss")
+        sidecar_a.team.ensure_workspace_project(
+            workspace_id="proj-dismiss", display_name="Proj Dismiss", aliases=[], repo_fingerprints=[]
+        )
+
+        monkeypatch.setattr(mcp_server, "sidecar", lambda: sidecar_a)
+        v2_server = mcp_server.build_mcp_server()
+
+        def _send(title: str, mode: str = "notify") -> str:
+            res = call_mcp_tool(
+                "handoff_work_intent",
+                {
+                    "action": "handoff",
+                    "workspace_path": str(ws_a),
+                    "intent_type": "general_intent",
+                    "collaboration_mode": mode,
+                    "title": title,
+                    "message": f"内容：{title}",
+                    "recipients": ["李四"],
+                    "confirmed_by_user": True,
+                },
+                server=v2_server,
+            )
+            assert res["status"] == "ok", res
+            return str(res["handoff_id"])
+
+        # 1. Single dismiss closes card locally AND marks Broker recipient_status='acknowledged',
+        #    so a later new notification does NOT resurrect the previously closed card.
+        hid1 = _send("第一条通知")
+        assert _wait_until(lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 1)
+        card1 = sidecar_b.pending_collaboration_notifications()["items"][0]
+
+        dismiss_res = sidecar_b.handle_collaboration_popup_action(
+            {
+                "action": "dismiss",
+                "event_key": card1["event_key"],
+                "event_type": "work_intent_handoff",
+                "handoff_id": hid1,
+            },
+            dry_run=True,
+        )
+        assert dismiss_res["status"] == "ok"
+        assert dismiss_res["dismissed_count"] == 1
+        assert sidecar_b.pending_collaboration_notifications()["items"] == []
+        assert sidecar_b.read_work_intent(handoff_id=hid1)["recipient_status"] == "acknowledged"
+        # Polling Broker again must NOT bring hid1 back.
+        assert sidecar_b.poll_collaboration_notifications(spawn_ui=False)["new_notifications"] == 0
+        assert sidecar_b.pending_collaboration_notifications()["items"] == []
+
+        # 2. Send two more notifications: newest appears first (1/2), and batch dismiss clears both!
+        hid2 = _send("第二条通知")
+        assert _wait_until(lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 1)
+        hid3 = _send("第三条通知")
+        assert _wait_until(lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 2)
+        pending_pair = sidecar_b.pending_collaboration_notifications()["items"]
+        assert pending_pair[0]["notification"]["handoff_id"] == hid3
+        assert pending_pair[1]["notification"]["handoff_id"] == hid2
+
+        batch_dismiss = sidecar_b.handle_collaboration_popup_action(
+            {
+                "action": "dismiss",
+                "event_keys": [item["event_key"] for item in pending_pair],
+            },
+            dry_run=True,
+        )
+        assert batch_dismiss["status"] == "ok"
+        assert batch_dismiss["dismissed_count"] == 2
+        assert sidecar_b.pending_collaboration_notifications()["items"] == []
+        assert sidecar_b.read_work_intent(handoff_id=hid2)["recipient_status"] == "acknowledged"
+        assert sidecar_b.read_work_intent(handoff_id=hid3)["recipient_status"] == "acknowledged"
+
+        # 3. Clicking "复制" marks notification handled so it never resurfaces later.
+        hid4 = _send("第四条复制通知")
+        assert _wait_until(lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 1)
+        card4 = sidecar_b.pending_collaboration_notifications()["items"][0]
+        copy_res = sidecar_b.handle_collaboration_popup_action(
+            {
+                "action": "copy",
+                "event_key": card4["event_key"],
+                "handoff_id": hid4,
+            },
+            dry_run=True,
+        )
+        assert copy_res["status"] == "ok"
+        assert sidecar_b.pending_collaboration_notifications()["items"] == []
+        assert sidecar_b.read_work_intent(handoff_id=hid4)["recipient_status"] == "acknowledged"
+
+        # 4. Handling via MCP update_status also clears local pending popup queue.
+        hid5 = _send("第五条MCP处理通知", mode="handoff")
+        assert _wait_until(lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 1)
+        ack_mcp = sidecar_b.update_work_handoff_status(hid5, "acknowledged", note="已通过 MCP 接手")
+        assert ack_mcp["status"] == "ok"
+        assert sidecar_b.pending_collaboration_notifications()["items"] == []
+
+        # 5. Claiming a hook injection on A automatically marks the matching reply card handled!
+        conv_a = "antigravity-conv-dismiss-001"
+        hook_adapter.dispatch_hook(
+            agent_name="antigravity",
+            native_hook_event="PreInvocation",
+            native_payload={
+                "invocationNum": 0,
+                "conversationId": conv_a,
+                "cwd": str(ws_a),
+                "lastUserInput": "发一个协作并等回传",
+            },
+            workspace_path=str(ws_a),
+            home=str(home_a),
+        )
+        hid6 = _send("第六条协作等回传", mode="collaborate")
+        assert _wait_until(lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 1)
+        rep = sidecar_b.reply_work_handoff(handoff_id=hid6, summary="已查完，一切正常")
+        assert rep["status"] == "ok"
+        # Replying on B also cleared hid6 from B's local pending queue!
+        assert sidecar_b.pending_collaboration_notifications()["items"] == []
+        # A receives reply card + armed hook injection.
+        assert _wait_until(lambda: len(sidecar_a.pending_collaboration_notifications()["items"]) == 1)
+        # When A's original conversation claims the hook injection, the reply card is auto-cleared!
+        turn2 = hook_adapter.dispatch_hook(
+            agent_name="antigravity",
+            native_hook_event="PreInvocation",
+            native_payload={
+                "invocationNum": 0,
+                "conversationId": conv_a,
+                "cwd": str(ws_a),
+                "lastUserInput": "继续",
+            },
+            workspace_path=str(ws_a),
+            home=str(home_a),
+        )
+        assert len(turn2["host_output"].get("injectSteps", [])) == 1
+        assert sidecar_a.pending_collaboration_notifications()["items"] == []
+    finally:
+        if srv_a is not None:
+            stop_server(srv_a)
+        if srv_b is not None:
+            stop_server(srv_b)
+        stop_server(broker)
+
+
+def test_broadcast_and_list_recipients_respect_acl_exclusions_and_reply_scoping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_MCP_SURFACE", "consumer")
+    monkeypatch.setenv("SHARED_CONTEXT_DESKTOP_POPUP", "0")
+    monkeypatch.setenv("SHARED_CONTEXT_COLLABORATION_POLL_SECONDS", "0")
+
+    broker = start_broker(tmp_path / "team")
+    broker_url = f"http://127.0.0.1:{broker.server_port}"
+    srv_a = srv_b = srv_c = srv_other = None
+    try:
+        home_a = tmp_path / "home-a"
+        home_b = tmp_path / "home-b"
+        home_c = tmp_path / "home-c"
+        home_other = tmp_path / "home-other"
+        srv_a, sidecar_a, _ = _start_live_sidecar(
+            home_a, broker_url, user_id="gz10001", display_name="张三", team_id="team-bc"
+        )
+        srv_b, sidecar_b, _ = _start_live_sidecar(
+            home_b, broker_url, user_id="gz10002", display_name="李四", team_id="team-bc"
+        )
+        srv_c, sidecar_c, _ = _start_live_sidecar(
+            home_c, broker_url, user_id="gz10003", display_name="王五", team_id="team-bc"
+        )
+        srv_other, sidecar_other, _ = _start_live_sidecar(
+            home_other, broker_url, user_id="gz10009", display_name="外组同事", team_id="team-other"
+        )
+
+        # Register a stale user whose endpoint is later revoked -> must NOT receive broadcasts.
+        home_revoked = tmp_path / "home-revoked"
+        write_runtime_config(home_revoked, broker_url)
+        sidecar_revoked = LocalSidecar(home_revoked)
+        revoked_id = sidecar_revoked.state.register_identity(
+            "gz10008", team_id="team-bc", display_name="已离职"
+        )
+        sidecar_revoked.refresh_identity_binding()
+        assert sidecar_revoked._register_owner_endpoint(revoked_id)["status"] == "ok"
+        from shared_context.central.broker import TeamBroker
+        from shared_context.contracts.governance import EndpointCredentialRegistry
+
+        tb = TeamBroker(tmp_path / "team")
+        EndpointCredentialRegistry(tb.paths).revoke_endpoint(
+            revoked_id.local_device_id, reason="stale_device"
+        )
+        tb.revoke_owner_endpoint(revoked_id.local_device_id)
+
+        ws_a = tmp_path / "ws-a"
+        ws_b = tmp_path / "ws-b"
+        ws_c = tmp_path / "ws-c"
+        for ws in (ws_a, ws_b, ws_c):
+            ws.mkdir()
+        sidecar_a.state.enable_workspace(ws_a, workspace_id="proj-bc")
+        sidecar_b.state.enable_workspace(ws_b, workspace_id="proj-bc")
+        sidecar_c.state.enable_workspace(ws_c, workspace_id="proj-bc")
+        assert sidecar_a.team.ensure_workspace_project(
+            workspace_id="proj-bc", display_name="Proj BC", aliases=[], repo_fingerprints=[]
+        )["status"] == "ok"
+
+        monkeypatch.setattr(mcp_server, "sidecar", lambda: sidecar_a)
+        v2_server = mcp_server.build_mcp_server()
+
+        # 1. list_recipients returns all active authorized other members (B & C),
+        #    excluding sender A, revoked user gz10008, and foreign-team user gz10009.
+        listed = call_mcp_tool(
+            "handoff_work_intent",
+            {"action": "list_recipients", "workspace_path": str(ws_a)},
+            server=v2_server,
+        )
+        assert listed["status"] == "ok", listed
+        assert [m["user_id"] for m in listed["members"]] == ["gz10002", "gz10003"]
+        assert {m["display_name"] for m in listed["members"]} == {"李四", "王五"}
+        assert all(m["online"] is True for m in listed["members"])
+
+        # 2. Preview without confirmed_by_user returns target_recipients without sending!
+        preview = call_mcp_tool(
+            "handoff_work_intent",
+            {
+                "action": "broadcast",
+                "workspace_path": str(ws_a),
+                "collaboration_mode": "notify",
+                "title": "插件已发布，请拉取更新并重启",
+                "message": "提交号 bf6742df7，包含弹窗关闭与群发更新。",
+                "confirmed_by_user": False,
+            },
+            server=v2_server,
+        )
+        assert preview["status"] == "confirmation_required", preview
+        assert preview["broadcast"] is True
+        assert preview["recipient_count"] == 2
+        assert [m["user_id"] for m in preview["target_recipients"]] == ["gz10002", "gz10003"]
+        assert sidecar_b.list_work_intents(direction="incoming")["items"] == []
+        assert sidecar_c.list_work_intents(direction="incoming")["items"] == []
+
+        # 3. One-call action='broadcast' with confirmed_by_user=True delivers to BOTH B & C!
+        sent = call_mcp_tool(
+            "handoff_work_intent",
+            {
+                "action": "broadcast",
+                "workspace_path": str(ws_a),
+                "collaboration_mode": "notify",
+                "title": "插件已发布，请拉取更新并重启",
+                "message": "提交号 bf6742df7，包含弹窗关闭与群发更新。",
+                "confirmed_by_user": True,
+            },
+            server=v2_server,
+        )
+        assert sent["status"] == "ok", sent
+        assert sent["broadcast"] is True
+        assert sent["recipient_count"] == 2
+        assert [r["user_id"] for r in sent["recipients"]] == ["gz10002", "gz10003"]
+        hid_all = sent["handoff_id"]
+
+        assert _wait_until(lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 1)
+        assert _wait_until(lambda: len(sidecar_c.pending_collaboration_notifications()["items"]) == 1)
+        assert sidecar_a.pending_collaboration_notifications()["items"] == []
+        assert sidecar_other.pending_collaboration_notifications()["items"] == []
+
+        # 4. Recipient B replies -> sender A gets notified, other recipient C is NOT spammed!
+        card_b = sidecar_b.pending_collaboration_notifications()["items"][0]
+        reply_b = sidecar_b.handle_collaboration_popup_action(
+            {
+                "action": "quick_reply",
+                "event_key": card_b["event_key"],
+                "handoff_id": hid_all,
+                "text": "李四已更新并重启成功",
+            },
+            dry_run=True,
+        )
+        assert reply_b["status"] == "ok", reply_b
+        assert _wait_until(lambda: len(sidecar_a.pending_collaboration_notifications()["items"]) == 1)
+        # Clear C's original card, then poll replies -> C should NOT receive B's reply popup!
+        card_c = sidecar_c.pending_collaboration_notifications()["items"][0]
+        sidecar_c.handle_collaboration_popup_action(
+            {"action": "acknowledge", "event_key": card_c["event_key"], "handoff_id": hid_all},
+            dry_run=True,
+        )
+        assert sidecar_c.poll_collaboration_notifications(spawn_ui=False)["new_notifications"] == 0
+        assert sidecar_c.pending_collaboration_notifications()["items"] == []
+
+        # 5. recipients=['all'] alias + exclude_recipients=['王五'] -> only B gets it!
+        sent_excl = call_mcp_tool(
+            "handoff_work_intent",
+            {
+                "action": "handoff",
+                "workspace_path": str(ws_a),
+                "collaboration_mode": "notify",
+                "title": "仅通知除王五外的成员",
+                "message": "王五已经单独同步过了。",
+                "recipients": ["all"],
+                "exclude_recipients": ["王五"],
+                "confirmed_by_user": True,
+            },
+            server=v2_server,
+        )
+        assert sent_excl["status"] == "ok", sent_excl
+        assert sent_excl["broadcast"] is True
+        assert [r["user_id"] for r in sent_excl["recipients"]] == ["gz10002"]
+        assert _wait_until(lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 1)
+        assert sidecar_c.poll_collaboration_notifications(spawn_ui=False)["new_notifications"] == 0
+        assert sidecar_c.pending_collaboration_notifications()["items"] == []
+
+        # 6. Restricted project ACL strictly limits list_recipients & broadcast!
+        sender_id = sidecar_a.state.require_identity()
+        acl_res = sidecar_a.team.set_project_access(
+            "proj-bc",
+            access_mode="restricted",
+            allowed_user_ids=["gz10001", "gz10002"],
+            actor=sender_id,
+        )
+        assert acl_res["status"] == "ok", acl_res
+        listed_restricted = call_mcp_tool(
+            "handoff_work_intent",
+            {"action": "list_recipients", "workspace_path": str(ws_a)},
+            server=v2_server,
+        )
+        assert listed_restricted["status"] == "ok"
+        assert [m["user_id"] for m in listed_restricted["members"]] == ["gz10002"]
+
+        # Excluding the only remaining member returns clean no_eligible_recipients!
+        empty_bc = call_mcp_tool(
+            "handoff_work_intent",
+            {
+                "action": "broadcast",
+                "workspace_path": str(ws_a),
+                "collaboration_mode": "notify",
+                "title": "无人可发",
+                "message": "测试空收件人",
+                "exclude_recipients": ["gz10002"],
+                "confirmed_by_user": True,
+            },
+            server=v2_server,
+        )
+        assert empty_bc["status"] == "no_eligible_recipients", empty_bc
+    finally:
+        for srv in (srv_a, srv_b, srv_c, srv_other):
+            if srv is not None:
+                stop_server(srv)
+        stop_server(broker)

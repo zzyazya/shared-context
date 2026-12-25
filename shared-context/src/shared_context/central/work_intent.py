@@ -27,6 +27,7 @@ from ..contracts.work_media import receive_media, validate_media_id
 from ..contracts.work_intent import (
     WORK_HANDOFF_FIELDS,
     WORK_INTENT_MAX_BYTES,
+    WORK_INTENT_MAX_RECIPIENTS,
     WORK_INTENT_REPLY_MAX_BYTES,
     format_human_readable_intent,
     normalize_recipients,
@@ -38,9 +39,18 @@ from ..contracts.work_intent import (
 
 
 class CentralWorkHandoffs:
-    def __init__(self, db_path: Path, scopes: GovernedScopeDirectory):
+    def __init__(
+        self,
+        db_path: Path,
+        scopes: GovernedScopeDirectory,
+        *,
+        endpoint_credentials: Any = None,
+        online_user_ids_getter: Callable[[], set[str]] | None = None,
+    ):
         self.db_path = db_path
         self.scopes = scopes
+        self.endpoint_credentials = endpoint_credentials
+        self.online_user_ids_getter = online_user_ids_getter
         initialize_runtime_sqlite(
             db_path,
             meta_table="handoff_meta",
@@ -150,7 +160,7 @@ class CentralWorkHandoffs:
     def resolve_recipients(
         self, principal: AuthenticatedPrincipal, workspace_id: str, names: list[str]
     ) -> dict[str, Any]:
-        if not isinstance(names, list) or not 1 <= len(names) <= 16:
+        if not isinstance(names, list) or not 1 <= len(names) <= WORK_INTENT_MAX_RECIPIENTS:
             raise ValueError("work_handoff_names_invalid")
         scope = self.scopes.resolve_workspace_project_scope(principal, workspace_id)
         resolved = []
@@ -175,6 +185,101 @@ class CentralWorkHandoffs:
                     }
                 resolved.append({"kind": "user", "ref": matches[0]})
         return {"status": "ok", "recipients": resolved}
+
+    def list_eligible_recipients(
+        self,
+        principal: AuthenticatedPrincipal,
+        workspace_id: str,
+        *,
+        include_self: bool = False,
+    ) -> dict[str, Any]:
+        """List all members authorized to receive a handoff in this workspace's project scope."""
+
+        ws_id = str(workspace_id or "").strip()
+        if not ws_id or len(ws_id) > 192:
+            raise ValueError("work_intent_workspace_invalid")
+        scope = self.scopes.resolve_workspace_project_scope(principal, ws_id)
+
+        candidates: set[str] = set()
+        revoked_only_users: set[str] = set()
+        if self.endpoint_credentials is not None:
+            endpoints = self.endpoint_credentials.list_endpoints()
+            active_users: set[str] = set()
+            known_users: set[str] = set()
+            for ep in endpoints:
+                if str(ep.get("team_id") or "") != principal.team_id:
+                    continue
+                uid = str(ep.get("user_id") or "").strip()
+                if not uid:
+                    continue
+                known_users.add(uid)
+                if str(ep.get("status") or "") == "active":
+                    active_users.add(uid)
+            revoked_only_users = known_users - active_users
+            candidates.update(active_users)
+
+        # Include explicit user principals and project owners unless all their endpoints are revoked.
+        for principal_ref in scope.access_principals:
+            if principal_ref.startswith("user:"):
+                uid = principal_ref[5:].strip()
+                if uid and uid not in revoked_only_users:
+                    candidates.add(uid)
+        for uid in scope.owner_user_ids:
+            cleaned = str(uid or "").strip()
+            if cleaned and cleaned not in revoked_only_users:
+                candidates.add(cleaned)
+
+        profiles: dict[str, dict[str, str]] = {}
+        with closing(open_runtime_sqlite(self.db_path)) as db:
+            for row in db.execute(
+                """SELECT user_id, display_name, job_title FROM member_profiles
+                   WHERE team_id=?""",
+                (principal.team_id,),
+            ):
+                uid = str(row["user_id"] or "").strip()
+                if not uid:
+                    continue
+                profiles[uid] = {
+                    "display_name": str(row["display_name"] or ""),
+                    "job_title": str(row["job_title"] or ""),
+                }
+                if self.endpoint_credentials is None and uid not in revoked_only_users:
+                    candidates.add(uid)
+
+        online_users: set[str] = set()
+        if self.online_user_ids_getter is not None:
+            try:
+                online_users = set(self.online_user_ids_getter())
+            except Exception:
+                online_users = set()
+
+        members: list[dict[str, Any]] = []
+        for uid in sorted(candidates):
+            if not include_self and uid == principal.user_id:
+                continue
+            if not self._recipient_has_access(principal, scope, uid):
+                continue
+            prof = profiles.get(uid, {})
+            members.append(
+                {
+                    "user_id": uid,
+                    "display_name": prof.get("display_name", ""),
+                    "job_title": prof.get("job_title", ""),
+                    "online": uid in online_users,
+                    "is_self": uid == principal.user_id,
+                }
+            )
+            if len(members) >= WORK_INTENT_MAX_RECIPIENTS:
+                break
+
+        return {
+            "status": "ok",
+            "workspace_id": ws_id,
+            "project_id": str(scope.subject_id),
+            "scope_ref": str(scope.scope_ref),
+            "members": members,
+            "count": len(members),
+        }
 
     def publish(
         self,
@@ -579,13 +684,19 @@ class CentralWorkHandoffs:
                    WHERE team_id=? AND handoff_id=?""",
                 (principal.team_id, handoff_id),
             ).fetchall()
-            notify_targets = [
-                str(r["user_id"])
-                for r in recipient_rows
-                if str(r["user_id"]) != principal.user_id
-            ]
-            if str(row["owner_user_id"]) != principal.user_id:
-                notify_targets.append(str(row["owner_user_id"]))
+            # On multi-recipient broadcasts, recipient replies notify the sender
+            # (avoiding reply-all popup storms across N other recipients), while
+            # follow-ups from the sender notify all recipients.
+            if len(recipient_rows) > 1 and str(row["owner_user_id"]) != principal.user_id:
+                notify_targets = [str(row["owner_user_id"])]
+            else:
+                notify_targets = [
+                    str(r["user_id"])
+                    for r in recipient_rows
+                    if str(r["user_id"]) != principal.user_id
+                ]
+                if str(row["owner_user_id"]) != principal.user_id:
+                    notify_targets.append(str(row["owner_user_id"]))
         return {
             "status": "ok",
             "reply_id": reply_id,
@@ -621,10 +732,22 @@ class CentralWorkHandoffs:
                      ON mp.team_id = hr.team_id AND mp.user_id = hr.author_user_id
                    WHERE hr.team_id=?
                      AND hr.author_user_id != ?
-                     AND (h.owner_user_id=? OR EXISTS(
-                         SELECT 1 FROM handoff_recipients r
-                         WHERE r.handoff_id = h.handoff_id AND r.user_id=?
-                     ))
+                     AND (
+                         h.owner_user_id=?
+                         OR (
+                             EXISTS(
+                                 SELECT 1 FROM handoff_recipients r
+                                 WHERE r.handoff_id = h.handoff_id AND r.user_id=?
+                             )
+                             AND (
+                                 hr.author_user_id = h.owner_user_id
+                                 OR (
+                                     SELECT COUNT(1) FROM handoff_recipients rc
+                                     WHERE rc.handoff_id = h.handoff_id AND rc.team_id = h.team_id
+                                 ) <= 1
+                             )
+                         )
+                     )
                    ORDER BY hr.created_at DESC, hr.reply_id DESC""",
                 (principal.team_id, principal.user_id, principal.user_id, principal.user_id),
             )

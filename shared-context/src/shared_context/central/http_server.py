@@ -34,6 +34,18 @@ from ..contracts.governance import (
 )
 from ..contracts.http_server import BinaryFileResponse, JsonHandler
 from ..contracts.work_intent import WORK_INTENT_MAX_BYTES, format_human_readable_intent
+from ..contracts.conflict_review import (
+    CONFLICT_CHECK_PATH,
+    CONFLICT_PRESENCE_CLEAR_PATH,
+    CONFLICT_PRESENCE_HEARTBEAT_PATH,
+    CONFLICT_PRESENCE_SYNC_PATH,
+    CONFLICT_REVIEWS_CREATE_PATH,
+    CONFLICT_REVIEWS_PENDING_PATH,
+    CONFLICT_REVIEWS_RESPOND_PATH,
+    CONFLICT_REVIEWS_STATUS_PATH,
+    WEB_CONFLICT_FILES_MUTATE_PATH,
+    WEB_CONFLICT_FILES_PATH,
+)
 from ..contracts.work_media import MEDIA_DOWNLOAD_PATH, MEDIA_HANDOFF_PATH, MEDIA_TOTAL_BYTES
 from ..contracts.paths import ContextPaths
 from ..contracts.models import Identity, WorkspaceRecord
@@ -65,6 +77,7 @@ from .web_mutations import (
     handle_web_design_action,
     handle_web_diagnostics,
     handle_web_feedback,
+    handle_web_inbox_launch_cli,
     handle_web_inbox_status,
     handle_web_method_action,
 )
@@ -87,6 +100,7 @@ from .user_handbook import (
     UserHandbookConflictError,
 )
 from .work_intent import CentralWorkHandoffs
+from .conflict_presence import CentralConflictPresenceService
 from .web_access import WebAccess
 
 
@@ -163,6 +177,8 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 work_handoffs = CentralWorkHandoffs(
                     broker.paths.team_root / "work-intents" / "handoffs.db",
                     governance.scope_directory,
+                    endpoint_credentials=endpoint_credentials,
+                    online_user_ids_getter=broker.online_owner_user_ids,
                 )
             return work_handoffs
 
@@ -177,6 +193,23 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     broker.paths.team_root / "feedback" / "feedback.sqlite3"
                 )
             return feedback_store_instance
+
+    conflict_presence_instance: CentralConflictPresenceService | None = None
+    conflict_presence_lock = threading.Lock()
+
+    def conflict_presence_service() -> CentralConflictPresenceService:
+        nonlocal conflict_presence_instance
+        with conflict_presence_lock:
+            if conflict_presence_instance is None:
+                conflict_presence_instance = CentralConflictPresenceService(
+                    broker.paths.team_root / "conflicts" / "conflict-presence.sqlite3",
+                    governance.scope_directory,
+                    online_user_ids_getter=broker.online_owner_user_ids,
+                    member_profile_getter=lambda team_id, user_id: work_handoff_service().member_profile(
+                        team_id, user_id
+                    ),
+                )
+            return conflict_presence_instance
 
     def can_access_handoff_artifact(
         principal: AuthenticatedPrincipal, selector: dict[str, Any]
@@ -586,6 +619,61 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             return work_handoff_service().inbox(principal, 50, include_workspace=True)
         if path == "/web/inbox/status":
             return handle_web_inbox_status(principal, payload, work_handoff_service())
+        if path == "/web/inbox/launch-cli":
+            return handle_web_inbox_launch_cli(
+                principal,
+                payload,
+                work_handoffs=work_handoff_service(),
+                broker=broker,
+                can_access_artifact=lambda selector: can_access_handoff_artifact(principal, selector),
+            )
+        if path == WEB_CONFLICT_FILES_PATH:
+            authorized = {
+                item.project_id: item
+                for item in broker.project_service.list_authorized(principal)
+            }
+            req_pid = str(payload.get("project_id") or "").strip()
+            if req_pid and req_pid not in authorized:
+                raise PermissionError("web_conflict_project_forbidden")
+            ws_ids = (
+                list(authorized[req_pid].workspace_ids or ())
+                if req_pid in authorized
+                else [
+                    ws
+                    for item in authorized.values()
+                    for ws in (item.workspace_ids or ())
+                ]
+            )
+            return conflict_presence_service().list_project_changed_files(
+                principal,
+                project_id=req_pid,
+                workspace_ids=ws_ids,
+                authorized_project_ids=list(authorized.keys()),
+                user_id_filter=str(payload.get("user_id") or ""),
+                repo_key_filter=str(payload.get("repo_key") or ""),
+                include_stale=bool(payload.get("include_stale", True)),
+            )
+        if path == WEB_CONFLICT_FILES_MUTATE_PATH:
+            mut_payload = dict(payload)
+            if str(mut_payload.get("action") or "").strip().casefold() == "add_file":
+                authorized = {
+                    item.project_id: item
+                    for item in broker.project_service.list_authorized(principal)
+                }
+                req_pid = str(mut_payload.get("project_id") or "").strip()
+                if not req_pid or req_pid not in authorized:
+                    raise PermissionError("web_conflict_project_forbidden")
+                proj_rec = authorized[req_pid]
+                mut_payload["project_id"] = proj_rec.project_id
+                ws_list = list(proj_rec.workspace_ids or ())
+                if not str(mut_payload.get("workspace_id") or "").strip() or (
+                    ws_list and str(mut_payload.get("workspace_id") or "") not in ws_list
+                ):
+                    mut_payload["workspace_id"] = ws_list[0] if ws_list else proj_rec.project_id
+            return conflict_presence_service().mutate_own_changed_files(
+                principal,
+                mut_payload,
+            )
         if path == "/web/diagnostics":
             return handle_web_diagnostics(
                 principal,
@@ -711,7 +799,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             if set(payload) - {"_authenticated_principal", "actor_user_id"} != {"handoff_id", "media_id"}:
                 raise ValueError("work_handoff_request_invalid")
             return work_handoff_service().download(principal, payload["handoff_id"], payload["media_id"])
-        if path in {"/work-intents/profile", "/work-intents/recipients"}:
+        if path in {"/work-intents/profile", "/work-intents/recipients", "/work-intents/members"}:
             fields = set(payload) - {"_authenticated_principal", "actor_user_id"}
             if path == "/work-intents/profile" and fields and fields <= {"display_name", "job_title"}:
                 if any(not isinstance(payload[field], str) for field in fields):
@@ -722,6 +810,15 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             if path == "/work-intents/recipients" and fields == {"workspace_id", "names"}:
                 return work_handoff_service().resolve_recipients(
                     principal, payload["workspace_id"], payload["names"]
+                )
+            if path == "/work-intents/members" and "workspace_id" in fields and fields <= {"workspace_id", "include_self"}:
+                if not isinstance(payload["workspace_id"], str):
+                    raise ValueError("work_handoff_request_invalid")
+                include_self = payload.get("include_self", False)
+                if not isinstance(include_self, bool):
+                    raise ValueError("work_handoff_request_invalid")
+                return work_handoff_service().list_eligible_recipients(
+                    principal, payload["workspace_id"], include_self=include_self
                 )
             raise ValueError("work_handoff_request_invalid")
         if path in {"/work-intents/handoff", "/work-intents/inbox", "/work-intents/read"}:
@@ -815,6 +912,46 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 str(payload["status"]),
                 str(payload.get("note") or ""),
             )
+        if path == CONFLICT_PRESENCE_SYNC_PATH:
+            return conflict_presence_service().sync_presence(principal, payload)
+        if path == CONFLICT_PRESENCE_HEARTBEAT_PATH:
+            repo_keys = payload.get("repo_keys") if isinstance(payload.get("repo_keys"), list) else []
+            return conflict_presence_service().heartbeat_presence(
+                principal,
+                repo_keys=[str(item) for item in repo_keys],
+            )
+        if path == CONFLICT_PRESENCE_CLEAR_PATH:
+            return conflict_presence_service().clear_presence(
+                principal,
+                repo_key=str(payload.get("repo_key") or ""),
+            )
+        if path == CONFLICT_CHECK_PATH:
+            return conflict_presence_service().check_conflicts(principal, payload)
+        if path == CONFLICT_REVIEWS_CREATE_PATH:
+            result = conflict_presence_service().create_review(principal, payload)
+            notify_peers = result.pop("notify_peers", []) if isinstance(result, dict) else []
+            for peer_uid, notif in notify_peers:
+                dispatch_work_notification([peer_uid], notif)
+            return result
+        if path == CONFLICT_REVIEWS_PENDING_PATH:
+            return conflict_presence_service().list_pending_reviews_for_peer(
+                principal,
+                limit=int(payload.get("limit", 20) or 20),
+            )
+        if path == CONFLICT_REVIEWS_RESPOND_PATH:
+            result = conflict_presence_service().respond_review(principal, payload)
+            notify_req = result.pop("notify_requester", None) if isinstance(result, dict) else None
+            if isinstance(notify_req, tuple) and len(notify_req) == 2:
+                req_uid, req_notif = notify_req
+                if req_uid:
+                    dispatch_work_notification([req_uid], req_notif)
+            return result
+        if path == CONFLICT_REVIEWS_STATUS_PATH:
+            return conflict_presence_service().get_review_status(
+                principal,
+                str(payload.get("review_id") or ""),
+                consume_payloads=bool(payload.get("consume_payloads", True)),
+            )
         if path == "/doctor/llm":
             require_closed_broker_llm_doctor_payload(payload)
             check_connection = payload["check_connection"]
@@ -850,6 +987,8 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 url=payload["url"] if "url" in payload else None,
                 token=payload["token"] if "token" in payload else None,
             )
+            if str(payload.get("status") or "") == "revoked":
+                conflict_presence_service().clear_presence(principal)
             governance.scope_directory.resolve_owner_private_scope(principal)
             governance.scope_directory.resolve_owner_team_handbook_scope(
                 principal

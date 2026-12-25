@@ -660,6 +660,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     popup_cmd.add_argument("--preview", action="store_true", help="Show a sample collaboration card")
     popup_cmd.add_argument("--auto-close-ms", type=int, default=0, help="Optional auto-close delay in ms")
+
+    conflict_cmd = sub.add_parser(
+        "conflict",
+        help="Detect Git WIP file overlaps and run multi-peer conflict pre-review",
+    )
+    conflict_sub = conflict_cmd.add_subparsers(dest="conflict_command", required=True)
+    conflict_check = conflict_sub.add_parser("check", help="Zero-disturbance file-level conflict check")
+    conflict_check.add_argument("--workspace-path", default=".")
+    conflict_check.add_argument("--files", nargs="*", default=[])
+    conflict_check.add_argument("--only-current-repo", action="store_true")
+    conflict_check.add_argument("--include-stale", action="store_true")
+
+    conflict_review = conflict_sub.add_parser("review", help="Start multi-peer bundled conflict pre-review")
+    conflict_review.add_argument("--workspace-path", default=".")
+    conflict_review.add_argument("--files", nargs="*", default=[])
+    conflict_review.add_argument("--peers", nargs="*", default=[])
+    conflict_review.add_argument("--mode", choices=["auto", "patch", "ask_ai"], default="auto")
+    conflict_review.add_argument("--goal", default="")
+    conflict_review.add_argument("--wait", type=float, default=30.0)
+    conflict_review.add_argument("--only-current-repo", action="store_true")
+    conflict_review.add_argument("--include-stale", action="store_true")
+    conflict_review.add_argument("--force-fanout", action="store_true")
+
+    conflict_status = conflict_sub.add_parser("status", help="Inspect async multi-peer review results")
+    conflict_status.add_argument("review_id")
+    conflict_status.add_argument("--peek", action="store_true", help="Inspect without consuming ephemeral patches")
+
+    conflict_sync = conflict_sub.add_parser("sync", help="Force-sync local Git WIP presence snapshot")
+    conflict_sync.add_argument("--workspace-path", default=".")
+    conflict_sync.add_argument("--only-current-repo", action="store_true")
     return parser
 
 
@@ -784,6 +814,38 @@ def dispatch(
         return sidecar.doctor_context(args.workspace_path, check_llm=args.check_llm)
     if command == "health":
         return sidecar.health()
+    if command == "conflict":
+        if args.conflict_command == "check":
+            return sidecar.check_conflicts(
+                workspace_path=args.workspace_path,
+                target_files=list(args.files or []) or None,
+                include_related_repos=not bool(args.only_current_repo),
+                include_stale=bool(args.include_stale),
+            )
+        if args.conflict_command == "review":
+            return sidecar.review_conflicts(
+                workspace_path=args.workspace_path,
+                target_files=list(args.files or []) or None,
+                peers=list(args.peers or []) or None,
+                exchange_mode=args.mode,
+                goal=args.goal,
+                wait_seconds=float(args.wait),
+                include_related_repos=not bool(args.only_current_repo),
+                include_stale=bool(args.include_stale),
+                force_fanout=bool(args.force_fanout),
+                trigger_source="cli",
+            )
+        if args.conflict_command == "status":
+            return sidecar.get_conflict_review_status(
+                args.review_id,
+                consume_payloads=not bool(args.peek),
+            )
+        if args.conflict_command == "sync":
+            return sidecar.sync_conflict_presence(
+                workspace_path=args.workspace_path,
+                force=True,
+                all_workspaces=not bool(args.only_current_repo),
+            )
     return {"status": "unknown_command", "command": command}
 
 

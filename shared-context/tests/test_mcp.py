@@ -2337,12 +2337,13 @@ def test_consumer_tool_surface_is_complete_for_product_consumption() -> None:
     registry = set(tool_registry())
     enabled = set(CONSUMER_MCP_TOOL_NAMES)
 
-    assert len(enabled) == len(CONSUMER_MCP_TOOL_NAMES) == 10
+    assert len(enabled) == len(CONSUMER_MCP_TOOL_NAMES) == 11
     assert enabled <= registry
     assert {
         "shared_context_setup", "consult_context", "read_context", "manage_context_access",
         "handoff_work_intent", "inbox_work_intents", "manage_my_methods",
         "query_project_progress", "update_project_progress", "get_module_brief",
+        "review_conflicts",
     } == enabled
     assert {
         "consume_user_handbook_tool",

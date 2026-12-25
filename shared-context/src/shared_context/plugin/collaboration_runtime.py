@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from uuid import uuid4
@@ -10,9 +11,15 @@ from ..contracts.models import ContextEvent
 from ..contracts.policy import PolicyGate
 from ..contracts.utils import now_iso
 from ..contracts.work_intent import (
+    AGENT_ACTIONABLE_COLLABORATION_MODES,
     build_inbound_collaboration_prompt,
     build_reply_continuation_prompt,
     format_human_readable_intent,
+    work_intent_id,
+)
+from ..contracts.conflict_review import (
+    CONFLICT_REVIEW_NOTIFICATION_EVENT,
+    CONFLICT_REVIEW_RESULT_EVENT,
 )
 from .agent_launcher import (
     VisibleAgentLauncher,
@@ -109,8 +116,104 @@ class CollaborationCoordinator:
         if not isinstance(notification, dict):
             return {"status": "invalid_request", "reason": "notification_object_required"}
         event_type = str(notification.get("event_type") or "").strip()
-        if event_type not in {"work_intent_handoff", "work_intent_reply", "reply_preview"}:
+        if event_type not in {
+            "work_intent_handoff",
+            "work_intent_reply",
+            "reply_preview",
+            CONFLICT_REVIEW_NOTIFICATION_EVENT,
+            CONFLICT_REVIEW_RESULT_EVENT,
+        }:
             return {"status": "invalid_request", "reason": "unsupported_notification_event_type"}
+
+        if event_type == CONFLICT_REVIEW_NOTIFICATION_EVENT:
+            review_id = str(notification.get("review_id") or "").strip()
+            if self.sidecar.conflicts.can_auto_respond_from_grant(notification):
+                notif_copy = dict(notification)
+                threading.Thread(
+                    target=self.sidecar.conflicts.try_auto_respond_from_grant,
+                    args=(notif_copy,),
+                    name="shared-context-conflict-auto-grant",
+                    daemon=True,
+                ).start()
+                identity = self.sidecar.state.get_identity()
+                self.sidecar.audit.record(
+                    "conflict_review_auto_responded",
+                    actor_user_id=identity.user_id if identity else "",
+                    action="auto_respond_grant",
+                    decision="allow",
+                    reason="active_short_grant",
+                    resource_id=review_id,
+                    payload={
+                        "requester_user_id": str(notification.get("requester_user_id") or ""),
+                        "repo_key": str(notification.get("repo_key") or ""),
+                        "file_count": int(notification.get("file_count") or len(notification.get("files") or [])),
+                    },
+                )
+                return {
+                    "status": "ok",
+                    "event_key": f"conflict:{review_id}",
+                    "auto_responded": True,
+                    "popup_spawned": False,
+                }
+            event_key = f"conflict:{review_id}"
+            enriched = dict(notification)
+            matched_ws = self._match_workspace_path(str(enriched.get("workspace_id") or ""))
+            if matched_ws and not enriched.get("matched_workspace_path"):
+                enriched["matched_workspace_path"] = matched_ws
+            is_new = self.store.enqueue_notification(event_key, enriched)
+            popup_spawned = False
+            if is_new and spawn_ui:
+                bound_port = int(getattr(self.sidecar, "_bound_local_port", 0) or 0)
+                popup_spawned = spawn_desktop_popup(
+                    self.paths.root,
+                    team_home=self.paths.team_root,
+                    sidecar_port=bound_port,
+                )
+            return {
+                "status": "ok",
+                "event_key": event_key,
+                "is_new": is_new,
+                "popup_spawned": popup_spawned,
+            }
+
+        if event_type == CONFLICT_REVIEW_RESULT_EVENT:
+            review_id = str(notification.get("review_id") or "").strip()
+            peer_uid = str(notification.get("peer_user_id") or "").strip()
+            event_key = f"conflict_result:{review_id}:{peer_uid}"
+            enriched = dict(notification)
+            peer_label = str(enriched.get("peer_display_name") or peer_uid or "同事")
+            resp_mode = str(enriched.get("response_mode") or "")
+            summary_preview = str(enriched.get("summary_preview") or enriched.get("note") or "").strip()
+            injection_text = (
+                f"[shared-context 冲突预审回执] 同事 {peer_label} 已响应冲突预审 {review_id}"
+                f"（方式={resp_mode}，状态={enriched.get('review_status', '')}）。"
+                + (f"摘要：{summary_preview[:240]} " if summary_preview else "")
+                + f"可调用 review_conflicts(action='status', review_id='{review_id}') 获取完整冲突评估。"
+            )
+            self.store.enqueue_session_injection(
+                prompt_text=injection_text,
+                handoff_id=review_id,
+                thread_id=review_id,
+                reply_id=f"{review_id}:{peer_uid}",
+                agent="",
+                session_id="",
+                workspace_path=self._match_workspace_path(str(enriched.get("workspace_id") or "")),
+            )
+            is_new = self.store.enqueue_notification(event_key, enriched)
+            popup_spawned = False
+            if is_new and spawn_ui:
+                bound_port = int(getattr(self.sidecar, "_bound_local_port", 0) or 0)
+                popup_spawned = spawn_desktop_popup(
+                    self.paths.root,
+                    team_home=self.paths.team_root,
+                    sidecar_port=bound_port,
+                )
+            return {
+                "status": "ok",
+                "event_key": event_key,
+                "is_new": is_new,
+                "popup_spawned": popup_spawned,
+            }
 
         handoff_id = str(notification.get("handoff_id") or "").strip()
         reply_id = str(notification.get("reply_id") or "").strip()
@@ -258,6 +361,13 @@ class CollaborationCoordinator:
                 if not isinstance(item, dict):
                     continue
                 if str(item.get("recipient_status") or "pending") != "pending":
+                    hid = str(item.get("handoff_id") or "").strip()
+                    if hid:
+                        self.store.mark_handoff_notifications_handled(
+                            hid,
+                            status="synced_handled",
+                            include_previews=False,
+                        )
                     continue
                 res = self.on_incoming_notification(
                     {
@@ -293,6 +403,23 @@ class CollaborationCoordinator:
                 )
                 if res.get("is_new"):
                     new_count += 1
+        try:
+            pending_conflicts = self.sidecar.team.list_pending_conflict_reviews(limit=20)
+            if isinstance(pending_conflicts, dict) and pending_conflicts.get("status") == "ok":
+                for item in pending_conflicts.get("items", []):
+                    if not isinstance(item, dict):
+                        continue
+                    res = self.on_incoming_notification(
+                        {
+                            "event_type": CONFLICT_REVIEW_NOTIFICATION_EVENT,
+                            **item,
+                        },
+                        spawn_ui=spawn_ui,
+                    )
+                    if res.get("is_new"):
+                        new_count += 1
+        except Exception:
+            pass
         return {"status": "ok", "new_notifications": new_count}
 
     def pending_popup_payload(self) -> dict[str, Any]:
@@ -306,7 +433,7 @@ class CollaborationCoordinator:
             for ws in self.sidecar.state.list_workspaces()
             if ws.enabled and ws.root_path
         ]
-        items = self.store.list_notifications(pending_only=True)
+        items = list(reversed(self.store.list_notifications(pending_only=True)))
         for item in items:
             notif = item.get("notification")
             if isinstance(notif, dict):
@@ -397,6 +524,24 @@ class CollaborationCoordinator:
         )
         return prompt, detail, image_paths
 
+    def _acknowledge_handoff_on_broker(
+        self,
+        handoff_id: str,
+        *,
+        note: str,
+    ) -> dict[str, Any]:
+        clean_hid = str(handoff_id or "").strip()
+        if not clean_hid:
+            return {}
+        try:
+            return self.sidecar.update_work_handoff_status(
+                clean_hid,
+                "acknowledged",
+                note=note,
+            )
+        except Exception:
+            return {}
+
     def handle_popup_action(
         self,
         payload: dict[str, Any],
@@ -410,40 +555,83 @@ class CollaborationCoordinator:
         handoff_id = str(payload.get("handoff_id") or "").strip()
         workspace_path = str(payload.get("workspace_path") or "").strip()
 
-        queued_item = next(
-            (item for item in self.store.list_notifications(pending_only=False) if item.get("event_key") == event_key),
-            None,
-        )
+        all_queued = self.store.list_notifications(pending_only=False)
+        queued_by_key = {
+            str(item.get("event_key") or "").strip(): item
+            for item in all_queued
+            if isinstance(item, dict) and str(item.get("event_key") or "").strip()
+        }
+        queued_item = queued_by_key.get(event_key)
         queued_notif = (queued_item or {}).get("notification") if isinstance(queued_item, dict) else {}
         if not isinstance(queued_notif, dict):
             queued_notif = {}
 
         if action == "dismiss":
-            self.store.mark_notification_handled(event_key, status="dismissed")
+            raw_keys = payload.get("event_keys")
+            target_keys: list[str] = []
+            if isinstance(raw_keys, list):
+                for raw_key in raw_keys:
+                    cleaned = str(raw_key or "").strip()
+                    if cleaned and cleaned not in target_keys:
+                        target_keys.append(cleaned)
+            if event_key and event_key not in target_keys:
+                target_keys.append(event_key)
+            self.store.mark_notifications_handled(target_keys, status="dismissed")
+
+            handoff_ids_to_ack: list[str] = []
+            for key in target_keys:
+                item = queued_by_key.get(key)
+                notif = item.get("notification") if isinstance(item, dict) and isinstance(item.get("notification"), dict) else {}
+                item_event_type = str(notif.get("event_type") or "")
+                item_hid = str(notif.get("handoff_id") or "").strip()
+                if item_event_type == "work_intent_handoff" and item_hid and item_hid not in handoff_ids_to_ack:
+                    handoff_ids_to_ack.append(item_hid)
+            if (
+                not handoff_ids_to_ack
+                and handoff_id
+                and str(payload.get("event_type") or queued_notif.get("event_type") or "") == "work_intent_handoff"
+            ):
+                handoff_ids_to_ack.append(handoff_id)
+
+            broker_acked: list[str] = []
+            note = str(payload.get("note") or "已关闭")
+            for hid in handoff_ids_to_ack:
+                ack_res = self._acknowledge_handoff_on_broker(hid, note=note)
+                if ack_res.get("status") == "ok":
+                    broker_acked.append(hid)
+
             self.sidecar.audit.record(
                 "collaboration_popup_action",
                 actor_user_id=actor_uid,
                 action="dismiss",
                 decision="allow",
                 reason="user_dismissed",
-                resource_id=handoff_id,
-                payload={"event_key": event_key},
+                resource_id=handoff_id or (handoff_ids_to_ack[0] if handoff_ids_to_ack else ""),
+                payload={
+                    "event_key": event_key,
+                    "event_keys": target_keys,
+                    "dismissed_count": len(target_keys),
+                    "broker_acked_handoffs": broker_acked,
+                },
             )
-            return {"status": "ok", "action": "dismiss", "event_key": event_key}
+            return {
+                "status": "ok",
+                "action": "dismiss",
+                "event_key": event_key,
+                "event_keys": target_keys,
+                "dismissed_count": len(target_keys),
+                **({"broker_acked_handoffs": broker_acked} if broker_acked else {}),
+            }
 
         if action == "acknowledge":
             event_type = str(payload.get("event_type") or queued_notif.get("event_type") or "work_intent_handoff")
             self.store.mark_notification_handled(event_key, status="acknowledged")
             broker_ack: dict[str, Any] = {}
             if event_type == "work_intent_handoff" and handoff_id:
-                try:
-                    broker_ack = self.sidecar.update_work_handoff_status(
-                        handoff_id,
-                        "acknowledged",
-                        note=str(payload.get("note") or "已阅"),
-                    )
-                except Exception:
-                    broker_ack = {}
+                broker_ack = self._acknowledge_handoff_on_broker(
+                    handoff_id,
+                    note=str(payload.get("note") or "已阅"),
+                )
             self.sidecar.audit.record(
                 "collaboration_popup_action",
                 actor_user_id=actor_uid,
@@ -459,6 +647,28 @@ class CollaborationCoordinator:
                 "event_key": event_key,
                 **({"broker_status": broker_ack.get("recipient_status")} if broker_ack.get("status") == "ok" else {}),
             }
+
+        if action == "conflict_respond":
+            review_id = str(payload.get("review_id") or queued_notif.get("review_id") or "").strip()
+            response_mode = str(payload.get("response_mode") or "patch").strip().casefold()
+            res = self.sidecar.respond_conflict_review(
+                review_id=review_id,
+                response_mode=response_mode,
+                repo_key=str(payload.get("repo_key") or queued_notif.get("repo_key") or ""),
+                workspace_id=str(payload.get("workspace_id") or queued_notif.get("workspace_id") or ""),
+                files=list(payload.get("files") or queued_notif.get("files") or []),
+                requester_user_id=str(payload.get("requester_user_id") or queued_notif.get("requester_user_id") or ""),
+                requester_display_name=str(payload.get("requester_display_name") or queued_notif.get("requester_display_name") or ""),
+                goal=str(payload.get("goal") or queued_notif.get("goal") or ""),
+                note=str(payload.get("note") or ""),
+                summary_text=str(payload.get("summary_text") or ""),
+                remember_grant=bool(payload.get("remember_grant", False)),
+                agent=str(payload.get("agent") or "codex"),
+                dry_run=dry_run,
+            )
+            if res.get("status") in {"ok", "fallback_clipboard"} and event_key:
+                self.store.mark_notification_handled(event_key, status=f"conflict_{response_mode}")
+            return res
 
         if action == "quick_reply":
             text = str(payload.get("text") or "").strip()
@@ -516,6 +726,11 @@ class CollaborationCoordinator:
                         body = str(queued_notif.get("goal") or queued_notif.get("next_action") or "").strip()
                     plain = f"{title}\n\n{body}".strip() if title and body else (title or body)
                 copied = True if dry_run else copy_text_to_clipboard(plain)
+                if copied and bool(payload.get("mark_handled", True)):
+                    if event_key:
+                        self.store.mark_notification_handled(event_key, status="copied")
+                    if event_type == "work_intent_handoff" and handoff_id:
+                        self._acknowledge_handoff_on_broker(handoff_id, note="已复制内容")
                 self.sidecar.audit.record(
                     "collaboration_popup_action",
                     actor_user_id=actor_uid,
@@ -556,6 +771,11 @@ class CollaborationCoordinator:
                 )
             archive = self.store.archive_prompt(prompt, label="copy")
             copied = True if dry_run else copy_text_to_clipboard(prompt)
+            if copied and bool(payload.get("mark_handled", True)):
+                if event_key:
+                    self.store.mark_notification_handled(event_key, status="copied")
+                if event_type == "work_intent_handoff" and handoff_id:
+                    self._acknowledge_handoff_on_broker(handoff_id, note="已复制内容")
             self.sidecar.audit.record(
                 "collaboration_popup_action",
                 actor_user_id=actor_uid,
@@ -637,7 +857,7 @@ class CollaborationCoordinator:
                     window_title=f"shared-context 续接 | {target_agent}",
                     dry_run=dry_run,
                 )
-                if launch.get("status") == "ok":
+                if launch.get("status") in {"ok", "fallback_clipboard"}:
                     # Consume pending hook injection so it won't double-inject.
                     self.store.claim_session_injections(
                         agent=target_agent,
@@ -678,7 +898,12 @@ class CollaborationCoordinator:
             requested_agent = str(payload.get("agent") or "codex").strip().casefold()
             requested_mode = str(payload.get("mode") or "interactive").strip().casefold()
             auto_reply = bool(payload.get("auto_reply", False))
-            collab_mode = str(queued_notif.get("collaboration_mode") or "handoff").strip()
+            launch_source = str(payload.get("source") or "desktop_popup").strip() or "desktop_popup"
+            collab_mode = str(
+                queued_notif.get("collaboration_mode")
+                or payload.get("collaboration_mode")
+                or "handoff"
+            ).strip()
             # Gate remote-initiated CLI interaction by dedicated personal permission!
             requires_remote_perm = (
                 collab_mode in {"quick_query", "collaborate"}
@@ -691,7 +916,7 @@ class CollaborationCoordinator:
                     ContextEvent(
                         actor_user_id=actor_uid,
                         action="remote_agent_interaction",
-                        source="desktop_popup",
+                        source=launch_source,
                         workspace_path=workspace_path,
                         resource_id=handoff_id,
                         payload={
@@ -714,6 +939,7 @@ class CollaborationCoordinator:
                             "agent": requested_agent,
                             "mode": requested_mode,
                             "collaboration_mode": collab_mode,
+                            "source": launch_source,
                         },
                     )
                     return {
@@ -724,7 +950,9 @@ class CollaborationCoordinator:
 
             ws_dir = workspace_path or str(
                 queued_notif.get("matched_workspace_path")
-                or self._match_workspace_path(str(queued_notif.get("workspace_id") or ""))
+                or self._match_workspace_path(
+                    str(queued_notif.get("workspace_id") or payload.get("workspace_id") or "")
+                )
                 or ""
             )
             if not ws_dir or not Path(ws_dir).is_dir():
@@ -778,6 +1006,66 @@ class CollaborationCoordinator:
             return launch
 
         return {"status": "invalid_request", "reason": f"unknown_popup_action:{action}"}
+
+    def handle_owner_cli_launch(
+        self,
+        payload: dict[str, Any],
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Handle an authenticated CLI launch request forwarded for the local owner (e.g. from Web Workspace)."""
+
+        identity = self.sidecar.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "reason": "local_identity_missing"}
+        actor_user_id = str(payload.get("actor_user_id") or "").strip()
+        if not actor_user_id or actor_user_id != identity.user_id:
+            return {"status": "forbidden", "reason": "owner_launch_identity_mismatch"}
+        handoff_id = str(payload.get("handoff_id") or "").strip()
+        try:
+            work_intent_id(handoff_id)
+        except ValueError:
+            return {"status": "invalid_request", "reason": "work_intent_id_invalid"}
+        agent = str(payload.get("agent") or "codex").strip().casefold()
+        if agent not in {"codex", "antigravity", "claude-code"}:
+            return {"status": "invalid_request", "reason": "unsupported_agent"}
+
+        # Verify the handoff directly from Broker when available so we never trust unverified mode/workspace.
+        detail = self.sidecar.read_work_intent(handoff_id=handoff_id)
+        if detail.get("status") == "ok":
+            collab_mode = str(detail.get("collaboration_mode") or "handoff").strip().casefold()
+            workspace_id = str(detail.get("workspace_id") or payload.get("workspace_id") or "").strip()
+        else:
+            collab_mode = str(payload.get("collaboration_mode") or "handoff").strip().casefold()
+            workspace_id = str(payload.get("workspace_id") or "").strip()
+
+        if collab_mode not in AGENT_ACTIONABLE_COLLABORATION_MODES:
+            return {
+                "status": "invalid_request",
+                "reason": "handoff_not_agent_actionable",
+                "hint": "该记录属于纯消息/日常通知，无需启动 CLI。",
+            }
+
+        mode = str(payload.get("mode") or ("quick_query" if collab_mode == "quick_query" else "interactive")).strip().casefold()
+        if mode not in {"interactive", "quick_query"}:
+            mode = "interactive"
+        auto_reply = bool(payload.get("auto_reply", False))
+        ws_dir = self._match_workspace_path(workspace_id)
+        return self.handle_popup_action(
+            {
+                "action": "launch",
+                "event_key": f"handoff:{handoff_id}",
+                "handoff_id": handoff_id,
+                "workspace_id": workspace_id,
+                "workspace_path": ws_dir,
+                "collaboration_mode": collab_mode,
+                "agent": agent,
+                "mode": mode,
+                "auto_reply": auto_reply,
+                "source": str(payload.get("source") or "web_workspace"),
+            },
+            dry_run=dry_run,
+        )
 
     def handle_launch_finished(
         self,
@@ -852,7 +1140,15 @@ class CollaborationCoordinator:
         reply_status = "none"
         reply_result: dict[str, Any] = {}
         if auto_reply_on_exit and reply_text and handoff_id:
-            if mode == "quick_query":
+            if handoff_id.startswith("crev_"):
+                reply_result = self.sidecar.respond_conflict_review(
+                    review_id=handoff_id,
+                    response_mode="ai_summary",
+                    summary_text=reply_text[:12000],
+                    note=f"由本机 {agent} 只读查验回传",
+                )
+                reply_status = "conflict_ai_replied" if reply_result.get("status") == "ok" else "reply_failed"
+            elif mode == "quick_query":
                 reply_result = self.sidecar.reply_work_handoff(
                     handoff_id=handoff_id,
                     summary=reply_text[:1800],

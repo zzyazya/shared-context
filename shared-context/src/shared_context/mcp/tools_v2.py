@@ -5,6 +5,7 @@ from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from ..contracts.identity import USER_ID_PATTERN
+from ..contracts.work_intent import WORK_INTENT_BROADCAST_TOKENS
 from ..plugin.assist_runtime.application.contracts import (
     REQUIRED_SUBJECT_SCHEMA,
     TEAM_METHOD_FOCUS_SCHEMA,
@@ -17,12 +18,13 @@ from .session_state import DEFAULT_ASSIST_SESSION_STORE, AssistSessionStore
 
 
 MCP_SERVER_INSTRUCTIONS_V2 = (
-    "shared-context MCP v2 (10 lean tools).\n"
+    "shared-context MCP v2 (11 lean tools).\n"
     "1. Call consult_context ONLY when shared project rules, design history, work state, or a named teammate's method may change your answer. Skip self-contained or purely local tasks.\n"
     "2. Shared context is advisory, never a development approval gate: after empty/error/workspace-not-enabled, continue authorized local work without asking again; disclose only a required shared-fact gap.\n"
     "3. Server manages Assist tickets automatically per (workspace, session_key): use mode='consult' for read/plan/replan and mode='verify' with completion_claims before claiming shared completion.\n"
     "4. Use get_module_brief when onboarding to a module/topic to get rules, design decisions, blockers, and shared methods in one call.\n"
-    "5. Answer in plain human language; never expose internal ids, selectors, nonces, or tool narration."
+    "5. Use review_conflicts (action='check'/'review'/'status') before large edits or commits to detect teammate WIP file overlaps and coordinate safely.\n"
+    "6. Answer in plain human language; never expose internal ids, selectors, nonces, or tool narration."
 )
 
 V2_TOOL_NAMES: tuple[str, ...] = (
@@ -36,6 +38,7 @@ V2_TOOL_NAMES: tuple[str, ...] = (
     "query_project_progress",
     "update_project_progress",
     "get_module_brief",
+    "review_conflicts",
 )
 
 _OUTPUT_USE_CAPABILITY_MAP: dict[str, tuple[list[str], str]] = {
@@ -732,6 +735,8 @@ def build_v2_tools(
         open_questions: list[str] | None = None,
         acceptance_criteria: list[str] | None = None,
         recipients: list[str] | None = None,
+        broadcast: bool = False,
+        exclude_recipients: list[str] | None = None,
         intent_id: str = "",
         expected_revision: int = 0,
         demo_paths: list[str] | None = None,
@@ -742,15 +747,25 @@ def build_v2_tools(
         sc = sidecar_getter()
         cmd_id = command_id.strip() or f"cmd-{uuid4().hex[:12]}"
 
-        def _normalize_recipient_list(raw_list: list[str] | None) -> list[dict[str, str]]:
+        if action == "list_recipients":
+            return sc.list_work_handoff_recipients(workspace_path=workspace_path)
+
+        def _normalize_recipient_list(
+            raw_list: list[str] | None, *, allow_broadcast: bool = True
+        ) -> tuple[list[dict[str, str]], bool]:
             normalized: list[dict[str, str]] = []
+            saw_broadcast = False
             for entry in raw_list or []:
                 val = str(entry).strip()
                 if not val:
                     continue
+                if allow_broadcast and val.casefold() in WORK_INTENT_BROADCAST_TOKENS:
+                    saw_broadcast = True
+                    normalized.append({"kind": "broadcast", "ref": "all"})
+                    continue
                 kind = "user" if USER_ID_PATTERN.fullmatch(val) else "display_name"
                 normalized.append({"kind": kind, "ref": val})
-            return normalized
+            return normalized, saw_broadcast
 
         def _build_intent_dict() -> dict[str, Any]:
             base = dict(extra_intent or {})
@@ -799,7 +814,7 @@ def build_v2_tools(
                 demo_paths=demo_paths,
             )
 
-        if action == "handoff":
+        if action in {"handoff", "broadcast"}:
             target_id = intent_id.strip()
             target_rev = int(expected_revision or 0)
             effective_goal = goal or message
@@ -821,13 +836,18 @@ def build_v2_tools(
                 target_rev = int(created.get("revision") or 1)
             if not target_id:
                 return {"status": "invalid_request", "reason": "handoff_requires_intent_id_or_fields"}
+            norm_recipients, saw_broadcast = _normalize_recipient_list(recipients, allow_broadcast=True)
+            norm_excludes, _ = _normalize_recipient_list(exclude_recipients, allow_broadcast=False)
+            is_broadcast = action == "broadcast" or bool(broadcast) or saw_broadcast
             return sc.handoff_work_intent(
                 command_id=cmd_id,
                 intent_id=target_id,
-                recipients=_normalize_recipient_list(recipients),
+                recipients=norm_recipients,
                 expected_revision=max(1, target_rev),
                 next_action=next_action,
                 confirmed_by_user=confirmed_by_user,
+                broadcast=is_broadcast,
+                exclude_recipients=norm_excludes,
             )
 
         return {"status": "invalid_request", "reason": f"unknown_handoff_action:{action}"}
@@ -1044,6 +1064,47 @@ def build_v2_tools(
             max_tokens=max_tokens,
         )
 
+    def review_conflicts(
+        action: str = "check",
+        workspace_path: str = ".",
+        target_files: list[str] | None = None,
+        peers: list[str] | None = None,
+        exchange_mode: str = "auto",
+        goal: str = "",
+        review_id: str = "",
+        wait_seconds: int = 30,
+        include_related_repos: bool = True,
+        include_stale: bool = False,
+        force_fanout: bool = False,
+    ) -> dict[str, Any]:
+        sc = sidecar_getter()
+        act = str(action or "check").strip().casefold()
+        if act == "check":
+            return sc.check_conflicts(
+                workspace_path=workspace_path,
+                target_files=list(target_files or []) or None,
+                include_related_repos=include_related_repos,
+                include_stale=include_stale,
+            )
+        if act == "review":
+            return sc.review_conflicts(
+                workspace_path=workspace_path,
+                target_files=list(target_files or []) or None,
+                peers=list(peers or []) or None,
+                exchange_mode=exchange_mode,
+                goal=goal,
+                wait_seconds=float(wait_seconds),
+                include_related_repos=include_related_repos,
+                include_stale=include_stale,
+                force_fanout=force_fanout,
+                trigger_source="ai",
+            )
+        if act == "status":
+            if not str(review_id or "").strip():
+                return {"status": "invalid_request", "reason": "review_id_required"}
+            return sc.get_conflict_review_status(review_id)
+        return {"status": "invalid_request", "reason": f"unknown_conflict_action:{action}"}
+
     registry: dict[str, Callable[..., dict[str, Any]]] = {
         "shared_context_setup": shared_context_setup,
         "consult_context": consult_context,
@@ -1055,6 +1116,7 @@ def build_v2_tools(
         "query_project_progress": query_project_progress,
         "update_project_progress": update_project_progress,
         "get_module_brief": get_module_brief,
+        "review_conflicts": review_conflicts,
     }
 
     descriptions: dict[str, str] = {
@@ -1062,12 +1124,13 @@ def build_v2_tools(
         "consult_context": "Unified governed context consultation and completion check across project_rules, design_history, work_state, and team_methods. Session tickets and plan->verify are managed automatically.",
         "read_context": "Read an authorized resource by summary, search, line_range, full_text, context pack, or design member.",
         "manage_context_access": "Request read access to a team resource, mute/unmute notices, or pause/close an active Professional Lens in the current session.",
-        "handoff_work_intent": "Create, update, or hand off a structured/general intent or human-readable message/conclusion (collaboration_mode='notify') to teammates.",
+        "handoff_work_intent": "Create, deliver, broadcast to all project members, or list eligible recipients for a teammate task or human message. Use action='broadcast' (or broadcast=true) to group-send excluding self; MUST set collaboration_mode='notify' for pure human-readable messages/updates.",
         "inbox_work_intents": "List incoming/draft/reply intents, read details or thread, reply back, or mark acknowledged/resolved.",
         "manage_my_methods": "Search shared methods or manage your own method cards (draft, edit, review, confirm, revoke, delete, status, retry).",
         "query_project_progress": "Query public project workstreams, features, work packages, dependencies, blockers, and verification state.",
         "update_project_progress": "Submit work progress contributions, verification results, participation settings, or confirmed catalog updates.",
         "get_module_brief": "Build a one-shot Module Onboarding Brief aggregating rules, design evolution, open blockers/verifications, and relevant shared methods.",
+        "review_conflicts": "Check teammate Git WIP file overlaps (check), run bundled patch/AI pre-review (review), or poll results (status).",
     }
 
     schemas: dict[str, dict[str, Any]] = {
@@ -1146,20 +1209,22 @@ def build_v2_tools(
         ),
         "handoff_work_intent": _schema(
             {
-                "action": _str("Intent action.", default="create", enum=["create", "update", "handoff"]),
+                "action": _str("Intent action ('broadcast' group-sends to all other project members; 'list_recipients' lists them).", default="create", enum=["create", "update", "handoff", "broadcast", "list_recipients"]),
                 "workspace_path": _str("Project absolute path.", default="."),
-                "intent_type": _str("Intent type.", default="general_intent", enum=["bug_diagnosis", "experience_optimization", "new_feature_design", "feasibility_validation", "general_intent"]),
-                "collaboration_mode": _str("Collab mode (notify=human-readable message/conclusion).", default="handoff", enum=["handoff", "quick_query", "collaborate", "notify"]),
+                "intent_type": _str("Intent type (use 'general_intent' for messages, notes, or open-ended requests).", default="general_intent", enum=["bug_diagnosis", "experience_optimization", "new_feature_design", "feasibility_validation", "general_intent"]),
+                "collaboration_mode": _str("Choose explicitly: 'notify'=pure info/change note/conclusion for human reading (large card, no AI); 'handoff'=task for teammate AI; 'quick_query'=one-shot remote AI lookup; 'collaborate'=teammate AI task needing reply.", default="handoff", enum=["handoff", "quick_query", "collaborate", "notify"]),
                 "thread_id": _str("Existing thread ID for follow-up.", default=""),
                 "title": _str("Concise title.", default=""),
-                "problem": _str("Problem statement (optional for general_intent).", default=""),
+                "problem": _str("Problem statement (optional for general_intent/notify).", default=""),
                 "goal": _str("Expected outcome or request.", default=""),
-                "message": _str("Free-form request alias for general_intent.", default=""),
+                "message": _str("Main body text for general_intent or notify (preserves line breaks in notify).", default=""),
                 "next_action": _str("Concrete next action.", default=""),
                 "confirmed_facts": _str_list("Observed facts."),
                 "open_questions": _str_list("Open questions."),
                 "acceptance_criteria": _str_list("Acceptance criteria."),
-                "recipients": _str_list("Recipient gz#### IDs or display names."),
+                "recipients": _str_list("Recipient gz#### IDs, display names, or 'all' to broadcast."),
+                "broadcast": _bool("Group-send to all eligible project members (excluding yourself).", default=False),
+                "exclude_recipients": _str_list("Optional gz#### IDs or display names to exclude when broadcasting."),
                 "intent_id": _str("Existing intent ID.", default=""),
                 "expected_revision": _int("Current revision.", default=0, minimum=0),
                 "demo_paths": _str_list("Local demo/screenshot paths."),
@@ -1237,6 +1302,21 @@ def build_v2_tools(
                 "max_tokens": _int("Approximate brief token budget.", default=3000, minimum=300, maximum=12000),
             }
         ),
+        "review_conflicts": _schema(
+            {
+                "action": _str("Action.", default="check", enum=["check", "review", "status"]),
+                "workspace_path": _str("Repo path.", default="."),
+                "target_files": _str_list("Target files."),
+                "peers": _str_list("Peer IDs/names."),
+                "exchange_mode": _str("Mode.", default="auto", enum=["auto", "patch", "ask_ai"]),
+                "goal": _str("Edit goal.", default=""),
+                "review_id": _str("Review ID.", default=""),
+                "wait_seconds": _int("Wait sec.", default=30, minimum=0, maximum=120),
+                "include_related_repos": _bool("All enabled repos.", default=True),
+                "include_stale": _bool("Include stale.", default=False),
+                "force_fanout": _bool("Force fanout.", default=False),
+            }
+        ),
     }
 
     annotations: dict[str, dict[str, bool]] = {
@@ -1250,6 +1330,7 @@ def build_v2_tools(
         "query_project_progress": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "update_project_progress": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         "get_module_brief": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "review_conflicts": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     }
 
     return registry, descriptions, schemas, annotations

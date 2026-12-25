@@ -67,7 +67,7 @@ def test_mcp_v2_surface_size_and_discovery() -> None:
     assert resolve_mcp_surface("legacy") == MCP_SURFACE_LEGACY
     assert resolve_mcp_surface("all") == MCP_SURFACE_ALL
     assert CONSUMER_MCP_TOOL_NAMES == V2_TOOL_NAMES
-    assert len(CONSUMER_MCP_TOOL_NAMES) == 10
+    assert len(CONSUMER_MCP_TOOL_NAMES) == 11
     assert len(LEGACY_CONSUMER_MCP_TOOL_NAMES) == 31
 
     srv_v2 = build_mcp_server("consumer")

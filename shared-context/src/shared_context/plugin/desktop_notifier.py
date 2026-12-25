@@ -159,6 +159,8 @@ def _is_reading_card(notif: dict[str, Any]) -> bool:
     event_type = str(notif.get("event_type") or "work_intent_handoff")
     collab_mode = str(notif.get("collaboration_mode") or "handoff")
     exec_mode = str(notif.get("execution_mode") or "")
+    if event_type == "conflict_review_result":
+        return True
     if event_type == "work_intent_handoff" and collab_mode == "notify":
         return True
     if event_type == "work_intent_reply" and (collab_mode == "notify" or exec_mode == "human_message"):
@@ -169,6 +171,10 @@ def _is_reading_card(notif: dict[str, Any]) -> bool:
 def _card_tag(item: dict[str, Any]) -> tuple[str, str, str]:
     notif = item.get("notification") or {}
     event_type = str(notif.get("event_type") or "")
+    if event_type == "conflict_review_request":
+        return "冲突预审", "#FEF3C7", "#B45309"
+    if event_type == "conflict_review_result":
+        return "预审回执", "#E8F8EE", "#15803D"
     if event_type == "work_intent_reply":
         if _is_reading_card(notif):
             return "回复", "#E8F8EE", "#15803D"
@@ -220,7 +226,7 @@ def _draw_rounded_rect(
 
 
 class _PillButton:
-    """Crisp, rounded flat button with hover feedback."""
+    """Crisp, rounded flat button with hover feedback and DPI-safe auto width."""
 
     def __init__(
         self,
@@ -238,6 +244,7 @@ class _PillButton:
         height: int = 29,
         radius: int = 8,
         font: tuple[Any, ...] = ("Microsoft YaHei UI", 9),
+        min_pad_x: int = 22,
     ):
         self.tk = tk
         self.command = command
@@ -245,15 +252,16 @@ class _PillButton:
         self.hover_fill = hover_fill
         self.fg = fg
         self.outline = outline
-        self.width = width
+        self.min_pad_x = min_pad_x
         self.height = height
         self.radius = radius
         self.font = font
         self.text = text
         self.enabled = True
+        self.width = self._fit_width(text, width)
         self.canvas = tk.Canvas(
             parent,
-            width=width,
+            width=self.width,
             height=height,
             bg=bg_parent,
             highlightthickness=0,
@@ -266,14 +274,23 @@ class _PillButton:
         self.canvas.bind("<Leave>", self._on_leave)
         self.canvas.bind("<ButtonRelease-1>", self._on_click)
 
+    def _fit_width(self, text: str, requested: int) -> int:
+        try:
+            from tkinter import font as tkfont
+
+            measured = int(tkfont.Font(font=self.font).measure(text)) + self.min_pad_x
+            return max(int(requested), measured)
+        except Exception:
+            return int(requested)
+
     def pack(self, **kwargs: Any) -> None:
         self.canvas.pack(**kwargs)
 
     def set_text(self, text: str, *, width: int | None = None) -> None:
         self.text = text
-        if width is not None:
-            self.width = width
-            self.canvas.configure(width=width)
+        target = self.width if width is None else width
+        self.width = self._fit_width(text, target)
+        self.canvas.configure(width=self.width)
         self._redraw()
 
     def set_style(
@@ -400,6 +417,7 @@ def _run_tk_loop(
         "ai_drawer_open": False,
         "reply_placeholder": "",
         "reply_has_placeholder": True,
+        "dismissed_keys": set(),
         "drag_x": 0,
         "drag_y": 0,
     }
@@ -495,8 +513,17 @@ def _run_tk_loop(
     root.attributes("-topmost", True)
     root.configure(bg=border_col)
 
-    compact_width = 390
-    reading_width = 520
+    try:
+        dpi_scale = max(1.0, min(2.5, float(root.winfo_fpixels("1i")) / 96.0))
+    except Exception:
+        dpi_scale = 1.0
+
+    def s(px: int) -> int:
+        return max(1, int(round(px * dpi_scale)))
+
+    compact_width = s(420)
+    reading_width = s(520)
+    state["card_width"] = compact_width
     font_sender = ("Microsoft YaHei UI", 9, "bold")
     font_tag = ("Microsoft YaHei UI", 8)
     font_title = ("Microsoft YaHei UI", 10, "bold")
@@ -583,13 +610,52 @@ def _run_tk_loop(
     close_lbl.pack(side="right")
     close_lbl.bind("<Enter>", lambda _e: close_lbl.configure(fg=text_primary, bg="#E7EAF0"))
     close_lbl.bind("<Leave>", lambda _e: close_lbl.configure(fg=text_muted, bg=card_bg))
-    close_lbl.bind("<ButtonRelease-1>", lambda _e: root.destroy())
+    close_lbl.bind("<ButtonRelease-1>", lambda _e: on_dismiss_current())
 
-    # Queue pager (only packed when >1 card)
-    pager_frame = tk.Frame(header, bg=card_bg)
-    prev_lbl = tk.Label(pager_frame, text="‹", bg=card_bg, fg=text_muted, font=("Segoe UI", 10), padx=4, cursor="hand2")
-    count_lbl = tk.Label(pager_frame, text="", bg=card_bg, fg=text_muted, font=font_small)
-    next_lbl = tk.Label(pager_frame, text="›", bg=card_bg, fg=text_muted, font=("Segoe UI", 10), padx=4, cursor="hand2")
+    # Prominent high-contrast queue pager pill (only packed when >1 card)
+    pager_bg = "#EEF2FF"
+    pager_hover_bg = "#E0E7FF"
+    pager_frame = tk.Frame(
+        header,
+        bg=pager_bg,
+        highlightthickness=1,
+        highlightbackground="#A5B4FC",
+        padx=s(2),
+        pady=s(1),
+    )
+    prev_lbl = tk.Label(
+        pager_frame,
+        text="‹",
+        bg=pager_bg,
+        fg="#4338CA",
+        font=("Segoe UI", 10, "bold"),
+        padx=s(5),
+        pady=0,
+        cursor="hand2",
+    )
+    count_lbl = tk.Label(
+        pager_frame,
+        text="",
+        bg=pager_bg,
+        fg="#1E1B4B",
+        font=("Microsoft YaHei UI", 9, "bold"),
+        padx=s(3),
+        pady=0,
+    )
+    next_lbl = tk.Label(
+        pager_frame,
+        text="›",
+        bg=pager_bg,
+        fg="#4338CA",
+        font=("Segoe UI", 10, "bold"),
+        padx=s(5),
+        pady=0,
+        cursor="hand2",
+    )
+    prev_lbl.bind("<Enter>", lambda _e: prev_lbl.configure(bg=pager_hover_bg))
+    prev_lbl.bind("<Leave>", lambda _e: prev_lbl.configure(bg=pager_bg))
+    next_lbl.bind("<Enter>", lambda _e: next_lbl.configure(bg=pager_hover_bg))
+    next_lbl.bind("<Leave>", lambda _e: next_lbl.configure(bg=pager_bg))
     prev_lbl.pack(side="left")
     count_lbl.pack(side="left")
     next_lbl.pack(side="left")
@@ -793,6 +859,25 @@ def _run_tk_loop(
             quick_reply_entry.focus_set()
             return
         notif = item.get("notification") or {}
+        if str(notif.get("event_type") or "") == "conflict_review_request":
+            res = post_action(
+                {
+                    "action": "conflict_respond",
+                    "event_key": item.get("event_key", ""),
+                    "review_id": notif.get("review_id", ""),
+                    "response_mode": "declined",
+                    "note": text,
+                }
+            )
+            if res.get("status") == "ok":
+                ek = str(item.get("event_key") or "").strip()
+                if ek:
+                    state["dismissed_keys"].add(ek)
+                set_notice("已告知对方暂不共享", "#15803D")
+                root.after(700, lambda k=ek: remove_card_by_key(k))
+            else:
+                set_notice(f"回复失败：{res.get('reason', 'error')}", "#DC2626")
+            return
         res = post_action(
             {
                 "action": "quick_reply",
@@ -806,8 +891,11 @@ def _run_tk_loop(
                 _reset_quick_reply_input(state["reply_placeholder"])
                 set_notice(f"预览模式：已发送快捷回复「{text[:24]}」", "#15803D")
             else:
+                ek = str(item.get("event_key") or "").strip()
+                if ek:
+                    state["dismissed_keys"].add(ek)
                 set_notice("已发送回复", "#15803D")
-                root.after(700, remove_current_card)
+                root.after(700, lambda k=ek: remove_card_by_key(k))
         else:
             set_notice(f"回复失败：{res.get('reason', 'error')}", "#DC2626")
 
@@ -822,15 +910,16 @@ def _run_tk_loop(
         hover_fill="#E2E5EC",
         fg=text_muted,
         outline="#DFE3EA",
-        width=52,
-        height=24,
-        radius=6,
+        width=s(52),
+        height=s(24),
+        radius=s(6),
         font=font_small,
+        min_pad_x=s(20),
     )
     quick_reply_send_btn.pack(side="right")
 
     # Subtle expandable AI drawer (ONLY for large reading cards when user clicks 转给 AI)
-    ai_drawer = tk.Frame(content, bg="#EEF1F6", padx=10, pady=7)
+    ai_drawer = tk.Frame(content, bg="#EEF1F6", padx=s(10), pady=s(7))
     drawer_seg_frame = tk.Frame(ai_drawer, bg="#E2E6EE", padx=2, pady=2)
     drawer_seg_frame.pack(side="left")
 
@@ -858,12 +947,17 @@ def _run_tk_loop(
         font=font_small,
         anchor="w",
         justify="left",
-        wraplength=compact_width - 34,
+        wraplength=compact_width - s(36),
     )
 
     # --- Bottom control bar ---
-    footer = tk.Frame(outer, bg=card_bg, padx=14, pady=11)
+    # Pack right_actions FIRST so Copy and Primary buttons can never be squeezed out
+    # by left-side agent pills on high-DPI displays.
+    footer = tk.Frame(outer, bg=card_bg, padx=s(14), pady=s(11))
     footer.pack(fill="x")
+
+    right_actions = tk.Frame(footer, bg=card_bg)
+    right_actions.pack(side="right", padx=(s(8), 0))
 
     # Left (compact mode): segmented agent selector pill
     seg_frame = tk.Frame(footer, bg=track_bg, padx=2, pady=2)
@@ -899,8 +993,8 @@ def _run_tk_loop(
                     bg=inactive_bg,
                     fg=text_muted,
                     font=font_small,
-                    padx=9,
-                    pady=4,
+                    padx=s(7),
+                    pady=s(3),
                     cursor="hand2",
                 )
                 lbl.pack(side="left")
@@ -923,7 +1017,7 @@ def _run_tk_loop(
         highlightthickness=0,
         cursor="hand2",
     )
-    reply_chk.pack(side="left", padx=(8, 0))
+    reply_chk.pack(side="left", padx=(s(6), 0))
 
     drawer_reply_chk = tk.Checkbutton(
         ai_drawer,
@@ -999,11 +1093,82 @@ def _run_tk_loop(
         state["index"] = min(state["index"], len(state["cards"]) - 1)
         render_card()
 
+    def remove_card_by_key(event_key: str) -> None:
+        clean_key = str(event_key or "").strip()
+        if not clean_key:
+            remove_current_card()
+            return
+        idx = next(
+            (i for i, card in enumerate(state["cards"]) if str(card.get("event_key") or "").strip() == clean_key),
+            None,
+        )
+        if idx is None:
+            if not state["cards"]:
+                root.destroy()
+            return
+        state["cards"].pop(idx)
+        if not state["cards"]:
+            root.destroy()
+            return
+        if state["index"] > idx:
+            state["index"] -= 1
+        state["index"] = max(0, min(state["index"], len(state["cards"]) - 1))
+        render_card()
+
+    def on_dismiss_current() -> None:
+        item = current_card()
+        if item is None:
+            root.destroy()
+            return
+        ek = str(item.get("event_key") or "").strip()
+        notif = item.get("notification") or {}
+        if ek:
+            state["dismissed_keys"].add(ek)
+            post_action(
+                {
+                    "action": "dismiss",
+                    "event_key": ek,
+                    "event_type": str(notif.get("event_type") or ""),
+                    "handoff_id": str(notif.get("handoff_id") or ""),
+                }
+            )
+        remove_card_by_key(ek)
+
+    # Never wipe unread cards at once when multiple cards are queued: closing only dismisses current page.
+    root.protocol("WM_DELETE_WINDOW", on_dismiss_current)
+
     def on_copy() -> None:
         item = current_card()
         if item is None:
             return
         notif = item.get("notification") or {}
+        if notif.get("event_type") == "conflict_review_request":
+            rec_mode = str(notif.get("recommended_mode") or "patch")
+            alt_mode = "declined" if rec_mode == "ask_ai" else "ai_summary"
+            ek = str(item.get("event_key") or "").strip()
+            res = post_action(
+                {
+                    "action": "conflict_respond",
+                    "event_key": ek,
+                    "review_id": notif.get("review_id", ""),
+                    "repo_key": notif.get("repo_key", ""),
+                    "workspace_id": notif.get("workspace_id", ""),
+                    "files": notif.get("files", []),
+                    "requester_user_id": notif.get("requester_user_id", ""),
+                    "requester_display_name": notif.get("requester_display_name", ""),
+                    "goal": notif.get("goal", ""),
+                    "response_mode": alt_mode,
+                    "agent": state["selected_agent"],
+                }
+            )
+            if res.get("status") in {"ok", "fallback_clipboard"}:
+                if ek:
+                    state["dismissed_keys"].add(ek)
+                set_notice("已启动本机 AI 查验回传" if alt_mode == "ai_summary" else "已拒绝本次共享", "#15803D")
+                root.after(700, lambda k=ek: remove_card_by_key(k))
+            else:
+                set_notice(f"操作失败：{res.get('reason', 'error')}", "#DC2626")
+            return
         if notif.get("event_type") == "reply_preview":
             draft = edit_box.get("1.0", "end").strip()
             copy_text_to_clipboard(draft)
@@ -1021,6 +1186,9 @@ def _run_tk_loop(
             }
         )
         if res.get("status") == "ok":
+            ek = str(item.get("event_key") or "").strip()
+            if ek:
+                state["dismissed_keys"].add(ek)
             set_notice("已复制到剪贴板", "#15803D")
         else:
             set_notice(f"复制失败：{res.get('reason', 'error')}", "#DC2626")
@@ -1029,13 +1197,14 @@ def _run_tk_loop(
         item = current_card()
         if item is None:
             return
+        ek = str(item.get("event_key") or "").strip()
         notif = item.get("notification") or {}
         event_type = str(notif.get("event_type") or "work_intent_handoff")
         if event_type == "work_intent_reply":
             res = post_action(
                 {
                     "action": "continue_reply",
-                    "event_key": item.get("event_key", ""),
+                    "event_key": ek,
                     "handoff_id": notif.get("handoff_id", ""),
                     "reply_id": notif.get("reply_id", ""),
                     "agent": state["selected_agent"],
@@ -1047,7 +1216,7 @@ def _run_tk_loop(
             res = post_action(
                 {
                     "action": "launch",
-                    "event_key": item.get("event_key", ""),
+                    "event_key": ek,
                     "handoff_id": notif.get("handoff_id", ""),
                     "agent": state["selected_agent"],
                     "mode": "interactive",
@@ -1059,10 +1228,14 @@ def _run_tk_loop(
             if res.get("preview"):
                 set_notice(f"预览模式：已转交 {state['selected_agent']} 启动可见终端", "#15803D")
             else:
-                remove_current_card()
+                if ek:
+                    state["dismissed_keys"].add(ek)
+                remove_card_by_key(ek)
         elif res.get("status") == "fallback_clipboard":
+            if ek:
+                state["dismissed_keys"].add(ek)
             set_notice("已复制指令并唤起桌面端", "#15803D")
-            root.after(1400, remove_current_card)
+            root.after(1400, lambda k=ek: remove_card_by_key(k))
         elif res.get("status") == "forbidden":
             set_notice("未开启远程 CLI 交互权限，请先开启或取消勾选「回传」", "#B45309")
         else:
@@ -1077,10 +1250,11 @@ def _run_tk_loop(
         fill=accent_fill,
         hover_fill=accent_hover,
         fg="#FFFFFF",
-        width=68,
-        height=26,
-        radius=6,
+        width=s(68),
+        height=s(26),
+        radius=s(6),
         font=font_small,
+        min_pad_x=s(20),
     )
     drawer_launch_btn.pack(side="right")
 
@@ -1088,6 +1262,7 @@ def _run_tk_loop(
         item = current_card()
         if item is None:
             return
+        ek = str(item.get("event_key") or "").strip()
         notif = item.get("notification") or {}
         event_type = str(notif.get("event_type") or "work_intent_handoff")
 
@@ -1095,15 +1270,46 @@ def _run_tk_loop(
             res = post_action(
                 {
                     "action": "acknowledge",
-                    "event_key": item.get("event_key", ""),
+                    "event_key": ek,
                     "event_type": event_type,
                     "handoff_id": notif.get("handoff_id", ""),
                 }
             )
             if res.get("status") == "ok":
-                remove_current_card()
+                if ek:
+                    state["dismissed_keys"].add(ek)
+                remove_card_by_key(ek)
             else:
                 set_notice(f"操作失败：{res.get('reason', 'error')}", "#DC2626")
+            return
+
+        if event_type == "conflict_review_request":
+            rec_mode = str(notif.get("recommended_mode") or "patch")
+            resp_mode = "ai_summary" if rec_mode == "ask_ai" else "patch"
+            res = post_action(
+                {
+                    "action": "conflict_respond",
+                    "event_key": ek,
+                    "review_id": notif.get("review_id", ""),
+                    "repo_key": notif.get("repo_key", ""),
+                    "workspace_id": notif.get("workspace_id", ""),
+                    "files": notif.get("files", []),
+                    "requester_user_id": notif.get("requester_user_id", ""),
+                    "requester_display_name": notif.get("requester_display_name", ""),
+                    "goal": notif.get("goal", ""),
+                    "response_mode": resp_mode,
+                    "remember_grant": bool(auto_reply_var.get()),
+                    "agent": state["selected_agent"],
+                }
+            )
+            if res.get("status") in {"ok", "fallback_clipboard"}:
+                if ek:
+                    state["dismissed_keys"].add(ek)
+                msg = "已启动本机 AI 查验回传" if resp_mode == "ai_summary" else "已发送差异补丁给对方预审"
+                set_notice(msg, "#15803D")
+                root.after(700, lambda k=ek: remove_card_by_key(k))
+            else:
+                set_notice(f"预审回传失败：{res.get('reason', 'error')}", "#DC2626")
             return
 
         if event_type == "reply_preview":
@@ -1111,7 +1317,7 @@ def _run_tk_loop(
             res = post_action(
                 {
                     "action": "confirm_reply",
-                    "event_key": item.get("event_key", ""),
+                    "event_key": ek,
                     "handoff_id": notif.get("handoff_id", ""),
                     "summary": edited[:1800],
                     "details": edited,
@@ -1122,7 +1328,9 @@ def _run_tk_loop(
                 }
             )
             if res.get("status") == "ok":
-                remove_current_card()
+                if ek:
+                    state["dismissed_keys"].add(ek)
+                remove_card_by_key(ek)
             else:
                 set_notice(f"回传失败：{res.get('reason', 'error')}", "#DC2626")
             return
@@ -1131,7 +1339,7 @@ def _run_tk_loop(
             res = post_action(
                 {
                     "action": "continue_reply",
-                    "event_key": item.get("event_key", ""),
+                    "event_key": ek,
                     "handoff_id": notif.get("handoff_id", ""),
                     "reply_id": notif.get("reply_id", ""),
                     "agent": state["selected_agent"],
@@ -1139,11 +1347,13 @@ def _run_tk_loop(
                 }
             )
             if res.get("status") in {"ok", "fallback_clipboard", "hook_armed"}:
+                if ek:
+                    state["dismissed_keys"].add(ek)
                 if res.get("status") == "fallback_clipboard":
                     set_notice("已复制并挂载原对话 Hook，切回原对话继续即可", "#15803D")
-                    root.after(1400, remove_current_card)
+                    root.after(1400, lambda k=ek: remove_card_by_key(k))
                 else:
-                    remove_current_card()
+                    remove_card_by_key(ek)
             else:
                 set_notice(f"续接失败：{res.get('reason', 'error')}", "#DC2626")
             return
@@ -1153,7 +1363,7 @@ def _run_tk_loop(
         res = post_action(
             {
                 "action": "launch",
-                "event_key": item.get("event_key", ""),
+                "event_key": ek,
                 "handoff_id": notif.get("handoff_id", ""),
                 "agent": state["selected_agent"],
                 "mode": exec_mode,
@@ -1165,17 +1375,21 @@ def _run_tk_loop(
             if res.get("preview"):
                 set_notice(f"预览模式：将以 {state['selected_agent']} 启动可见终端", "#15803D")
             else:
-                remove_current_card()
+                if ek:
+                    state["dismissed_keys"].add(ek)
+                remove_card_by_key(ek)
         elif res.get("status") == "fallback_clipboard":
+            if ek:
+                state["dismissed_keys"].add(ek)
             set_notice("已复制指令并唤起桌面端", "#15803D")
-            root.after(1400, remove_current_card)
+            root.after(1400, lambda k=ek: remove_card_by_key(k))
         elif res.get("status") == "forbidden":
             set_notice("未开启远程 CLI 交互权限，请先开启或点「复制」", "#B45309")
         else:
             set_notice(f"启动失败：{res.get('reason', 'error')}", "#DC2626")
 
     primary_btn = _PillButton(
-        footer,
+        right_actions,
         tk=tk,
         text="启动",
         command=on_primary,
@@ -1183,15 +1397,16 @@ def _run_tk_loop(
         fill=accent_fill,
         hover_fill=accent_hover,
         fg="#FFFFFF",
-        width=68,
-        height=28,
-        radius=7,
+        width=s(66),
+        height=s(28),
+        radius=s(7),
         font=font_btn,
+        min_pad_x=s(22),
     )
     primary_btn.pack(side="right")
 
     copy_btn = _PillButton(
-        footer,
+        right_actions,
         tk=tk,
         text="复制",
         command=on_copy,
@@ -1200,12 +1415,13 @@ def _run_tk_loop(
         hover_fill="#EEF0F4",
         fg=text_secondary,
         outline=border_col,
-        width=54,
-        height=28,
-        radius=7,
+        width=s(54),
+        height=s(28),
+        radius=s(7),
         font=font_body,
+        min_pad_x=s(20),
     )
-    copy_btn.pack(side="right", padx=(0, 6))
+    copy_btn.pack(side="right", padx=(0, s(6)))
 
     def on_prev(_event: Any = None) -> None:
         if state["cards"]:
@@ -1221,14 +1437,29 @@ def _run_tk_loop(
     next_lbl.bind("<ButtonRelease-1>", on_next)
 
     def position_bottom_right() -> None:
-        _left, _top, right, bottom = _windows_work_area()
-        w = int(state["card_width"])
+        left, top, right, bottom = _windows_work_area()
+        work_w = max(s(400), right - left)
+        base_w = int(state["card_width"])
+        req_w = max(
+            base_w,
+            footer.winfo_reqwidth() + s(8),
+            header.winfo_reqwidth() + s(8),
+            ai_drawer.winfo_reqwidth() + s(36) if ai_drawer.winfo_ismapped() else 0,
+        )
+        w = min(work_w - s(32), req_w)
+        wrap_w = max(s(220), w - s(36))
+        if int(title_lbl.cget("wraplength")) != wrap_w:
+            title_lbl.configure(wraplength=wrap_w)
+            subtitle_lbl.configure(wraplength=wrap_w)
+            body_lbl.configure(wraplength=wrap_w)
+            notice_lbl.configure(wraplength=wrap_w)
+            root.update_idletasks()
         if state["reading_mode"]:
-            h = max(300, min(560, root.winfo_reqheight()))
+            h = max(s(300), min(s(560), root.winfo_reqheight()))
         else:
-            h = max(168, min(320, root.winfo_reqheight()))
-        x = right - w - 16
-        y = bottom - h - 16
+            h = max(s(168), min(s(340), root.winfo_reqheight()))
+        x = right - w - s(16)
+        y = bottom - h - s(16)
         root.geometry(f"{w}x{h}+{x}+{y}")
 
     def truncate_summary(text: str, limit: int = 128) -> str:
@@ -1269,9 +1500,9 @@ def _run_tk_loop(
 
         total = len(state["cards"])
         if total > 1:
-            count_lbl.configure(text=f"{state['index'] + 1}/{total}")
+            count_lbl.configure(text=f"{state['index'] + 1} / {total}")
             if not pager_frame.winfo_ismapped():
-                pager_frame.pack(side="right", padx=(0, 6))
+                pager_frame.pack(side="right", padx=(0, s(6)))
         elif pager_frame.winfo_ismapped():
             pager_frame.pack_forget()
 
@@ -1305,8 +1536,33 @@ def _run_tk_loop(
             if w.winfo_ismapped():
                 w.pack_forget()
         escalate_lbl.configure(text="转给 AI ▾")
+        reply_chk.configure(text="自动回传")
+        copy_btn.set_text("复制", width=s(54))
 
         if reading_mode:
+            if event_type == "conflict_review_result":
+                peer_name = str(notif.get("peer_display_name") or notif.get("peer_user_id") or "同事")
+                sender_lbl.configure(text=peer_name)
+                title_lbl.configure(text=f"{peer_name} 已响应冲突预审 ({notif.get('repo_name') or ''})")
+                subtitle_lbl.configure(
+                    text=f"预审单：{notif.get('review_id', '')} · 方式：{notif.get('response_mode', '')} · 状态：{notif.get('review_status', '')}"
+                )
+                subtitle_lbl.pack(fill="x", pady=(0, 6))
+                full_body = str(
+                    notif.get("summary_preview")
+                    or notif.get("note")
+                    or "对方已回传冲突预审结果，可在 Agent 或 CLI 中查看最新合并结论。"
+                ).strip()
+                reading_text.configure(height=estimate_reading_lines(full_body))
+                reading_text.delete("1.0", "end")
+                reading_text.insert("1.0", full_body)
+                reading_text.yview_moveto(0.0)
+                reading_border.pack(fill="both", expand=True, pady=(2, 8))
+                primary_btn.set_text("知道了", width=s(72))
+                copy_btn.set_text("复制", width=s(54))
+                root.update_idletasks()
+                position_bottom_right()
+                return
             if event_type == "work_intent_reply":
                 sender = str(notif.get("author_display_name") or notif.get("author_user_id") or "同事")
                 sender_lbl.configure(text=sender)
@@ -1318,7 +1574,7 @@ def _run_tk_loop(
                 full_body = str(notif.get("details") or notif.get("summary") or "").strip()
                 if drawer_reply_chk.winfo_ismapped():
                     drawer_reply_chk.pack_forget()
-                drawer_launch_btn.set_text("续接 AI", width=68)
+                drawer_launch_btn.set_text("续接 AI", width=s(68))
             else:
                 sender = str(notif.get("sender_display_name") or notif.get("sender_user_id") or "同事")
                 sender_lbl.configure(text=sender)
@@ -1331,8 +1587,8 @@ def _run_tk_loop(
                 ).strip()
                 auto_reply_var.set(False)
                 if not drawer_reply_chk.winfo_ismapped():
-                    drawer_reply_chk.pack(side="left", padx=(8, 0))
-                drawer_launch_btn.set_text("启动 AI", width=68)
+                    drawer_reply_chk.pack(side="left", padx=(s(8), 0))
+                drawer_launch_btn.set_text("启动 AI", width=s(68))
 
             reading_text.configure(height=estimate_reading_lines(full_body))
             reading_text.delete("1.0", "end")
@@ -1344,14 +1600,45 @@ def _run_tk_loop(
             quick_reply_wrap.pack(fill="x", pady=(0, 6))
 
             escalate_lbl.pack(side="left")
-            primary_btn.set_text("知道了", width=72)
+            primary_btn.set_text("知道了", width=s(72))
+        elif event_type == "conflict_review_request":
+            body_lbl.pack(fill="x", pady=(0, 6))
+            requester = str(notif.get("requester_display_name") or notif.get("requester_user_id") or "同事")
+            repo_name = str(notif.get("repo_name") or "")
+            files_list = [str(f) for f in (notif.get("files") or [])]
+            total_users = int(notif.get("involved_total_users") or 2)
+            sender_lbl.configure(text=requester)
+            title_lbl.configure(
+                text=f"{requester} 请求冲突预审：{len(files_list)} 个重合文件"
+                + (f" ({repo_name})" if repo_name else "")
+            )
+            preview_files = ", ".join(files_list[:4]) + (f" 等 {len(files_list)} 个" if len(files_list) > 4 else "")
+            multi_note = f"（共 {total_users} 人涉及）" if total_users > 2 else ""
+            goal_text = str(notif.get("goal") or "").strip()
+            body_parts = [f"重合文件：{preview_files}{multi_note}"]
+            if goal_text:
+                body_parts.append(f"对方目标：{truncate_summary(goal_text, 90)}")
+            body_lbl.configure(text="\n".join(body_parts))
+            _reset_quick_reply_input("暂不共享？输入备注回复对方…")
+            quick_reply_wrap.pack(fill="x", pady=(0, 6))
+            rec_mode = str(notif.get("recommended_mode") or "patch")
+            if rec_mode == "ask_ai":
+                seg_frame.pack(side="left")
+                primary_btn.set_text("AI查验回复", width=s(86))
+                copy_btn.set_text("暂不共享", width=s(70))
+            else:
+                auto_reply_var.set(False)
+                reply_chk.configure(text="2h免确认")
+                reply_chk.pack(side="left", padx=(s(4), 0))
+                primary_btn.set_text("发Diff预审", width=s(86))
+                copy_btn.set_text("AI查验", width=s(64))
         elif event_type == "reply_preview":
             sender_lbl.configure(text="回传确认")
             title_lbl.configure(text="确认发送给发起人的结论")
             edit_box.pack(fill="x", pady=(0, 6))
             edit_box.delete("1.0", "end")
             edit_box.insert("1.0", str(notif.get("draft_reply") or ""))
-            primary_btn.set_text("发送", width=64)
+            primary_btn.set_text("发送", width=s(64))
         elif event_type == "work_intent_reply":
             body_lbl.pack(fill="x", pady=(0, 8))
             author = str(notif.get("author_display_name") or notif.get("author_user_id") or "同事")
@@ -1363,13 +1650,15 @@ def _run_tk_loop(
             origin_agent = str(origin.get("agent") or "")
             origin_sid = str(origin.get("session_id") or "")
             if origin_sid and origin_agent in {"codex", "claude-code"}:
-                primary_btn.set_text("续上对话", width=76)
+                primary_btn.set_text("续上对话", width=s(76))
             elif origin_sid:
                 set_notice("已挂载原对话，切回原窗口发送任意消息即可续接", "#15803D")
-                primary_btn.set_text("复制续接", width=76)
+                primary_btn.set_text("复制续接", width=s(76))
             else:
-                primary_btn.set_text("继续", width=64)
+                primary_btn.set_text("继续", width=s(64))
         else:
+            reply_chk.configure(text="自动回传")
+            copy_btn.set_text("复制", width=s(54))
             body_lbl.pack(fill="x", pady=(0, 8))
             sender = str(notif.get("sender_display_name") or notif.get("sender_user_id") or "同事")
             sender_lbl.configure(text=sender)
@@ -1377,13 +1666,16 @@ def _run_tk_loop(
             summary = str(notif.get("goal") or notif.get("next_action") or "").strip()
             body_lbl.configure(text=truncate_summary(summary))
             seg_frame.pack(side="left")
-            reply_chk.pack(side="left", padx=(8, 0))
+            reply_chk.pack(side="left", padx=(s(6), 0))
             collab_mode = str(notif.get("collaboration_mode") or "handoff")
             auto_reply_var.set(collab_mode in {"quick_query", "collaborate"})
             has_thread_session = bool(notif.get("local_thread_session_id"))
             if not state["remote_interaction_enabled"] and collab_mode in {"quick_query", "collaborate"}:
                 set_notice("未开启远程 CLI 交互权限（可先点「复制」）", "#B45309")
-            primary_btn.set_text("续上对话" if has_thread_session else "启动", width=74 if has_thread_session else 64)
+            primary_btn.set_text(
+                "续上对话" if has_thread_session else "启动",
+                width=s(76 if has_thread_session else 64),
+            )
 
         root.update_idletasks()
         position_bottom_right()
@@ -1397,13 +1689,27 @@ def _run_tk_loop(
                 latest.get("remote_agent_interaction_enabled", state["remote_interaction_enabled"])
             )
             existing_keys = {c.get("event_key") for c in state["cards"]}
-            added = False
-            for item in latest.get("items") or []:
-                if item.get("event_key") not in existing_keys:
-                    state["cards"].append(item)
-                    added = True
-            if added:
-                render_card()
+            dismissed_keys = state["dismissed_keys"]
+            new_items = [
+                item for item in (latest.get("items") or [])
+                if item.get("event_key") not in existing_keys
+                and item.get("event_key") not in dismissed_keys
+            ]
+            if new_items:
+                focused = root.focus_get()
+                if focused in {quick_reply_entry, edit_box}:
+                    state["cards"].extend(new_items)
+                    total = len(state["cards"])
+                    if total > 1:
+                        count_lbl.configure(text=f"{state['index'] + 1} / {total}")
+                        if not pager_frame.winfo_ismapped():
+                            pager_frame.pack(side="right", padx=(0, s(6)))
+                        root.update_idletasks()
+                        position_bottom_right()
+                else:
+                    state["cards"] = list(new_items) + list(state["cards"])
+                    state["index"] = 0
+                    render_card()
         root.after(2000, poll_new_cards)
 
     render_card()

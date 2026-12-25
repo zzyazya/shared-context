@@ -41,7 +41,7 @@ from ..contracts.selectors import (
 from ..contracts.risk import blocks_full_read_for_risks, blocks_snapshot_for_risks, central_risk_flags, risk_reason
 from ..contracts.storage import JsonStore
 from ..contracts.utils import make_id, now_iso, to_plain
-from ..contracts.work_intent import OWNER_NOTIFY_PATH
+from ..contracts.work_intent import OWNER_LAUNCH_CLI_PATH, OWNER_NOTIFY_PATH
 from .registry import CentralRegistry, split_ids, string_list
 from .project_service import CentralProjectScopeService
 
@@ -1183,6 +1183,21 @@ class TeamBroker:
             return {"available": False, "reason": "owner_endpoint_credential_missing"}
         return {"available": True, "reason": "owner_endpoint_online"}
 
+    def online_owner_user_ids(self) -> set[str]:
+        data = self.store.read_json(self.paths.owner_endpoints, {"endpoints": {}})
+        users: set[str] = set()
+        for endpoint in data.get("endpoints", {}).values():
+            if not isinstance(endpoint, dict):
+                continue
+            if str(endpoint.get("status") or "") != "online":
+                continue
+            uid = str(endpoint.get("owner_user_id") or "").strip()
+            url = str(endpoint.get("url") or "").strip()
+            token = str(endpoint.get("token") or "").strip()
+            if uid and url and token:
+                users.add(uid)
+        return users
+
     def owner_endpoints_for_users(self, user_ids: set[str] | list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
         targets = {str(item).strip() for item in user_ids if str(item).strip()}
         if not targets:
@@ -1235,6 +1250,43 @@ class TeamBroker:
             "attempted": len(endpoints),
             "delivered": delivered,
             "failed": failed,
+        }
+
+    def launch_owner_cli(
+        self,
+        user_id: str,
+        payload: dict[str, Any],
+        *,
+        preferred_endpoint_id: str = "",
+        timeout: float = 8.0,
+    ) -> dict[str, Any]:
+        endpoints = self.owner_endpoints_for_users([user_id])
+        if not endpoints:
+            return {
+                "status": "owner_offline",
+                "reason": "owner_sidecar_offline",
+            }
+        if preferred_endpoint_id:
+            endpoints.sort(
+                key=lambda item: (0 if item.get("endpoint_id") == preferred_endpoint_id else 1)
+            )
+        last_error = "owner_sidecar_unreachable"
+        for endpoint in endpoints:
+            try:
+                response = post_json(
+                    endpoint["url"] + OWNER_LAUNCH_CLI_PATH,
+                    payload,
+                    token=endpoint["token"],
+                    timeout=timeout,
+                )
+                if isinstance(response, dict):
+                    return response
+            except Exception as exc:
+                last_error = str(exc) or "owner_sidecar_unreachable"
+                continue
+        return {
+            "status": "owner_offline",
+            "reason": last_error,
         }
 
     def _endpoint(self, endpoint_id: str) -> dict[str, Any] | None:

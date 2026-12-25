@@ -25,6 +25,9 @@ WORK_INTENT_COLLABORATION_MODES = (
     "collaborate",
     "notify",
 )
+AGENT_ACTIONABLE_COLLABORATION_MODES = frozenset(
+    {"handoff", "quick_query", "collaborate"}
+)
 WORK_INTENT_REPLY_STATUSES = (
     "replied",
     "needs_followup",
@@ -39,6 +42,7 @@ FORBIDDEN_COLLABORATION_CLI_FLAGS = (
     "--ignore-user-config",
 )
 OWNER_NOTIFY_PATH = "/owner/notify"
+OWNER_LAUNCH_CLI_PATH = "/owner/collaboration/launch"
 WORK_INTENT_STATUSES = (
     "intent_structured",
     "handed_off",
@@ -50,7 +54,23 @@ WORK_INTENT_EVIDENCE_STATUSES = (
     "inferred",
     "open_question",
 )
-WORK_INTENT_RECIPIENT_KINDS = ("user", "display_name")
+WORK_INTENT_RECIPIENT_KINDS = ("user", "display_name", "broadcast")
+WORK_INTENT_MAX_RECIPIENTS = 128
+WORK_INTENT_BROADCAST_TOKENS = frozenset(
+    {
+        "all",
+        "@all",
+        "everyone",
+        "@everyone",
+        "project_members",
+        "所有人",
+        "全体",
+        "全部",
+        "全员",
+        "广播",
+        "群发",
+    }
+)
 WORK_INTENT_ATTACHMENT_ROLES = ("screenshot", "error_log", "fix_diff", "test_report", "image", "video")
 WORK_INTENT_LINK_KINDS = ("document", "image", "video")
 WORK_INTENT_SECTION_KEYS = {
@@ -191,7 +211,7 @@ def normalize_work_intent_payload(
 def normalize_recipients(value: Any) -> list[dict[str, str]]:
     if value is None:
         return []
-    if not isinstance(value, list) or len(value) > 16:
+    if not isinstance(value, list) or len(value) > WORK_INTENT_MAX_RECIPIENTS:
         raise ValueError("work_intent_recipients_array_required")
     result: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -204,6 +224,10 @@ def normalize_recipients(value: Any) -> list[dict[str, str]]:
             raise ValueError("work_intent_recipient_invalid")
         if kind == "user" and not USER_ID_PATTERN.fullmatch(ref):
             raise ValueError("work_intent_recipient_user_id_invalid")
+        if kind == "broadcast":
+            if ref.casefold() not in WORK_INTENT_BROADCAST_TOKENS:
+                raise ValueError("work_intent_recipient_broadcast_invalid")
+            ref = "all"
         identity = (kind, ref)
         if identity not in seen:
             seen.add(identity)

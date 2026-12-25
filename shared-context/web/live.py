@@ -206,6 +206,28 @@ class LiveHandler(BaseHTTPRequestHandler):
         projects = authorized_projects(session.call)
         if path == "/api/live/inbox":
             return self.respond(200, {"viewer": session.user, "projects": inbox(session.call, projects)})
+        if path == "/api/live/changes":
+            args = parse_qs(parsed.query, max_num_fields=6)
+            pid = args.get("project", [next(iter(projects), "")])[0]
+            if not projects or pid not in projects:
+                return self.respond(404, {"error": "项目已不可访问，请重新选择"})
+            record = projects[pid]
+            all_repos = args.get("all_repos", ["0"])[0] == "1"
+            user_filter = args.get("user", [""])[0][:32]
+            repo_filter = args.get("repo", [""])[0][:128]
+            include_stale = args.get("include_stale", ["1"])[0] != "0"
+            return self.respond(
+                200,
+                session.call(
+                    "/web/conflicts/files",
+                    {
+                        "project_id": "" if all_repos else record["project_id"],
+                        "user_id": user_filter,
+                        "repo_key": repo_filter,
+                        "include_stale": include_stale,
+                    },
+                ),
+            )
         if path == "/api/live/brief":
             args = parse_qs(parsed.query, max_num_fields=4)
             pid = args.get("project", [next(iter(projects), "")])[0]
@@ -343,6 +365,42 @@ class LiveHandler(BaseHTTPRequestHandler):
                 {"handoff_id": handoff_id, "status": status, "note": note},
             )
             return self.respond(200, result)
+        if path == "/api/live/inbox/launch-cli":
+            handoff_id = str(body.get("handoff_id") or "").strip()
+            agent = str(body.get("agent") or "codex").strip().lower()
+            auto_reply = body.get("auto_reply", False)
+            if not handoff_id or agent not in {"codex", "antigravity", "claude-code"} or not isinstance(auto_reply, bool):
+                return self.respond(400, {"error": "无效的 CLI 启动请求"})
+            result = session.call(
+                "/web/inbox/launch-cli",
+                {"handoff_id": handoff_id, "agent": agent, "auto_reply": auto_reply},
+            )
+            st = str(result.get("status") or "")
+            if st == "owner_offline":
+                return self.respond(
+                    503,
+                    {
+                        **result,
+                        "error": "未检测到你本机在线的 shared-context 插件端，请先启动本机插件或点击「复制启动指令」",
+                    },
+                )
+            if st == "forbidden":
+                return self.respond(
+                    403,
+                    {
+                        **result,
+                        "error": str(result.get("hint") or "未开启本机远程 CLI 交互权限，请先开启或点击「复制启动指令」"),
+                    },
+                )
+            if st == "invalid_request":
+                return self.respond(
+                    400,
+                    {
+                        **result,
+                        "error": str(result.get("hint") or result.get("reason") or "当前记录不支持启动 CLI"),
+                    },
+                )
+            return self.respond(200, result)
         if path == "/api/live/feedback":
             pid = str(body.get("project_id") or "").strip()
             item_id = str(body.get("item_id") or "").strip()
@@ -389,6 +447,30 @@ class LiveHandler(BaseHTTPRequestHandler):
                     {**selector, "action": action},
                 ),
             )
+        if path == "/api/live/changes/mutate":
+            action = str(body.get("action") or "").strip().lower()
+            if action not in {"remove_file", "add_file", "clear_repo", "restore_suppressed"}:
+                return self.respond(400, {"error": "无效的改动文件操作"})
+            payload = {"action": action}
+            if action == "add_file":
+                projects = authorized_projects(session.call)
+                pid = str(body.get("project_id") or "").strip()
+                if not pid or pid not in projects:
+                    return self.respond(404, {"error": "项目已不可访问，请重新选择"})
+                record = projects[pid]
+                payload["project_id"] = record["project_id"]
+                ws_list = list(record.get("workspace_ids") or [])
+                payload["workspace_id"] = ws_list[0] if ws_list else record["project_id"]
+                for key in ("repo_key", "repo_name", "repo_root", "origin_url", "branch", "rel_path", "change_kind"):
+                    if key in body and body[key] is not None:
+                        payload[key] = str(body[key])
+                if isinstance(body.get("rel_paths"), list):
+                    payload["rel_paths"] = [str(item) for item in body["rel_paths"][:50]]
+            else:
+                for key in ("repo_key", "rel_path"):
+                    if key in body and body[key] is not None:
+                        payload[key] = str(body[key])
+            return self.respond(200, session.call("/web/conflicts/files/mutate", payload))
         return self.respond(404, {})
 
     def do_GET(self):

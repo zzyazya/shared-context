@@ -24,6 +24,16 @@ from ..contracts.models import Identity, ProjectRecord, ReadResult, ResourceMani
 from ..contracts.serde import manifest_from_dict, project_from_dict, read_result_from_dict
 from ..contracts.utils import make_id, to_plain
 from ..contracts.work_media import MEDIA_CHUNK_BYTES, MEDIA_DOWNLOAD_PATH, MEDIA_HANDOFF_PATH, receive_media
+from ..contracts.conflict_review import (
+    CONFLICT_CHECK_PATH,
+    CONFLICT_PRESENCE_CLEAR_PATH,
+    CONFLICT_PRESENCE_HEARTBEAT_PATH,
+    CONFLICT_PRESENCE_SYNC_PATH,
+    CONFLICT_REVIEWS_CREATE_PATH,
+    CONFLICT_REVIEWS_PENDING_PATH,
+    CONFLICT_REVIEWS_RESPOND_PATH,
+    CONFLICT_REVIEWS_STATUS_PATH,
+)
 
 class HttpTeamBrokerClient:
     def __init__(self, base_url: str, token: str = ""):
@@ -741,6 +751,15 @@ class HttpTeamBrokerClient:
             timeout=3.0,
         )
 
+    def list_work_handoff_members(
+        self, workspace_id: str, *, include_self: bool = False
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/members",
+            {"workspace_id": workspace_id, "include_self": bool(include_self)},
+            timeout=3.0,
+        )
+
     def list_work_handoffs(self, limit: int) -> dict[str, Any]:
         return self._authenticated_post(
             self.base_url + "/work-intents/inbox", {"limit": limit}, timeout=3.0
@@ -777,6 +796,67 @@ class HttpTeamBrokerClient:
             self.base_url + "/work-intents/thread",
             {"thread_id": thread_id},
             timeout=3.0,
+        )
+
+    def sync_conflict_presence(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + CONFLICT_PRESENCE_SYNC_PATH,
+            dict(payload),
+            timeout=5.0,
+        )
+
+    def heartbeat_conflict_presence(self, repo_keys: list[str] | None = None) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + CONFLICT_PRESENCE_HEARTBEAT_PATH,
+            {"repo_keys": list(repo_keys or [])},
+            timeout=3.0,
+        )
+
+    def clear_conflict_presence(self, repo_key: str = "") -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + CONFLICT_PRESENCE_CLEAR_PATH,
+            {"repo_key": str(repo_key or "")},
+            timeout=3.0,
+        )
+
+    def check_conflicts(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + CONFLICT_CHECK_PATH,
+            dict(payload),
+            timeout=5.0,
+        )
+
+    def create_conflict_review(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + CONFLICT_REVIEWS_CREATE_PATH,
+            dict(payload),
+            timeout=5.0,
+        )
+
+    def list_pending_conflict_reviews(self, limit: int = 20) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + CONFLICT_REVIEWS_PENDING_PATH,
+            {"limit": int(limit or 20)},
+            timeout=3.0,
+        )
+
+    def respond_conflict_review(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + CONFLICT_REVIEWS_RESPOND_PATH,
+            dict(payload),
+            timeout=10.0,
+        )
+
+    def get_conflict_review_status(
+        self,
+        review_id: str,
+        *,
+        consume_payloads: bool = True,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + CONFLICT_REVIEWS_STATUS_PATH,
+            {"review_id": str(review_id), "consume_payloads": bool(consume_payloads)},
+            timeout=5.0,
         )
 
     def submit_generated_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
@@ -1434,6 +1514,14 @@ class DisabledTeamClient:
     search_user_handbook = submit_generated_proposal
     read_user_handbook_card = submit_generated_proposal
     resolve_user_handbook_step_components = submit_generated_proposal
+    sync_conflict_presence = submit_generated_proposal
+    heartbeat_conflict_presence = submit_generated_proposal
+    clear_conflict_presence = submit_generated_proposal
+    check_conflicts = submit_generated_proposal
+    create_conflict_review = submit_generated_proposal
+    list_pending_conflict_reviews = submit_generated_proposal
+    respond_conflict_review = submit_generated_proposal
+    get_conflict_review_status = submit_generated_proposal
 
 
 def http_error_details(exc: HTTPError) -> dict[str, str]:

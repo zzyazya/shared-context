@@ -307,16 +307,89 @@ def test_desktop_cli_reprobes_after_transient_miss_and_update(tmp_path, monkeypa
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows executable lookup")
-def test_sidecar_recovers_stale_hint_but_keeps_explicit_cli(tmp_path):
+def test_sidecar_recovers_stale_hint_but_keeps_explicit_cli(tmp_path, monkeypatch):
     from shared_context.contracts.llm_transport import codex_executable
 
+    monkeypatch.setattr("shared_context.contracts.llm_transport._desktop_codex", lambda: "")
     current = tmp_path / "codex.exe"
     current.touch()
     hint = tmp_path / "old" / "codex.exe"
-    env = {"SHARED_CONTEXT_CODEX_CLI_HINT": str(hint), "PATH": str(tmp_path)}
+    env = {"SHARED_CONTEXT_CODEX_CLI_HINT": str(hint), "PATH": str(tmp_path), "ProgramFiles": str(tmp_path)}
     assert codex_executable(env) == str(current)
     env["SHARED_CONTEXT_CODEX_CLI_BIN"] = str(hint)
     assert codex_executable(env) == str(hint)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows executable lookup")
+def test_desktop_codex_precedes_path_and_npm_without_overriding_service_hint(tmp_path, monkeypatch):
+    from shared_context.contracts import llm_transport
+
+    desktop = tmp_path / "app/resources/codex.exe"
+    npm = tmp_path / "npm/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex/codex.exe"
+    on_path = tmp_path / "bin/codex.exe"
+    for executable in (desktop, npm, on_path):
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+    env = {"PATH": str(on_path.parent), "APPDATA": str(tmp_path), "ProgramFiles": str(tmp_path)}
+    monkeypatch.setattr(llm_transport, "_desktop_codex", lambda: str(desktop))
+    assert llm_transport.codex_executable(env) == str(desktop)
+    assert llm_transport.codex_executable({**env, "SHARED_CONTEXT_CODEX_CLI_HINT": str(npm)}) == str(npm)
+    assert llm_transport.codex_executable({**env, "SHARED_CONTEXT_CODEX_CLI_BIN": str(on_path)}) == str(on_path)
+    monkeypatch.setattr(llm_transport, "_desktop_codex", lambda: "")
+    assert llm_transport.codex_executable(env) == str(on_path)
+    assert llm_transport.codex_executable({**env, "PATH": ""}) == str(npm)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows CLI diagnostics")
+def test_cli_status_reports_interactive_strategy_separately_from_exec(tmp_path, monkeypatch):
+    from shared_context.contracts import llm_transport
+
+    executable = tmp_path / "app/resources/codex.exe"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    monkeypatch.setenv("SHARED_CONTEXT_CODEX_CLI_BIN", str(executable))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+
+    def run(command, **kwargs):
+        results = {
+            ("exec", "--help"): b"--output-schema --ephemeral --no-subagents --ignore-user-config",
+            ("login", "status"): b"",
+            ("--help",): b"--no-daemon",
+            ("--version",): b"codex-cli 0.180.0-alpha.5.1\n",
+        }
+        return types.SimpleNamespace(returncode=0, stdout=results[tuple(command[1:])])
+
+    monkeypatch.setattr(llm_transport.subprocess, "run", run)
+    status = llm_transport.codex_cli_status()
+    assert status["status"] == "ok"
+    assert status["cli_source"] == "desktop"
+    assert status["cli_version"] == "0.180.0-alpha.5.1"
+    assert status["supports_no_daemon"] is True
+
+
+def test_codex_flag_probe_retries_timeouts_and_refreshes_on_update(tmp_path, monkeypatch):
+    from shared_context.contracts import llm_transport
+
+    executable = tmp_path / "codex.exe"
+    executable.touch()
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert command == [str(executable), "--help"]
+        assert kwargs["check"] and kwargs["timeout"] > 0
+        if len(calls) == 1:
+            raise llm_transport.subprocess.TimeoutExpired(command, 1)
+        help_text = b"  --no-daemon\n" if len(calls) == 2 else b"  --no-daemon-other\n"
+        return types.SimpleNamespace(stdout=help_text)
+
+    monkeypatch.setattr(llm_transport.subprocess, "run", run)
+    assert llm_transport.codex_no_daemon_support(str(executable)) is None
+    assert llm_transport.codex_no_daemon_support(str(executable)) is True
+    assert llm_transport.codex_no_daemon_support(str(executable)) is True
+    executable.write_bytes(b"replacement")
+    assert llm_transport.codex_no_daemon_support(str(executable)) is False
+    assert len(calls) == 3
 
 
 def test_codex_cli_adapter_and_four_layer_anti_loop_isolation(
@@ -360,6 +433,7 @@ def test_codex_cli_adapter_and_four_layer_anti_loop_isolation(
         )
     assert parsed == {"status": "ok"}
     assert "--ephemeral" in captured["cmd"]
+    assert "--no-daemon" not in captured["cmd"]
     assert "--ignore-user-config" in captured["cmd"]
     assert "--model" in captured["cmd"] and "gpt-5-codex" in captured["cmd"]
     assert "SHARED_CONTEXT_CENTRAL_LLM_API_KEY" not in captured["kwargs"]["env"]
