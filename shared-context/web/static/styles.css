@@ -503,6 +503,7 @@ article hr { border: none; border-top: 1px solid var(--line); margin: 27px 0 }
 .changes-table td { padding: 10px 14px; border-bottom: 1px solid #f0f2f7; vertical-align: middle }
 .changes-table tr:last-child td { border-bottom: 0 }
 .changes-table tr.is-overlap { background: #fffbf2 }
+.changes-table tr.is-noise { opacity: .82; background: #fafbfd }
 .chg-path-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px }
 .chg-kind { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 5px; font: 700 11px/1 Consolas, monospace }
 .chg-kind.mod { background: #e8f1ff; color: #1d4ed8 }
@@ -512,10 +513,19 @@ article hr { border: none; border-top: 1px solid var(--line); margin: 27px 0 }
 .chg-tags { display: inline-flex; flex-wrap: wrap; gap: 4px }
 .chg-tag { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: #f1f3f9; color: #4b5563 }
 .chg-tag.warn { background: #fef3c7; color: #b45309; font-weight: 600 }
+.chg-tag.noise { background: #f1f5f9; color: #64748b; border: 1px dashed #cbd5e1 }
 .chg-tag.excel { background: #e6f6ec; color: #15803d; font-weight: 600 }
 .chg-tag.meta { background: #f3e8ff; color: #7e22ce }
 .chg-tag.prov-agent_touched { background: #eef0ff; color: #4338ca; font-weight: 600 }
 .chg-tag.prov-manual_web { background: #e6f7f5; color: #0f766e; font-weight: 600 }
+.chg-stat-muted { color: #64748b }
+.changes-noise-inline { border-top: 1px dashed var(--line); background: #f8fafc; font-size: 12.5px }
+.changes-noise-inline summary { cursor: pointer; padding: 10px 18px; color: #64748b; font-weight: 600 }
+.changes-noise-section { padding: 14px 18px; margin-bottom: 14px; font-size: 13px; background: #f8fafc }
+.changes-noise-section summary { cursor: pointer; font-weight: 600; color: #64748b }
+.changes-noise-groups { display: flex; flex-direction: column; gap: 12px; margin-top: 12px }
+.changes-noise-repo { border: 1px solid var(--line); border-radius: 10px; background: #fff; overflow: hidden }
+.changes-noise-repo-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; background: #fafbff; border-bottom: 1px solid var(--line); font-size: 13px }
 .chg-user-cell { white-space: nowrap }
 .chg-user-root { display: block; margin-top: 2px; font: 11px/1.2 Consolas, monospace; color: var(--muted) }
 .chg-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: middle }

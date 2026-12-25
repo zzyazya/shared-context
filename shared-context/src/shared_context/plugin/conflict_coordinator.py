@@ -41,6 +41,7 @@ from .git_wip_scanner import (
     build_bundled_git_diff_patch,
     check_remote_drift,
     discover_git_repo_info,
+    discover_nested_git_repos,
     probe_patch_merge_conflicts,
     scan_git_wip,
 )
@@ -53,6 +54,9 @@ HEARTBEAT_INTERVAL_SECONDS = 180.0
 TOUCHED_FILE_TTL_SECONDS = 7 * 86400.0
 CONFLICT_TRIGGER_MODE_ENV = "SHARED_CONTEXT_CONFLICT_REVIEW_TRIGGER"
 CONFLICT_MAX_AUTO_PEERS_ENV = "SHARED_CONTEXT_CONFLICT_MAX_AUTO_PEERS"
+CONFLICT_SCAN_ROOTS_ENV = "SHARED_CONTEXT_CONFLICT_SCAN_ROOTS"
+CONFLICT_QZ_REGISTRY_ENV = "SHARED_CONTEXT_QZ_REGISTRY_PATH"
+CONFLICT_DISABLE_QZ_AUTODISCOVERY_ENV = "SHARED_CONTEXT_DISABLE_QZ_AUTODISCOVERY"
 
 _LOCAL_SCHEMA_STATEMENTS = (
     """
@@ -237,6 +241,146 @@ class ConflictReviewCoordinator:
             ).fetchall()
         return {str(r["rel_path"]): float(r["touched_at_epoch"] or 0.0) for r in rows}
 
+    def _custom_roots_file(self) -> Path:
+        return self.paths.root / "conflict-roots.json"
+
+    def list_custom_scan_roots(self) -> list[str]:
+        roots: list[str] = []
+        seen: set[str] = set()
+        cfg_file = self._custom_roots_file()
+        if cfg_file.is_file():
+            try:
+                data = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+                for raw in data.get("roots", []) if isinstance(data, dict) else []:
+                    cleaned = str(raw or "").strip()
+                    if cleaned and cleaned.casefold() not in seen:
+                        seen.add(cleaned.casefold())
+                        roots.append(cleaned)
+            except (OSError, ValueError):
+                pass
+        env_raw = str(os.environ.get(CONFLICT_SCAN_ROOTS_ENV, "")).strip()
+        if env_raw:
+            for item in env_raw.split(os.pathsep):
+                cleaned = item.strip().strip('"')
+                if cleaned and cleaned.casefold() not in seen:
+                    seen.add(cleaned.casefold())
+                    roots.append(cleaned)
+        return roots
+
+    def add_custom_scan_root(self, root_path: str | Path) -> dict[str, Any]:
+        resolved = str(Path(root_path).expanduser().resolve())
+        if not Path(resolved).is_dir():
+            return {"status": "invalid_request", "reason": "directory_not_found", "path": resolved}
+        cfg_file = self._custom_roots_file()
+        existing: list[str] = []
+        if cfg_file.is_file():
+            try:
+                data = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict) and isinstance(data.get("roots"), list):
+                    existing = [str(p).strip() for p in data["roots"] if str(p).strip()]
+            except (OSError, ValueError):
+                existing = []
+        if all(p.casefold() != resolved.casefold() for p in existing):
+            existing.append(resolved)
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text(
+                json.dumps({"roots": existing}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        repos = [str(p) for p in discover_nested_git_repos(Path(resolved), max_depth=3)]
+        return {
+            "status": "ok",
+            "added": resolved,
+            "roots": existing,
+            "discovered_git_repos": repos,
+            "discovered_count": len(repos),
+        }
+
+    def remove_custom_scan_root(self, root_path: str | Path) -> dict[str, Any]:
+        resolved = str(Path(root_path).expanduser().resolve())
+        cfg_file = self._custom_roots_file()
+        existing: list[str] = []
+        if cfg_file.is_file():
+            try:
+                data = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict) and isinstance(data.get("roots"), list):
+                    existing = [str(p).strip() for p in data["roots"] if str(p).strip()]
+            except (OSError, ValueError):
+                existing = []
+        remaining = [p for p in existing if p.casefold() != resolved.casefold()]
+        removed = len(remaining) != len(existing)
+        if removed:
+            cfg_file.write_text(
+                json.dumps({"roots": remaining}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        return {"status": "ok", "removed": removed, "path": resolved, "roots": remaining}
+
+    def _qz_unity_registry_project_paths(self) -> list[Path]:
+        """Discover registered Unity project directories from QZ McpServices registry.json."""
+        if str(os.environ.get(CONFLICT_DISABLE_QZ_AUTODISCOVERY_ENV, "")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            return []
+        explicit_reg = str(os.environ.get(CONFLICT_QZ_REGISTRY_ENV, "")).strip()
+        reg_path: Path | None = None
+        if explicit_reg:
+            cand = Path(explicit_reg).expanduser()
+            if cand.is_file():
+                reg_path = cand
+        elif not os.environ.get("PYTEST_CURRENT_TEST"):
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app:
+                qz_dir = Path(local_app) / "QZ" / "Mcp"
+                active_file = qz_dir / "shared-context-active.json"
+                cand = qz_dir / "registry.json"
+                if cand.is_file():
+                    # Only attach host's QZ Unity registry when this sidecar's home matches active home (or default home).
+                    allow_host_reg = False
+                    if active_file.is_file():
+                        try:
+                            active_home = Path(
+                                str(json.loads(active_file.read_text(encoding="utf-8-sig")).get("home") or "")
+                            ).resolve()
+                            allow_host_reg = active_home == self.paths.root.resolve()
+                        except (OSError, ValueError):
+                            allow_host_reg = False
+                    if not allow_host_reg:
+                        try:
+                            self.paths.root.resolve().relative_to(Path.home().resolve())
+                            allow_host_reg = True
+                        except ValueError:
+                            allow_host_reg = False
+                    if allow_host_reg:
+                        reg_path = cand
+        if reg_path is None:
+            return []
+
+        projects_out: list[Path] = []
+        seen: set[str] = set()
+        try:
+            data = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+            projects = data.get("projects") if isinstance(data, dict) else {}
+            if isinstance(projects, dict):
+                for entry in projects.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_path = str(entry.get("project_path") or "").strip()
+                    if not raw_path:
+                        continue
+                    p = Path(raw_path)
+                    if p.is_dir():
+                        key = str(p.resolve()).casefold()
+                        if key not in seen:
+                            seen.add(key)
+                            projects_out.append(p.resolve())
+        except (OSError, ValueError):
+            return []
+        return projects_out
+
     def _enabled_git_workspaces(
         self,
         primary_workspace_path: str | Path | None = None,
@@ -244,9 +388,15 @@ class ConflictReviewCoordinator:
         include_related: bool = True,
     ) -> list[dict[str, Any]]:
         discovered: dict[str, dict[str, Any]] = {}
+        enabled_ws = [
+            ws
+            for ws in self.sidecar.state.list_workspaces()
+            if ws.enabled and ws.root_path and Path(ws.root_path).exists()
+        ]
+        default_ws_id = enabled_ws[0].workspace_id if enabled_ws else ""
 
-        def _add(root: Path, workspace_id: str = "") -> None:
-            info = discover_git_repo_info(root)
+        def _add_single_repo(repo_root: Path, workspace_id: str = "", source: str = "workspace") -> None:
+            info = discover_git_repo_info(repo_root)
             if info is None:
                 return
             rk = str(info["repo_key"])
@@ -257,21 +407,76 @@ class ConflictReviewCoordinator:
             ws_id = workspace_id
             if not ws_id:
                 ws = self.sidecar.state.find_workspace(workspace_path=Path(info["repo_root"]), exact=False)
-                ws_id = ws.workspace_id if ws is not None else info["repo_name"]
+                ws_id = ws.workspace_id if ws is not None else (default_ws_id or info["repo_name"])
             discovered[rk] = {
                 **info,
                 "workspace_id": ws_id,
+                "discovery_source": source,
             }
 
+        def _add_root_tree(root: Path, workspace_id: str = "", source: str = "workspace", max_depth: int = 3) -> None:
+            for repo_path in discover_nested_git_repos(root, max_depth=max_depth):
+                _add_single_repo(repo_path, workspace_id=workspace_id, source=source)
+
         if primary_workspace_path is not None and str(primary_workspace_path).strip():
-            _add(Path(primary_workspace_path))
+            _add_root_tree(Path(primary_workspace_path), source="explicit", max_depth=3)
 
         if include_related or not discovered:
-            for ws in self.sidecar.state.list_workspaces():
-                if ws.enabled and ws.root_path and Path(ws.root_path).exists():
-                    _add(Path(ws.root_path), ws.workspace_id)
+            for ws in enabled_ws:
+                ws_root = Path(ws.root_path)
+                _add_root_tree(ws_root, workspace_id=ws.workspace_id, source="workspace", max_depth=3)
+                # Standard sibling/cousin qz_config convention alongside enabled workspaces
+                # (e.g. F:\project\qz_luaworkspace -> F:\project\qz_config, or F:\project\qz_unity\qz_unity_* -> F:\project\qz_config).
+                ws_resolved = ws_root.resolve()
+                for sibling_cfg in (
+                    ws_resolved.parent / "qz_config",
+                    ws_resolved.parent.parent / "qz_config",
+                ):
+                    if sibling_cfg.is_dir() and (sibling_cfg / ".git").exists():
+                        _add_single_repo(sibling_cfg, workspace_id=ws.workspace_id, source="sibling_config")
+
+            # Explicit user-configured scan roots (conflict-roots.json or SHARED_CONTEXT_CONFLICT_SCAN_ROOTS).
+            for custom_root in self.list_custom_scan_roots():
+                p = Path(custom_root)
+                if p.is_dir():
+                    _add_root_tree(p, workspace_id=default_ws_id, source="custom_root", max_depth=3)
+
+            # Auto-discover split Unity Git repos & companion qz_config from QZ McpServices registry.json.
+            if enabled_ws or os.environ.get(CONFLICT_QZ_REGISTRY_ENV):
+                for unity_proj in self._qz_unity_registry_project_paths():
+                    _add_root_tree(unity_proj, workspace_id=default_ws_id, source="qz_unity_nested", max_depth=2)
+                    for cfg_candidate in (
+                        unity_proj.parent.parent / "qz_config",
+                        unity_proj.parent / "qz_config",
+                    ):
+                        if cfg_candidate.is_dir() and (cfg_candidate / ".git").exists():
+                            _add_single_repo(cfg_candidate, workspace_id=default_ws_id, source="qz_config")
 
         return list(discovered.values())
+
+    def list_discovered_repos(
+        self,
+        workspace_path: str | Path | None = None,
+        *,
+        include_related: bool = True,
+    ) -> dict[str, Any]:
+        repos = self._enabled_git_workspaces(workspace_path, include_related=include_related)
+        return {
+            "status": "ok",
+            "count": len(repos),
+            "custom_roots": self.list_custom_scan_roots(),
+            "repos": [
+                {
+                    "repo_name": r["repo_name"],
+                    "repo_root": str(r["repo_root"]).replace("\\", "/"),
+                    "repo_key": r["repo_key"],
+                    "branch": r["branch"],
+                    "workspace_id": r.get("workspace_id", ""),
+                    "discovery_source": r.get("discovery_source", ""),
+                }
+                for r in repos
+            ],
+        }
 
     def sync_workspace_presence(
         self,
@@ -280,6 +485,8 @@ class ConflictReviewCoordinator:
         force: bool = False,
         all_workspaces: bool = True,
         now_epoch: float | None = None,
+        only_repos: Sequence[dict[str, Any]] | None = None,
+        scans_out: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Sync local Git dirty-file snapshots to Broker using slot replacement & light heartbeats."""
         ready, reason = self._ensure_broker_principal()
@@ -289,9 +496,13 @@ class ConflictReviewCoordinator:
         now = time.time() if now_epoch is None else float(now_epoch)
         identity = self.sidecar.state.get_identity()
         display_name = identity.display_name if identity else ""
-        repos = self._enabled_git_workspaces(
-            workspace_path,
-            include_related=all_workspaces,
+        repos = (
+            list(only_repos)
+            if only_repos is not None
+            else self._enabled_git_workspaces(
+                workspace_path,
+                include_related=all_workspaces,
+            )
         )
         if not repos:
             return {"status": "ok", "synced": 0, "heartbeats": 0, "skipped": 0}
@@ -314,6 +525,8 @@ class ConflictReviewCoordinator:
             touched = self._agent_touched_map(rk, now=now)
 
             scan = scan_git_wip(repo_root, agent_touched_paths=touched, now_ts=now)
+            if scans_out is not None:
+                scans_out[rk] = scan
             if scan.get("status") != "ok":
                 skipped_count += 1
                 continue
@@ -338,6 +551,32 @@ class ConflictReviewCoordinator:
                     heartbeat_keys.append(rk)
                 else:
                     skipped_count += 1
+                continue
+
+            # Skip Broker round-trip for clean repos that have no active slot on Broker.
+            if not files and (prev is None or int(prev.get("file_count") or 0) == 0):
+                with runtime_sqlite_transaction(self.db_path) as db:
+                    self._purge_local_expired(db, now)
+                    db.execute(
+                        """
+                        INSERT OR REPLACE INTO synced_repo_state(
+                            repo_key, repo_root, workspace_id, snapshot_hash,
+                            index_mtime, head_mtime, file_count,
+                            last_synced_epoch, last_heartbeat_epoch
+                        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+                        """,
+                        (
+                            rk,
+                            str(repo_root),
+                            str(repo.get("workspace_id", "")),
+                            snap_hash,
+                            float(repo.get("index_mtime") or 0.0),
+                            float(repo.get("head_mtime") or 0.0),
+                            now,
+                            now,
+                        ),
+                    )
+                skipped_count += 1
                 continue
 
             res = self.sidecar.team.sync_conflict_presence(
@@ -451,6 +690,157 @@ class ConflictReviewCoordinator:
                 out.append(rel)
         return out
 
+    def _resolve_workspace_id_for_repo(self, repo_root: Path, default_ws_id: str, repo_name: str) -> str:
+        ws = self.sidecar.state.find_workspace(workspace_path=repo_root, exact=False)
+        if ws is not None and ws.workspace_id:
+            return ws.workspace_id
+        return default_ws_id or repo_name
+
+    def _route_explicit_target_files(
+        self,
+        explicit_targets: Sequence[str],
+        *,
+        workspace_path: str | Path | None = None,
+        include_related_repos: bool = True,
+    ) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+        """Pre-filter Git repos by routing each target file directly to its owning Git root.
+
+        Avoids scanning unrelated sibling/nested Git repositories when the caller already knows
+        which files are about to be edited or checked.
+        """
+        enabled_ws = [
+            ws
+            for ws in self.sidecar.state.list_workspaces()
+            if ws.enabled and ws.root_path and Path(ws.root_path).exists()
+        ]
+        default_ws_id = enabled_ws[0].workspace_id if enabled_ws else ""
+
+        repo_by_key: dict[str, dict[str, Any]] = {}
+        targets_by_repo: dict[str, list[str]] = {}
+        seen_by_repo: dict[str, set[str]] = {}
+
+        def _register_repo(info: dict[str, Any], *, source: str = "target_file") -> str:
+            rk = str(info["repo_key"])
+            if rk not in repo_by_key:
+                repo_root = Path(info["repo_root"]).resolve()
+                repo_by_key[rk] = {
+                    **info,
+                    "workspace_id": info.get("workspace_id")
+                    or self._resolve_workspace_id_for_repo(repo_root, default_ws_id, str(info.get("repo_name") or "")),
+                    "discovery_source": info.get("discovery_source") or source,
+                }
+            return rk
+
+        def _add_match(rk: str, rel: str) -> None:
+            norm = normalize_rel_path(rel)
+            if not norm:
+                return
+            pk = canonical_path_key(norm)
+            seen = seen_by_repo.setdefault(rk, set())
+            if pk not in seen:
+                seen.add(pk)
+                targets_by_repo.setdefault(rk, []).append(norm)
+
+        probe_cache: dict[str, dict[str, Any] | None] = {}
+
+        def _match_abs_direct(abs_path: Path) -> tuple[str, str] | None:
+            # Always walk upward from the file's nearest existing directory first so an inner nested
+            # .git repository is never shadowed by any outer repository already in repo_by_key.
+            probe = abs_path if abs_path.is_dir() else abs_path.parent
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            if not probe.exists():
+                return None
+            probe_key = str(probe).casefold()
+            if probe_key not in probe_cache:
+                probe_cache[probe_key] = discover_git_repo_info(probe)
+            info = probe_cache[probe_key]
+            if info is None:
+                return None
+            root_path = Path(info["repo_root"]).resolve()
+            try:
+                rel = normalize_rel_path(str(abs_path.relative_to(root_path)))
+            except ValueError:
+                return None
+            if not rel:
+                return None
+            rk = _register_repo(info, source="target_file")
+            return rk, rel
+
+        ws_resolved: Path | None = None
+        ws_owner_root: Path | None = None
+        ws_owner_key: str = ""
+        if workspace_path is not None and str(workspace_path).strip():
+            try:
+                ws_resolved = Path(workspace_path).expanduser().resolve()
+            except OSError:
+                ws_resolved = None
+            if ws_resolved is not None and ws_resolved.exists():
+                ws_info = discover_git_repo_info(ws_resolved)
+                if ws_info is not None:
+                    ws_owner_key = _register_repo(ws_info, source="explicit")
+                    ws_owner_root = Path(ws_info["repo_root"]).resolve()
+
+        unresolved_relatives: list[str] = []
+        for raw in explicit_targets:
+            raw_str = str(raw or "").strip()
+            if not raw_str:
+                continue
+            cand = Path(raw_str)
+            if cand.is_absolute():
+                abs_cand = cand.resolve(strict=False)
+                matched = _match_abs_direct(abs_cand)
+                if matched is not None:
+                    _add_match(matched[0], matched[1])
+                continue
+
+            # Relative target path:
+            # 1) If workspace_path is inside a single repo subdirectory and the path is repo-root-relative,
+            #    prefer the repo root when (repo_root / raw) exists while (ws / raw) does not.
+            if ws_resolved is not None and ws_owner_root is not None and ws_resolved != ws_owner_root:
+                if (ws_owner_root / raw_str).exists() and not (ws_resolved / raw_str).exists():
+                    _add_match(ws_owner_key, raw_str)
+                    continue
+            # 2) Resolve relative to workspace_path (handles both direct repos and container dirs like qz_unity_chengxu
+            #    with "Assets/Game/Scripts/Battle.cs", jumping straight to Assets/Game/.git without scanning siblings!).
+            if ws_resolved is not None:
+                abs_from_ws = (ws_resolved / raw_str).resolve(strict=False)
+                matched = _match_abs_direct(abs_from_ws)
+                if matched is not None:
+                    _add_match(matched[0], matched[1])
+                    continue
+            if ws_owner_key:
+                _add_match(ws_owner_key, raw_str)
+            else:
+                unresolved_relatives.append(raw_str)
+
+        # Fallback only if relative targets could not be resolved directly from workspace_path.
+        if unresolved_relatives:
+            discovered = self._enabled_git_workspaces(
+                workspace_path,
+                include_related=include_related_repos,
+            )
+            for repo in discovered:
+                _register_repo(repo, source=str(repo.get("discovery_source") or "workspace"))
+            primary_key = str(discovered[0]["repo_key"]) if discovered else ""
+            for raw_str in unresolved_relatives:
+                matched_any = False
+                for repo in discovered:
+                    rroot = Path(repo["repo_root"]).resolve()
+                    if (rroot / raw_str).exists():
+                        _add_match(str(repo["repo_key"]), raw_str)
+                        matched_any = True
+                        break
+                if not matched_any and primary_key:
+                    _add_match(primary_key, raw_str)
+
+        matched_repos = [
+            repo_by_key[rk]
+            for rk in targets_by_repo.keys()
+            if rk in repo_by_key and targets_by_repo[rk]
+        ]
+        return matched_repos, targets_by_repo
+
     def check_conflicts(
         self,
         workspace_path: str | Path = ".",
@@ -465,50 +855,75 @@ class ConflictReviewCoordinator:
         if not ready:
             return {"status": "unavailable", "reason": reason}
 
+        explicit_targets = [str(p).strip() for p in (target_files or []) if str(p or "").strip()]
+        targets_by_repo: dict[str, list[str]] = {}
+        if explicit_targets:
+            # Pre-filter directly to the 1..K Git repositories that actually own the target files.
+            repos, targets_by_repo = self._route_explicit_target_files(
+                explicit_targets,
+                workspace_path=workspace_path,
+                include_related_repos=include_related_repos,
+            )
+            if not repos:
+                return {
+                    "status": "ok",
+                    "has_conflicts": False,
+                    "peer_count": 0,
+                    "online_peer_count": 0,
+                    "repos": [],
+                    "peers": [],
+                    "remote_drift": [],
+                    "suppressed_crowd_files": [],
+                    "scanned_repos": [],
+                    "reason": "no_matching_git_repo_for_target_files",
+                }
+        else:
+            repos = self._enabled_git_workspaces(
+                workspace_path,
+                include_related=include_related_repos,
+            )
+            if not repos:
+                return {
+                    "status": "not_git_workspace",
+                    "reason": "no_git_repository_found",
+                    "has_conflicts": False,
+                    "peers": [],
+                    "repos": [],
+                }
+
+        cached_scans: dict[str, dict[str, Any]] = {}
         if sync_first:
             try:
                 self.sync_workspace_presence(
                     workspace_path,
                     all_workspaces=include_related_repos,
+                    only_repos=repos,
+                    scans_out=cached_scans,
                 )
             except Exception:
                 pass
 
-        repos = self._enabled_git_workspaces(
-            workspace_path,
-            include_related=include_related_repos,
-        )
-        if not repos:
-            return {
-                "status": "not_git_workspace",
-                "reason": "no_git_repository_found",
-                "has_conflicts": False,
-                "peers": [],
-                "repos": [],
-            }
-
         now = time.time()
-        explicit_targets = list(target_files or [])
         query_repos: list[dict[str, Any]] = []
         remote_drifts: list[dict[str, Any]] = []
         local_scan_meta: list[dict[str, Any]] = []
 
-        for idx, repo in enumerate(repos):
+        for repo in repos:
             rk = str(repo["repo_key"])
             repo_root = Path(repo["repo_root"])
-            touched = self._agent_touched_map(rk, now=now)
-            scan = scan_git_wip(repo_root, agent_touched_paths=touched, now_ts=now)
-            dirty_rel = [f["rel_path"] for f in (scan.get("files") or [])] if scan.get("status") == "ok" else []
+            scan = cached_scans.get(rk)
 
             if explicit_targets:
-                # Relative paths apply to the primary repo (idx == 0); absolute paths match whichever repo owns them.
-                scoped = self._normalize_target_files_for_repo(
-                    repo_root,
-                    explicit_targets if idx == 0 else [p for p in explicit_targets if Path(str(p)).is_absolute()],
-                )
-                repo_targets = scoped
+                repo_targets = list(targets_by_repo.get(rk) or [])
             else:
-                repo_targets = dirty_rel
+                if scan is None:
+                    touched = self._agent_touched_map(rk, now=now)
+                    scan = scan_git_wip(repo_root, agent_touched_paths=touched, now_ts=now)
+                repo_targets = (
+                    [f["rel_path"] for f in (scan.get("files") or [])]
+                    if scan and scan.get("status") == "ok"
+                    else []
+                )
 
             local_scan_meta.append(
                 {
@@ -519,8 +934,8 @@ class ConflictReviewCoordinator:
                     "branch": repo.get("branch", "HEAD"),
                     "head_sha": repo.get("head_sha", ""),
                     "target_file_count": len(repo_targets),
-                    "filtered_noise_count": int(scan.get("filtered_noise_count", 0)) if scan.get("status") == "ok" else 0,
-                    "dropped_stale_count": int(scan.get("dropped_stale_count", 0)) if scan.get("status") == "ok" else 0,
+                    "filtered_noise_count": int(scan.get("filtered_noise_count", 0)) if scan and scan.get("status") == "ok" else 0,
+                    "dropped_stale_count": int(scan.get("dropped_stale_count", 0)) if scan and scan.get("status") == "ok" else 0,
                 }
             )
             if not repo_targets:

@@ -50,7 +50,7 @@ def main() -> int:
         from .cli import build_parser, main as cli_main
 
         parsed = build_parser().parse_args(arguments)
-        allowed = parsed.command in {"service", "serve", "config"}
+        allowed = parsed.command in {"service", "serve", "config", "conflict"}
         if parsed.command in {"service", "serve"}:
             allowed = parsed.mode == "sidecar"
         if not allowed:

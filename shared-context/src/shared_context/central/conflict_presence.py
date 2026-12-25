@@ -99,6 +99,10 @@ _SCHEMA_STATEMENTS = (
         ON presence_slots(expires_at_epoch)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_presence_slots_repo
+        ON presence_slots(team_id, repo_key, expires_at_epoch)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS conflict_reviews (
         review_id TEXT PRIMARY KEY,
         team_id TEXT NOT NULL,
@@ -226,6 +230,12 @@ class CentralConflictPresenceService:
                 db.execute("ALTER TABLE presence_slots ADD COLUMN repo_root TEXT NOT NULL DEFAULT ''")
             if "origin_url" not in cols:
                 db.execute("ALTER TABLE presence_slots ADD COLUMN origin_url TEXT NOT NULL DEFAULT ''")
+            db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_presence_slots_repo
+                    ON presence_slots(team_id, repo_key, expires_at_epoch)
+                """
+            )
 
     def _display_name_for(self, team_id: str, user_id: str, fallback: str = "") -> str:
         if fallback.strip():
@@ -572,7 +582,7 @@ class CentralConflictPresenceService:
         suppressed_crowd_files: list[dict[str, Any]] = []
 
         with closing(open_runtime_sqlite(self.db_path)) as db:
-            for raw_repo in raw_repos[:16]:
+            for raw_repo in raw_repos[:64]:
                 if not isinstance(raw_repo, Mapping):
                     continue
                 repo_key = str(raw_repo.get("repo_key") or "").strip()
@@ -1441,6 +1451,7 @@ class CentralConflictPresenceService:
                     "provenance": str(r["provenance"] or "substantive_local"),
                     "mtime_epoch": float(r["mtime_epoch"] or 0.0),
                     "size_bytes": int(r["size_bytes"] or 0),
+                    "diff_hash": str(r["diff_hash"] or ""),
                     "meta_tag": str(r["meta_tag"] or ""),
                     "is_excel": bool(r["is_excel"]),
                     "endpoint_id": str(r["endpoint_id"]),
@@ -1477,9 +1488,79 @@ class CentralConflictPresenceService:
                 deduped_map[k] = item
         deduped = list(deduped_map.values())
 
-        # Compute overlap users per (repo_key, path_key) across ALL users in the project (before user filter).
+        # Group by repo & file across ALL project users to detect crowd auto-generated noise
+        # (e.g. multiple teammates having the exact same Unity reimport / auto-dirty file).
+        repo_users_all: dict[str, set[str]] = defaultdict(set)
+        user_non_meta_paths: dict[tuple[str, str], set[str]] = defaultdict(set)
+        entries_by_file: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for item in deduped:
+            rk = item["repo_key"]
+            uid = item["user_id"]
+            repo_users_all[rk].add(uid)
+            if not item["rel_path"].casefold().endswith(".meta"):
+                user_non_meta_paths[(rk, uid)].add(item["path_key"])
+            entries_by_file[(rk, item["path_key"])].append(item)
+
+        crowd_noise_keys: set[tuple[str, str, str]] = set()
+        for (rk, pk), file_entries in entries_by_file.items():
+            peer_count = len(file_entries)
+            repo_user_total = max(1, len(repo_users_all[rk]))
+            is_crowd = (
+                peer_count >= self.crowd_min_peers
+                or (
+                    repo_user_total >= self.crowd_min_peers
+                    and (peer_count / repo_user_total) >= self.crowd_ratio
+                )
+            )
+            protected = [e for e in file_entries if e["provenance"] in {"agent_touched", "manual_web"}]
+            local_only = [e for e in file_entries if e["provenance"] not in {"agent_touched", "manual_web"}]
+            if is_crowd and len(local_only) > len(protected):
+                hash_counts = Counter(e["diff_hash"] for e in local_only if e["diff_hash"])
+                dominant_hash = ""
+                if hash_counts:
+                    top_hash, top_cnt = hash_counts.most_common(1)[0]
+                    if top_cnt >= max(3, int(len(local_only) * 0.6)):
+                        dominant_hash = top_hash
+                for entry in local_only:
+                    if (
+                        (dominant_hash and entry["diff_hash"] == dominant_hash)
+                        or (not dominant_hash and not entry["diff_hash"])
+                        or entry["rel_path"].casefold().endswith(".meta")
+                    ):
+                        crowd_noise_keys.add((rk, pk, entry["user_id"]))
+
+        for item in deduped:
+            rk = item["repo_key"]
+            pk = item["path_key"]
+            uid = item["user_id"]
+            is_noise = False
+            noise_reason = ""
+            if item["provenance"] not in {"agent_touched", "manual_web"}:
+                if (rk, pk, uid) in crowd_noise_keys:
+                    is_noise = True
+                    noise_reason = "crowd_auto_dirty"
+                elif item["rel_path"].casefold().endswith(".meta"):
+                    comp_key = canonical_path_key(item["rel_path"][:-5])
+                    folder_prefix = f"{comp_key}/" if comp_key else ""
+                    user_non_meta = user_non_meta_paths[(rk, uid)]
+                    has_companion = comp_key in user_non_meta or (
+                        bool(folder_prefix) and any(p.startswith(folder_prefix) for p in user_non_meta)
+                    )
+                    if not has_companion:
+                        if item["meta_tag"] == "meta:guid":
+                            is_noise = True
+                            noise_reason = "meta_guid_only"
+                        elif not item["meta_tag"] and item["change_kind"] == "A":
+                            is_noise = True
+                            noise_reason = "meta_empty_folder"
+            item["auto_noise_suspect"] = is_noise
+            item["auto_noise_reason"] = noise_reason
+
+        # Compute real overlap users per (repo_key, path_key) excluding crowd/auto-generated noise.
         owners_by_file: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
         for item in deduped:
+            if item["auto_noise_suspect"]:
+                continue
             owners_by_file[(item["repo_key"], item["path_key"])].append(
                 {"user_id": item["user_id"], "display_name": item["display_name"] or item["user_id"]}
             )
@@ -1496,10 +1577,16 @@ class CentralConflictPresenceService:
                     "online": item["online"],
                     "is_self": item["is_owner"],
                     "file_count": 0,
+                    "substantive_file_count": 0,
+                    "auto_noise_file_count": 0,
                     "repos": set(),
                 },
             )
             u["file_count"] += 1
+            if item["auto_noise_suspect"]:
+                u["auto_noise_file_count"] += 1
+            else:
+                u["substantive_file_count"] += 1
             u["repos"].add(item["repo_key"])
 
         users_list = sorted(
@@ -1510,16 +1597,21 @@ class CentralConflictPresenceService:
                     "online": u["online"],
                     "is_self": u["is_self"],
                     "file_count": u["file_count"],
+                    "substantive_file_count": u["substantive_file_count"],
+                    "auto_noise_file_count": u["auto_noise_file_count"],
                     "repo_count": len(u["repos"]),
                 }
                 for u in users_map.values()
             ],
-            key=lambda x: (0 if x["is_self"] else 1, -x["file_count"], x["user_id"]),
+            key=lambda x: (0 if x["is_self"] else 1, -x["substantive_file_count"], -x["file_count"], x["user_id"]),
         )
 
         # Group filtered entries by Git repo / root directory.
         repos_map: dict[str, dict[str, Any]] = {}
         my_file_count = 0
+        my_substantive_count = 0
+        total_auto_noise = 0
+        total_substantive = 0
         total_overlap_paths: set[tuple[str, str]] = set()
         for item in deduped:
             rk = item["repo_key"]
@@ -1527,13 +1619,22 @@ class CentralConflictPresenceService:
                 continue
             if clean_user and item["user_id"] != clean_user:
                 continue
-            peers_on_file = owners_by_file[(rk, item["path_key"])]
-            others_on_file = [p for p in peers_on_file if p["user_id"] != item["user_id"]]
-            overlap_count = len(peers_on_file) if len(peers_on_file) > 1 else 0
-            if overlap_count > 1:
-                total_overlap_paths.add((rk, item["path_key"]))
+            is_noise = bool(item["auto_noise_suspect"])
+            if is_noise:
+                others_on_file: list[dict[str, str]] = []
+                overlap_count = 0
+                total_auto_noise += 1
+            else:
+                peers_on_file = owners_by_file[(rk, item["path_key"])]
+                others_on_file = [p for p in peers_on_file if p["user_id"] != item["user_id"]]
+                overlap_count = len(peers_on_file) if len(peers_on_file) > 1 else 0
+                if overlap_count > 1:
+                    total_overlap_paths.add((rk, item["path_key"]))
+                total_substantive += 1
             if item["is_owner"]:
                 my_file_count += 1
+                if not is_noise:
+                    my_substantive_count += 1
 
             grp = repos_map.setdefault(
                 rk,
@@ -1546,6 +1647,8 @@ class CentralConflictPresenceService:
                     "users": set(),
                     "overlap_paths": set(),
                     "has_own_files": False,
+                    "auto_noise_count": 0,
+                    "substantive_count": 0,
                     "files": [],
                 },
             )
@@ -1560,6 +1663,10 @@ class CentralConflictPresenceService:
                 grp["overlap_paths"].add(item["path_key"])
             if item["is_owner"]:
                 grp["has_own_files"] = True
+            if is_noise:
+                grp["auto_noise_count"] += 1
+            else:
+                grp["substantive_count"] += 1
             grp["files"].append(
                 {
                     "rel_path": item["rel_path"],
@@ -1570,6 +1677,8 @@ class CentralConflictPresenceService:
                     "mtime_epoch": item["mtime_epoch"],
                     "meta_tag": item["meta_tag"],
                     "is_excel": item["is_excel"],
+                    "auto_noise_suspect": is_noise,
+                    "auto_noise_reason": item["auto_noise_reason"],
                     "user_id": item["user_id"],
                     "display_name": item["display_name"] or item["user_id"],
                     "online": item["online"],
@@ -1584,10 +1693,16 @@ class CentralConflictPresenceService:
         repos_out: list[dict[str, Any]] = []
         for rk, grp in sorted(
             repos_map.items(),
-            key=lambda kv: (-len(kv[1]["overlap_paths"]), kv[1]["repo_name"].casefold(), kv[0]),
+            key=lambda kv: (
+                0 if kv[1]["substantive_count"] > 0 else 1,
+                -len(kv[1]["overlap_paths"]),
+                kv[1]["repo_name"].casefold(),
+                kv[0],
+            ),
         ):
             grp["files"].sort(
                 key=lambda f: (
+                    1 if f["auto_noise_suspect"] else 0,
                     0 if f["overlap_count"] > 1 else 1,
                     0 if f["is_owner"] else 1,
                     f["rel_path"].casefold(),
@@ -1605,6 +1720,8 @@ class CentralConflictPresenceService:
                     "branches": sorted(grp["branches"]),
                     "user_count": len(grp["users"]),
                     "file_count": len(grp["files"]),
+                    "substantive_count": grp["substantive_count"],
+                    "auto_noise_count": grp["auto_noise_count"],
                     "overlap_file_count": len(grp["overlap_paths"]),
                     "has_own_files": grp["has_own_files"],
                     "files": grp["files"],
@@ -1633,9 +1750,13 @@ class CentralConflictPresenceService:
             "suppressed": suppressed_out,
             "summary": {
                 "total_files": sum(r["file_count"] for r in repos_out),
+                "substantive_files": total_substantive,
+                "auto_noise_files": total_auto_noise,
                 "total_repos": len(repos_out),
+                "substantive_repos": sum(1 for r in repos_out if r["substantive_count"] > 0),
                 "overlap_files": len(total_overlap_paths),
                 "my_files": my_file_count,
+                "my_substantive_files": my_substantive_count,
                 "suppressed_count": len(suppressed_out),
                 "visible_repo_keys": sorted(visible_repo_keys),
             },

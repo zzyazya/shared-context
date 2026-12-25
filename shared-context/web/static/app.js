@@ -86,7 +86,7 @@ let inboxLoading = false
 let changesData = null
 let changesLoading = false
 let changesProjectId = ''
-const changesFilter = { user: '', repo: '', overlapOnly: false, allRepos: false, query: '' }
+const changesFilter = { user: '', repo: '', overlapOnly: false, allRepos: false, showNoise: false, query: '' }
 const readReceipts = new Set()
 const incoming = (entry = project) => mailbox?.projects[entry.id] || []
 const records = () => [...project.items, ...project.members, ...incoming()]
@@ -652,7 +652,8 @@ function changesView() {
 
   const kw = changesFilter.query.trim().toLowerCase()
   const visibleRepos = []
-  let shownFileCount = 0
+  const noiseOnlyRepos = []
+  let foldedNoiseTotal = 0
   for (const repo of reposAll) {
     if (changesFilter.repo && repo.repo_key !== changesFilter.repo) continue
     const matchedFiles = (repo.files || []).filter(f => {
@@ -664,34 +665,63 @@ function changesView() {
       }
       return true
     })
-    if (matchedFiles.length) {
-      shownFileCount += matchedFiles.length
-      visibleRepos.push({ ...repo, visibleFiles: matchedFiles })
+    if (!matchedFiles.length) continue
+    const mainFiles = changesFilter.showNoise ? matchedFiles : matchedFiles.filter(f => !f.auto_noise_suspect)
+    const noiseFiles = changesFilter.showNoise ? [] : matchedFiles.filter(f => f.auto_noise_suspect)
+    foldedNoiseTotal += noiseFiles.length
+    if (mainFiles.length) {
+      visibleRepos.push({ ...repo, visibleFiles: mainFiles, foldedNoiseFiles: noiseFiles })
+    } else if (noiseFiles.length) {
+      noiseOnlyRepos.push({ ...repo, foldedNoiseFiles: noiseFiles })
     }
   }
 
   const hotnessLabel = { hot: '活跃', warm: '今日', stale: '陈旧' }
   const provLabel = { agent_touched: 'AI 改动', manual_web: '手动登记', substantive_local: '本地改动' }
+  const noiseReasonLabel = {
+    crowd_auto_dirty: '多人公共自动生成',
+    meta_guid_only: '孤立 GUID 重写',
+    meta_empty_folder: '空目录自动 .meta',
+  }
+  const effectiveTotal = changesFilter.showNoise
+    ? Number(summary.total_files || 0)
+    : Number(summary.substantive_files ?? summary.total_files ?? 0)
+  const effectiveMine = changesFilter.showNoise
+    ? Number(summary.my_files || 0)
+    : Number(summary.my_substantive_files ?? summary.my_files ?? 0)
+  const totalNoiseCount = Number(summary.auto_noise_files || 0)
 
   const userPills = [
-    `<button class="pill-btn ${!changesFilter.user ? 'active' : ''}" data-action="changes-user" data-user="">全部成员 <b>${Number(summary.total_files || 0)}</b></button>`,
-    `<button class="pill-btn ${changesFilter.user === viewer ? 'active' : ''}" data-action="changes-user" data-user="${escapeText(viewer)}">只看我 <b>${Number(summary.my_files || 0)}</b></button>`,
+    `<button class="pill-btn ${!changesFilter.user ? 'active' : ''}" data-action="changes-user" data-user="">全部成员 <b>${effectiveTotal}</b></button>`,
+    `<button class="pill-btn ${changesFilter.user === viewer ? 'active' : ''}" data-action="changes-user" data-user="${escapeText(viewer)}">只看我 <b>${effectiveMine}</b></button>`,
     ...usersAll
       .filter(u => u.user_id !== viewer)
-      .map(u => `<button class="pill-btn ${changesFilter.user === u.user_id ? 'active' : ''}" data-action="changes-user" data-user="${escapeText(u.user_id)}">
-        <i class="chg-dot ${u.online ? 'online' : 'offline'}"></i>${escapeText(u.display_name || u.user_id)} <b>${Number(u.file_count || 0)}</b></button>`),
+      .map(u => {
+        const cnt = changesFilter.showNoise ? Number(u.file_count || 0) : Number(u.substantive_file_count ?? u.file_count ?? 0)
+        return `<button class="pill-btn ${changesFilter.user === u.user_id ? 'active' : ''}" data-action="changes-user" data-user="${escapeText(u.user_id)}">
+        <i class="chg-dot ${u.online ? 'online' : 'offline'}"></i>${escapeText(u.display_name || u.user_id)} <b>${cnt}</b></button>`
+      }),
   ].join('')
 
   const repoSelectHtml = `<select id="changesRepoSelect" class="changes-select" aria-label="按 Git 根目录筛选">
     <option value="">全部 Git 根目录 (${reposAll.length})</option>
-    ${reposAll.map(r => `<option value="${escapeText(r.repo_key)}" ${changesFilter.repo === r.repo_key ? 'selected' : ''}>${escapeText(r.repo_name)} · ${escapeText(r.primary_root)} (${r.file_count})</option>`).join('')}
+    ${reposAll.map(r => {
+      const cnt = changesFilter.showNoise ? Number(r.file_count || 0) : Number(r.substantive_count ?? r.file_count ?? 0)
+      return `<option value="${escapeText(r.repo_key)}" ${changesFilter.repo === r.repo_key ? 'selected' : ''}>${escapeText(r.repo_name)} · ${escapeText(r.primary_root)} (${cnt})</option>`
+    }).join('')}
   </select>`
+
+  const noiseStat = totalNoiseCount > 0 ? `<span class="chg-stat-muted">已折叠 <b>${totalNoiseCount}</b> 个疑似自动生成</span>` : ''
+  const noiseToggleBtn = totalNoiseCount > 0
+    ? `<button class="pill-btn ${changesFilter.showNoise ? 'active' : ''}" data-action="changes-noise" title="展开或折叠 Unity 重复 GUID / 多人公共自动生成文件">展开疑似自动生成 (${totalNoiseCount})</button>`
+    : ''
 
   const toolbar = `<section class="card changes-toolbar">
     <div class="changes-stats">
-      <span>共 <b>${Number(summary.total_files || 0)}</b> 个活跃改动</span>
-      <span><b>${Number(summary.total_repos || 0)}</b> 个 Git 根目录</span>
+      <span>共 <b>${effectiveTotal}</b> 个有效改动</span>
+      <span><b>${Number(changesFilter.showNoise ? (summary.total_repos || 0) : (summary.substantive_repos ?? summary.total_repos ?? 0))}</b> 个 Git 根目录</span>
       <span class="${summary.overlap_files ? 'chg-stat-warn' : ''}"><b>${Number(summary.overlap_files || 0)}</b> 处多人撞车</span>
+      ${noiseStat}
       <div class="changes-toolbar-actions">
         <button class="pill-btn" data-action="changes-refresh">${icon('refresh', 14)}刷新</button>
         <button class="pill-btn accent" data-action="changes-add">${icon('plus', 14)}添加改动文件</button>
@@ -701,10 +731,41 @@ function changesView() {
     <div class="changes-controls">
       ${repoSelectHtml}
       <button class="pill-btn ${changesFilter.overlapOnly ? 'active' : ''}" data-action="changes-overlap">⚠ 仅看多人撞车</button>
+      ${noiseToggleBtn}
       <button class="pill-btn ${changesFilter.allRepos ? 'active' : ''}" data-action="changes-all-repos" title="跨当前账号已授权的全部项目/仓库查看">全部已授权仓库</button>
       <input id="changesPathSearch" class="changes-search" type="search" value="${escapeText(changesFilter.query)}" placeholder="按路径、成员或分支过滤…" autocomplete="off">
     </div>
   </section>`
+
+  const renderFileRow = (repo, f, rootDisplay) => {
+    const kindCls = f.change_kind === 'A' ? 'add' : f.change_kind === 'D' ? 'del' : 'mod'
+    const others = (f.overlap_others || []).map(p => escapeText(p.display_name || p.user_id)).join('、')
+    const overlapTag = f.overlap_count > 1 ? `<span class="chg-tag warn" title="与 ${others} 重合">⚠ ${f.overlap_count}人撞车${others ? `（${others}）` : ''}</span>` : ''
+    const excelTag = f.is_excel ? '<span class="chg-tag excel">Excel表</span>' : ''
+    const metaTag = f.meta_tag ? `<span class="chg-tag meta">${escapeText(f.meta_tag)}</span>` : ''
+    const noiseTag = f.auto_noise_suspect ? `<span class="chg-tag noise">疑似自动生成·${noiseReasonLabel[f.auto_noise_reason] || '引擎噪声'}</span>` : ''
+    const provTag = `<span class="chg-tag prov-${escapeText(f.provenance)}">${provLabel[f.provenance] || '本地改动'}</span>`
+    const hotTag = `<span class="chg-hot ${escapeText(f.hotness)}">${hotnessLabel[f.hotness] || f.hotness}</span>`
+    const userRootSub = f.repo_root && f.repo_root !== rootDisplay ? `<small class="chg-user-root">${escapeText(f.repo_root)}</small>` : ''
+    const opCell = f.is_owner
+      ? `<button class="pill-btn danger chg-del-btn" data-action="changes-remove" data-repo="${escapeText(repo.repo_key)}" data-path="${escapeText(f.rel_path)}" title="从改动列表移除（误上传时可用）">${icon('trash', 13)}移除</button>`
+      : '<span class="chg-readonly">—</span>'
+    const rowCls = [f.overlap_count > 1 ? 'is-overlap' : '', f.auto_noise_suspect ? 'is-noise' : ''].filter(Boolean).join(' ')
+    return `<tr class="${rowCls}">
+      <td class="chg-path-cell">
+        <span class="chg-kind ${kindCls}">${escapeText(f.change_kind)}</span>
+        <code class="chg-relpath">${escapeText(f.rel_path)}</code>
+        <span class="chg-tags">${overlapTag}${noiseTag}${excelTag}${metaTag}${provTag}</span>
+      </td>
+      <td class="chg-user-cell">
+        <span><i class="chg-dot ${f.online ? 'online' : 'offline'}"></i>${escapeText(f.display_name)}${f.is_owner ? '（我）' : ''}</span>
+        ${userRootSub}
+      </td>
+      <td class="chg-branch-cell"><span>${escapeText(f.branch || 'HEAD')}</span></td>
+      <td class="chg-time-cell">${hotTag}<small>${formatRelativeEpoch(f.mtime_epoch)}</small></td>
+      <td class="chg-op-cell">${opCell}</td>
+    </tr>`
+  }
 
   const repoCards = visibleRepos.length ? visibleRepos.map(repo => {
     const roots = repo.repo_roots || []
@@ -713,34 +774,16 @@ function changesView() {
     const originHint = repo.origin_url ? `<span class="changes-origin">${escapeText(repo.origin_url)}</span>` : ''
     const branchPills = (repo.branches || []).map(b => `<span class="chg-branch">${escapeText(b)}</span>`).join('')
     const overlapBadge = repo.overlap_file_count ? `<span class="chg-overlap-pill">⚠ ${repo.overlap_file_count} 处撞车</span>` : ''
-    const ownInRepo = repo.visibleFiles.some(f => f.is_owner)
-    const rows = repo.visibleFiles.map(f => {
-      const kindCls = f.change_kind === 'A' ? 'add' : f.change_kind === 'D' ? 'del' : 'mod'
-      const others = (f.overlap_others || []).map(p => escapeText(p.display_name || p.user_id)).join('、')
-      const overlapTag = f.overlap_count > 1 ? `<span class="chg-tag warn" title="与 ${others} 重合">⚠ ${f.overlap_count}人撞车${others ? `（${others}）` : ''}</span>` : ''
-      const excelTag = f.is_excel ? '<span class="chg-tag excel">Excel表</span>' : ''
-      const metaTag = f.meta_tag ? `<span class="chg-tag meta">${escapeText(f.meta_tag)}</span>` : ''
-      const provTag = `<span class="chg-tag prov-${escapeText(f.provenance)}">${provLabel[f.provenance] || '本地改动'}</span>`
-      const hotTag = `<span class="chg-hot ${escapeText(f.hotness)}">${hotnessLabel[f.hotness] || f.hotness}</span>`
-      const userRootSub = f.repo_root && f.repo_root !== rootDisplay ? `<small class="chg-user-root">${escapeText(f.repo_root)}</small>` : ''
-      const opCell = f.is_owner
-        ? `<button class="pill-btn danger chg-del-btn" data-action="changes-remove" data-repo="${escapeText(repo.repo_key)}" data-path="${escapeText(f.rel_path)}" title="从改动列表移除（误上传时可用）">${icon('trash', 13)}移除</button>`
-        : '<span class="chg-readonly">—</span>'
-      return `<tr class="${f.overlap_count > 1 ? 'is-overlap' : ''}">
-        <td class="chg-path-cell">
-          <span class="chg-kind ${kindCls}">${escapeText(f.change_kind)}</span>
-          <code class="chg-relpath">${escapeText(f.rel_path)}</code>
-          <span class="chg-tags">${overlapTag}${excelTag}${metaTag}${provTag}</span>
-        </td>
-        <td class="chg-user-cell">
-          <span><i class="chg-dot ${f.online ? 'online' : 'offline'}"></i>${escapeText(f.display_name)}${f.is_owner ? '（我）' : ''}</span>
-          ${userRootSub}
-        </td>
-        <td class="chg-branch-cell"><span>${escapeText(f.branch || 'HEAD')}</span></td>
-        <td class="chg-time-cell">${hotTag}<small>${formatRelativeEpoch(f.mtime_epoch)}</small></td>
-        <td class="chg-op-cell">${opCell}</td>
-      </tr>`
-    }).join('')
+    const ownInRepo = repo.visibleFiles.some(f => f.is_owner) || (repo.foldedNoiseFiles || []).some(f => f.is_owner)
+    const rows = repo.visibleFiles.map(f => renderFileRow(repo, f, rootDisplay)).join('')
+    const inlineNoiseFold = (repo.foldedNoiseFiles || []).length ? `<details class="changes-noise-inline">
+      <summary>已折叠疑似自动生成 / 引擎噪声 · ${repo.foldedNoiseFiles.length} 个文件（不计入多人撞车）</summary>
+      <div class="changes-table-wrap">
+        <table class="changes-table">
+          <tbody>${repo.foldedNoiseFiles.map(f => renderFileRow(repo, f, rootDisplay)).join('')}</tbody>
+        </table>
+      </div>
+    </details>` : ''
     return `<section class="card changes-repo-card">
       <div class="changes-repo-head">
         <div class="changes-repo-title">
@@ -755,7 +798,7 @@ function changesView() {
           </div>
         </div>
         <div class="changes-repo-right">
-          <span class="changes-repo-count">${repo.visibleFiles.length} 个文件</span>
+          <span class="changes-repo-count">${repo.visibleFiles.length} 个有效文件${(repo.foldedNoiseFiles || []).length ? `（+${repo.foldedNoiseFiles.length} 噪声已折叠）` : ''}</span>
           ${ownInRepo ? `<button class="pill-btn danger" data-action="changes-clear-repo" data-repo="${escapeText(repo.repo_key)}" data-name="${escapeText(repo.repo_name)}">${icon('trash', 13)}清空我在本仓</button>` : ''}
         </div>
       </div>
@@ -765,8 +808,36 @@ function changesView() {
           <tbody>${rows}</tbody>
         </table>
       </div>
+      ${inlineNoiseFold}
     </section>`
-  }).join('') : `<div class="card">${empty(reposAll.length ? '当前筛选条件下没有匹配的改动文件。' : '当前项目暂无成员上报本地改动文件。可等待本机插件自动同步，或点击右上角「添加改动文件」手动登记。')}</div>`
+  }).join('') : `<div class="card">${empty(
+    noiseOnlyRepos.length
+      ? `当前没有业务有效改动（另有 ${foldedNoiseTotal} 个疑似引擎自动生成文件已折叠在下方）。`
+      : reposAll.length
+        ? '当前筛选条件下没有匹配的改动文件。'
+        : '当前项目暂无成员上报本地改动文件。可等待本机插件自动同步，或点击右上角「添加改动文件」手动登记。'
+  )}</div>`
+
+  const noiseOnlySection = noiseOnlyRepos.length ? `<details class="card changes-noise-section">
+    <summary>疑似引擎 / 自动生成改动 · ${noiseOnlyRepos.reduce((s, r) => s + r.foldedNoiseFiles.length, 0)} 个文件（来自 ${noiseOnlyRepos.length} 个纯噪声仓库，默认折叠且不计入撞车）</summary>
+    <div class="changes-noise-groups">
+      ${noiseOnlyRepos.map(repo => {
+        const rootDisplay = repo.primary_root || repo.repo_name
+        const ownInRepo = repo.foldedNoiseFiles.some(f => f.is_owner)
+        return `<div class="changes-noise-repo">
+          <div class="changes-noise-repo-head">
+            <div><strong>${escapeText(repo.repo_name)}</strong> <code class="changes-root-mini">${escapeText(rootDisplay)}</code> · ${repo.foldedNoiseFiles.length} 个文件</div>
+            ${ownInRepo ? `<button class="pill-btn danger chg-del-btn" data-action="changes-clear-repo" data-repo="${escapeText(repo.repo_key)}" data-name="${escapeText(repo.repo_name)}">${icon('trash', 13)}清空我在本仓</button>` : ''}
+          </div>
+          <div class="changes-table-wrap">
+            <table class="changes-table">
+              <tbody>${repo.foldedNoiseFiles.map(f => renderFileRow(repo, f, rootDisplay)).join('')}</tbody>
+            </table>
+          </div>
+        </div>`
+      }).join('')}
+    </div>
+  </details>` : ''
 
   const suppressedBox = suppressedAll.length ? `<details class="card changes-suppressed">
     <summary>我已移除/忽略的误上传文件 · ${suppressedAll.length} 条（7 天内不会自动重传，重新编辑后自动恢复）</summary>
@@ -776,7 +847,7 @@ function changesView() {
     </li>`).join('')}</ul>
   </details>` : ''
 
-  return `${toolbar}${repoCards}${suppressedBox}`
+  return `${toolbar}${repoCards}${noiseOnlySection}${suppressedBox}`
 }
 
 function listing() {
@@ -1616,6 +1687,10 @@ function connect() {
     },
     'changes-overlap': () => {
       changesFilter.overlapOnly = !changesFilter.overlapOnly
+      render()
+    },
+    'changes-noise': () => {
+      changesFilter.showNoise = !changesFilter.showNoise
       render()
     },
     'changes-all-repos': () => {

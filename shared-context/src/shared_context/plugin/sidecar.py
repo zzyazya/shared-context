@@ -9651,6 +9651,23 @@ class LocalSidecar:
     def clear_conflict_presence(self, *, repo_key: str = "") -> dict[str, Any]:
         return self.conflicts.clear_all_presence(repo_key=repo_key)
 
+    def list_conflict_repos(
+        self,
+        workspace_path: str | Path | None = None,
+        *,
+        include_related: bool = True,
+    ) -> dict[str, Any]:
+        return self.conflicts.list_discovered_repos(
+            workspace_path=workspace_path,
+            include_related=include_related,
+        )
+
+    def add_conflict_scan_root(self, root_path: str | Path) -> dict[str, Any]:
+        return self.conflicts.add_custom_scan_root(root_path)
+
+    def remove_conflict_scan_root(self, root_path: str | Path) -> dict[str, Any]:
+        return self.conflicts.remove_custom_scan_root(root_path)
+
     def record_agent_touched_files(
         self,
         workspace_path: str | Path,

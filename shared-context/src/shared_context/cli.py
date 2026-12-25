@@ -690,6 +690,15 @@ def build_parser() -> argparse.ArgumentParser:
     conflict_sync = conflict_sub.add_parser("sync", help="Force-sync local Git WIP presence snapshot")
     conflict_sync.add_argument("--workspace-path", default=".")
     conflict_sync.add_argument("--only-current-repo", action="store_true")
+
+    conflict_roots = conflict_sub.add_parser("roots", help="Inspect or manage tracked Git scan roots")
+    conflict_roots_sub = conflict_roots.add_subparsers(dest="conflict_roots_command", required=True)
+    conflict_roots_list = conflict_roots_sub.add_parser("list", help="List all discovered Git repositories")
+    conflict_roots_list.add_argument("--workspace-path", default="")
+    conflict_roots_add = conflict_roots_sub.add_parser("add", help="Add a Git repo or container dir (e.g. qz_unity)")
+    conflict_roots_add.add_argument("path")
+    conflict_roots_rm = conflict_roots_sub.add_parser("remove", help="Remove a custom scan root")
+    conflict_roots_rm.add_argument("path")
     return parser
 
 
@@ -846,6 +855,16 @@ def dispatch(
                 force=True,
                 all_workspaces=not bool(args.only_current_repo),
             )
+        if args.conflict_command == "roots":
+            if args.conflict_roots_command == "list":
+                return sidecar.list_conflict_repos(
+                    workspace_path=args.workspace_path or None,
+                    include_related=True,
+                )
+            if args.conflict_roots_command == "add":
+                return sidecar.add_conflict_scan_root(args.path)
+            if args.conflict_roots_command == "remove":
+                return sidecar.remove_conflict_scan_root(args.path)
     return {"status": "unknown_command", "command": command}
 
 

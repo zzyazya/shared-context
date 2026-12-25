@@ -31,6 +31,7 @@ from shared_context.plugin.git_wip_scanner import (
     build_bundled_git_diff_patch,
     check_remote_drift,
     discover_git_repo_info,
+    discover_nested_git_repos,
     probe_patch_merge_conflicts,
     scan_git_wip,
 )
@@ -708,3 +709,380 @@ def test_end_to_end_multi_peer_conflict_review_grant_antiloop_and_mcp_cli(
         for srv in (srv_a, srv_b, srv_c, broker):
             if srv is not None:
                 stop_server(srv)
+
+
+def test_nested_unity_git_repos_qz_registry_and_sibling_qz_config_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    proj_root = tmp_path / "project"
+    lua_repo = _init_git_repo(
+        proj_root / "qz_luaworkspace",
+        origin_url="https://git.internal/game/qz_luaworkspace.git",
+        files={"Skill.lua": "return 1\n"},
+    )
+    cfg_repo = _init_git_repo(
+        proj_root / "qz_config",
+        origin_url="https://git.internal/game/qz_config.git",
+        files={"config/Item.xlsx": b"PK\x03\x04v1"},
+    )
+    unity_proj = proj_root / "qz_unity" / "qz_unity_chengxu"
+    game_repo = _init_git_repo(
+        unity_proj / "Assets" / "Game",
+        origin_url="https://git.internal/game/Game.git",
+        files={"Main.cs": "class Main {}\n"},
+    )
+    editors_repo = _init_git_repo(
+        unity_proj / "Assets" / "Editors",
+        origin_url="https://git.internal/game/Editors.git",
+        files={"Tool.cs": "class Tool {}\n"},
+    )
+    res_ui_repo = _init_git_repo(
+        unity_proj / "Assets" / "Res_UI",
+        origin_url="https://git.internal/game/Res_UI.git",
+        files={"Bag.prefab": "yaml\n"},
+    )
+    # Build-output git repo inside Res_AB should be skipped by nested discovery.
+    _init_git_repo(
+        unity_proj / "Res_AB" / "StandaloneWindows64",
+        origin_url="https://git.internal/game/Res_AB.git",
+        files={"ab.bin": b"\x00\x01"},
+    )
+
+    nested = discover_nested_git_repos(unity_proj, max_depth=2)
+    nested_names = {p.name for p in nested}
+    assert nested_names == {"Game", "Editors", "Res_UI"}
+
+    # Write a mock QZ McpServices registry.json pointing at unity_proj
+    reg_file = tmp_path / "qz_registry.json"
+    reg_file.write_text(
+        json.dumps({"projects": {"qz-1": {"project_path": str(unity_proj)}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SHARED_CONTEXT_QZ_REGISTRY_PATH", str(reg_file))
+
+    home = tmp_path / "home"
+    sidecar = LocalSidecar(home)
+    sidecar.state.enable_workspace(lua_repo, workspace_id="qz_luaworkspace")
+
+    discovered = sidecar.list_conflict_repos()
+    by_name = {r["repo_name"]: r for r in discovered["repos"]}
+    assert {"qz_luaworkspace", "qz_config", "Game", "Editors", "Res_UI"} <= set(by_name)
+    # Every companion repo inherits the primary enabled workspace_id so it appears under the same Web project!
+    for name in ("qz_luaworkspace", "qz_config", "Game", "Editors", "Res_UI"):
+        assert by_name[name]["workspace_id"] == "qz_luaworkspace"
+
+    # Custom scan root add/remove via CLI
+    extra_repo = _init_git_repo(
+        tmp_path / "extra_tools",
+        origin_url="https://git.internal/game/extra_tools.git",
+        files={"run.py": "print(1)\n"},
+    )
+    parser = cli.build_parser()
+    add_res = cli.dispatch(parser.parse_args(["conflict", "roots", "add", str(extra_repo)]), sidecar)
+    assert add_res["status"] == "ok" and add_res["discovered_count"] == 1
+    list_res = cli.dispatch(parser.parse_args(["conflict", "roots", "list"]), sidecar)
+    assert "extra_tools" in {r["repo_name"] for r in list_res["repos"]}
+    rm_res = cli.dispatch(parser.parse_args(["conflict", "roots", "remove", str(extra_repo)]), sidecar)
+    assert rm_res["status"] == "ok" and rm_res["removed"] is True
+    assert "extra_tools" not in {r["repo_name"] for r in sidecar.list_conflict_repos()["repos"]}
+    del cfg_repo, game_repo, editors_repo, res_ui_repo
+
+
+def test_explicit_target_files_prefilter_owning_git_repo_and_avoid_double_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from shared_context.plugin import conflict_coordinator as cc_mod
+
+    monkeypatch.setenv("SHARED_CONTEXT_DESKTOP_POPUP", "0")
+    monkeypatch.setenv("SHARED_CONTEXT_COLLABORATION_POLL_SECONDS", "0")
+
+    broker = start_broker(tmp_path / "team")
+    broker_url = f"http://127.0.0.1:{broker.server_port}"
+    srv_a = srv_b = None
+    try:
+        srv_a, alice = _start_live_sidecar(
+            tmp_path / "alice_home", broker_url, user_id="gz20001", display_name="Alice", team_id="team-perf"
+        )
+        srv_b, bob = _start_live_sidecar(
+            tmp_path / "bob_home", broker_url, user_id="gz20002", display_name="Bob", team_id="team-perf"
+        )
+
+        a_root = tmp_path / "alice_proj"
+        b_root = tmp_path / "bob_proj"
+        lua_url = "https://git.internal/game/qz_luaworkspace.git"
+        cfg_url = "https://git.internal/game/qz_config.git"
+        game_url = "https://git.internal/game/Game.git"
+        editors_url = "https://git.internal/game/Editors.git"
+        ui_url = "https://git.internal/game/Res_UI.git"
+
+        a_lua = _init_git_repo(a_root / "qz_luaworkspace", origin_url=lua_url, files={"Skill.lua": "return 1\n"})
+        a_cfg = _init_git_repo(a_root / "qz_config", origin_url=cfg_url, files={"config/Item.xlsx": b"PK\x03\x04v1"})
+        a_unity = a_root / "qz_unity" / "qz_unity_chengxu"
+        a_game = _init_git_repo(a_unity / "Assets" / "Game", origin_url=game_url, files={"Scripts/Battle.cs": "class B {}\n"})
+        _init_git_repo(a_unity / "Assets" / "Editors", origin_url=editors_url, files={"Tool.cs": "class T {}\n"})
+        _init_git_repo(a_unity / "Assets" / "Res_UI", origin_url=ui_url, files={"Hud.prefab": "yaml\n"})
+
+        b_cfg = _init_git_repo(b_root / "qz_config", origin_url=cfg_url, files={"config/Item.xlsx": b"PK\x03\x04v1"})
+        b_game = _init_git_repo(b_root / "Game", origin_url=game_url, files={"Scripts/Battle.cs": "class B {}\n"})
+
+        # Register Bob's dirty WIP in qz_config and Assets/Game
+        (b_cfg / "config" / "Item.xlsx").write_bytes(b"PK\x03\x04bob-edit")
+        (b_game / "Scripts" / "Battle.cs").write_text("class B { int x = 2; }\n", encoding="utf-8")
+        bob.state.enable_workspace(b_cfg, workspace_id="qz_luaworkspace")
+        bob.state.enable_workspace(b_game, workspace_id="qz_game")
+        assert bob.team.ensure_workspace_project(
+            workspace_id="qz_luaworkspace", display_name="Project 119", aliases=[], repo_fingerprints=[]
+        )["status"] == "ok"
+        assert bob.team.ensure_workspace_project(
+            workspace_id="qz_game", display_name="Game", aliases=[], repo_fingerprints=[]
+        )["status"] == "ok"
+        assert bob.sync_conflict_presence(force=True)["synced"] == 2
+
+        # Register Alice's QZ Unity registry + main workspace (5 discovered repos total)
+        reg_file = tmp_path / "alice_qz_registry.json"
+        reg_file.write_text(
+            json.dumps({"projects": {"qz-1": {"project_path": str(a_unity)}}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("SHARED_CONTEXT_QZ_REGISTRY_PATH", str(reg_file))
+        alice.state.enable_workspace(a_lua, workspace_id="qz_luaworkspace")
+        assert len(alice.list_conflict_repos()["repos"]) == 5
+
+        # Spy on scan_git_wip calls inside conflict_coordinator
+        scanned_repos: list[str] = []
+        orig_scan = cc_mod.scan_git_wip
+
+        def spy_scan(repo_root: Path, *args: object, **kwargs: object) -> dict[str, object]:
+            scanned_repos.append(Path(repo_root).name)
+            return orig_scan(repo_root, *args, **kwargs)
+
+        monkeypatch.setattr(cc_mod, "scan_git_wip", spy_scan)
+
+        # 1. Explicit absolute file in qz_config -> ONLY scans qz_config (1 repo, not 5, not 10!)
+        scanned_repos.clear()
+        res_cfg = alice.check_conflicts(
+            str(a_lua),
+            target_files=[str(a_cfg / "config" / "Item.xlsx")],
+            include_related_repos=True,
+        )
+        assert res_cfg["status"] == "ok"
+        assert res_cfg["has_conflicts"] is True
+        assert scanned_repos == ["qz_config"]
+        assert [r["repo_name"] for r in res_cfg["scanned_repos"]] == ["qz_config"]
+        assert {p["user_id"] for p in res_cfg["peers"]} == {"gz20002"}
+
+        # 2. Explicit relative file from Unity container root -> ONLY scans Assets/Game!
+        scanned_repos.clear()
+        res_game = alice.check_conflicts(
+            str(a_unity),
+            target_files=["Assets/Game/Scripts/Battle.cs"],
+            include_related_repos=True,
+        )
+        assert res_game["status"] == "ok"
+        assert res_game["has_conflicts"] is True
+        assert scanned_repos == ["Game"]
+        assert [r["repo_name"] for r in res_game["scanned_repos"]] == ["Game"]
+        assert {p["user_id"] for p in res_game["peers"]} == {"gz20002"}
+
+        # 3. Full check without target_files -> scans each of the 5 repos AT MOST ONCE (no double-scan!)
+        (a_game / "Scripts" / "Battle.cs").write_text("class B { int y = 9; }\n", encoding="utf-8")
+        scanned_repos.clear()
+        res_all = alice.check_conflicts(str(a_lua), include_related_repos=True)
+        assert res_all["status"] == "ok"
+        assert res_all["has_conflicts"] is True
+        assert len(scanned_repos) == 5
+        assert len(set(scanned_repos)) == 5
+    finally:
+        for srv in (srv_a, srv_b, broker):
+            if srv is not None:
+                stop_server(srv)
+
+
+def test_broker_conflict_check_supports_more_than_16_repos_and_has_repo_index(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    paths.ensure()
+    scopes = GovernedScopeDirectory(paths)
+    service = CentralConflictPresenceService(
+        tmp_path / "team" / "conflicts" / "conflict-presence.sqlite3",
+        scopes,
+        online_user_ids_getter=lambda: {"gz30001", "gz30002"},
+    )
+    bob = AuthenticatedPrincipal(user_id="gz30002", team_id="team-perf", endpoint_id="ep-bob")
+    alice = AuthenticatedPrincipal(user_id="gz30001", team_id="team-perf", endpoint_id="ep-alice")
+
+    # Verify composite index on presence_slots(team_id, repo_key, expires_at_epoch) exists.
+    with sqlite3.connect(service.db_path) as conn:
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+    assert "idx_presence_slots_repo" in indexes
+    assert "idx_presence_files_lookup" in indexes
+
+    # Sync Bob's WIP on repo #18 and send an 18-repo query from Alice.
+    service.sync_presence(
+        bob,
+        {
+            "repo_key": "gitrepo_repo_18",
+            "repo_name": "Repo18",
+            "workspace_id": "ws18",
+            "branch": "main",
+            "head_sha": "abc",
+            "files": [{"rel_path": "src/target.cs", "change_kind": "modified", "hotness": "hot"}],
+        },
+    )
+    repos_payload = [
+        {
+            "repo_key": f"gitrepo_repo_{i:02d}",
+            "repo_name": f"Repo{i:02d}",
+            "workspace_id": f"ws{i:02d}",
+            "branch": "main",
+            "target_files": ["src/target.cs"],
+        }
+        for i in range(1, 19)
+    ]
+    res = service.check_conflicts(alice, {"repos": repos_payload})
+    assert res["status"] == "ok"
+    assert res["has_conflicts"] is True
+    assert [r["repo_key"] for r in res["repos"]] == ["gitrepo_repo_18"]
+
+
+def test_orphan_meta_guid_empty_folder_and_web_crowd_noise_folding(
+    tmp_path: Path,
+) -> None:
+    from shared_context.contracts.conflict_review import is_empty_folder_unity_meta
+
+    guid_only_diff = (
+        "diff --git a/fx.tif.meta b/fx.tif.meta\n"
+        "@@ -1,3 +1,3 @@\n"
+        " fileFormatVersion: 2\n"
+        "-guid: f3d086632a6674942ad2858b464bc60f\n"
+        "+guid: dd69b0b31881aed46a44f97f7a898d74\n"
+    )
+    ok_orphan, tag_orphan = classify_unity_meta_diff(guid_only_diff, companion_asset_changed=False)
+    assert ok_orphan is False and tag_orphan == "meta_guid_only_noise"
+    ok_paired, tag_paired = classify_unity_meta_diff(guid_only_diff, companion_asset_changed=True)
+    assert ok_paired is True and tag_paired == "meta:guid"
+
+    guid_plus_ab_diff = guid_only_diff + "-  assetBundleName: \n+  assetBundleName: fx_pack\n"
+    ok_ab, tag_ab = classify_unity_meta_diff(guid_plus_ab_diff, companion_asset_changed=False)
+    assert ok_ab is True and tag_ab == "meta:ab_name"
+
+    empty_folder_meta = (
+        "fileFormatVersion: 2\n"
+        "guid: c977042f234f96346b1c6723f4326a5b\n"
+        "folderAsset: yes\n"
+        "DefaultImporter:\n"
+        "  externalObjects: {}\n"
+        "  userData: \n"
+        "  assetBundleName: \n"
+        "  assetBundleVariant: \n"
+    )
+    assert is_empty_folder_unity_meta(empty_folder_meta) is True
+    assert is_empty_folder_unity_meta(empty_folder_meta.replace("assetBundleName: ", "assetBundleName: model_pack")) is False
+
+    # End-to-end scan_git_wip: orphan guid-only .tif.meta + empty folder .meta dropped;
+    # real asset + real ab_name .meta + paired guid .meta kept!
+    repo = _init_git_repo(
+        tmp_path / "res_effects",
+        origin_url="https://git.internal/game/Res_Effects.git",
+        files={
+            "fx_orphan.tif": b"\x00\x01",
+            "fx_orphan.tif.meta": "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nTextureImporter:\n  assetBundleName: \n",
+            "fx_paired.tif": b"\x00\x02",
+            "fx_paired.tif.meta": "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nTextureImporter:\n  assetBundleName: \n",
+            "fx_ab.tif": b"\x00\x03",
+            "fx_ab.tif.meta": "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nTextureImporter:\n  assetBundleName: \n",
+        },
+    )
+    (repo / "fx_orphan.tif.meta").write_text(
+        "fileFormatVersion: 2\nguid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nTextureImporter:\n  assetBundleName: \n",
+        encoding="utf-8",
+    )
+    (repo / "fx_paired.tif").write_bytes(b"\x00\x99")
+    (repo / "fx_paired.tif.meta").write_text(
+        "fileFormatVersion: 2\nguid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nTextureImporter:\n  assetBundleName: \n",
+        encoding="utf-8",
+    )
+    (repo / "fx_ab.tif.meta").write_text(
+        "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nTextureImporter:\n  assetBundleName: fx_bundle\n",
+        encoding="utf-8",
+    )
+    (repo / "empty_dir").mkdir()
+    (repo / "empty_dir.meta").write_text(empty_folder_meta, encoding="utf-8")
+
+    scan = scan_git_wip(repo)
+    kept_paths = {f["rel_path"] for f in scan["files"]}
+    assert "fx_orphan.tif.meta" not in kept_paths
+    assert "empty_dir.meta" not in kept_paths
+    assert {"fx_paired.tif", "fx_paired.tif.meta", "fx_ab.tif.meta"} == kept_paths
+    assert scan["filtered_noise_count"] == 2
+
+    # Broker Web listing: crowd-dirty prefab (3 users identical hash) + legacy orphan meta:guid
+    # are flagged auto_noise_suspect and excluded from red overlap count!
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    paths.ensure()
+    scopes = GovernedScopeDirectory(paths)
+    svc = CentralConflictPresenceService(
+        tmp_path / "team" / "conflicts" / "conflict-presence.sqlite3",
+        scopes,
+        online_user_ids_getter=lambda: {"gz1", "gz2", "gz3"},
+    )
+    p1 = AuthenticatedPrincipal(user_id="gz1", team_id="team-x", endpoint_id="ep1")
+    p2 = AuthenticatedPrincipal(user_id="gz2", team_id="team-x", endpoint_id="ep2")
+    p3 = AuthenticatedPrincipal(user_id="gz3", team_id="team-x", endpoint_id="ep3")
+
+    for p, extra in (
+        (
+            p1,
+            [
+                {"rel_path": "Skill.lua", "change_kind": "M", "hotness": "hot", "diff_hash": "h-a"},
+                {"rel_path": "legacy.tif.meta", "change_kind": "M", "hotness": "hot", "meta_tag": "meta:guid", "diff_hash": "h-g1"},
+            ],
+        ),
+        (
+            p2,
+            [{"rel_path": "Skill.lua", "change_kind": "M", "hotness": "hot", "diff_hash": "h-b"}],
+        ),
+        (p3, []),
+    ):
+        svc.sync_presence(
+            p,
+            {
+                "repo_key": "gitrepo_fx",
+                "repo_name": "Res_Effects",
+                "workspace_id": "ws119",
+                "branch": "master",
+                "head_sha": "abc",
+                "files": [
+                    {"rel_path": "AutoDirty.prefab", "change_kind": "M", "hotness": "hot", "diff_hash": "same-reimport-hash"},
+                    {"rel_path": "RealThreeWay.lua", "change_kind": "M", "hotness": "hot", "diff_hash": f"distinct-{p.user_id}"},
+                    *extra,
+                ],
+            },
+        )
+
+    listing = svc.list_project_changed_files(p1, project_id="ws119", workspace_ids=["ws119"])
+    assert listing["status"] == "ok"
+    assert listing["summary"]["overlap_files"] == 2  # Skill.lua (2-way) + RealThreeWay.lua (3-way distinct diffs)!
+    assert listing["summary"]["auto_noise_files"] == 4  # 3x AutoDirty.prefab + 1x legacy.tif.meta
+    assert listing["summary"]["substantive_files"] == 5  # 2x Skill.lua + 3x RealThreeWay.lua
+    files_by_key = {(f["rel_path"], f["user_id"]): f for f in listing["repos"][0]["files"]}
+    assert files_by_key[("AutoDirty.prefab", "gz1")]["auto_noise_suspect"] is True
+    assert files_by_key[("AutoDirty.prefab", "gz1")]["auto_noise_reason"] == "crowd_auto_dirty"
+    assert files_by_key[("AutoDirty.prefab", "gz1")]["overlap_count"] == 0
+    assert files_by_key[("legacy.tif.meta", "gz1")]["auto_noise_suspect"] is True
+    assert files_by_key[("legacy.tif.meta", "gz1")]["auto_noise_reason"] == "meta_guid_only"
+    assert files_by_key[("Skill.lua", "gz1")]["auto_noise_suspect"] is False
+    assert files_by_key[("Skill.lua", "gz1")]["overlap_count"] == 2
+    assert files_by_key[("RealThreeWay.lua", "gz1")]["auto_noise_suspect"] is False
+    assert files_by_key[("RealThreeWay.lua", "gz1")]["overlap_count"] == 3

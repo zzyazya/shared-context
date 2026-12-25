@@ -20,6 +20,7 @@ from ..contracts.conflict_review import (
     conflict_diff_hash,
     is_always_ignored_path,
     is_binary_non_patch_path,
+    is_empty_folder_unity_meta,
     is_excel_config_path,
     normalize_git_origin_url,
     normalize_rel_path,
@@ -31,6 +32,85 @@ _GIT_SUBPROCESS_TIMEOUT = 15.0
 _HUNK_HEADER_RE = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
 )
+_NESTED_SCAN_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".svn",
+        ".vs",
+        ".idea",
+        "__pycache__",
+        "node_modules",
+        ".venv",
+        "venv",
+        "library",
+        "temp",
+        "obj",
+        "logs",
+        "usersettings",
+        "res_ab",
+        "build",
+        "builds",
+    }
+)
+
+
+def discover_nested_git_repos(
+    root: Path,
+    *,
+    max_depth: int = 3,
+    max_repos: int = 64,
+) -> list[Path]:
+    """Discover one Git repo (if inside one) or all independent nested Git repos under a container dir.
+
+    Handles Unity multi-repo layouts like `qz_unity_chengxu/Assets/{Game,Editors,Res_UI,...}`
+    without descending into build/cache directories (`Library`, `Temp`, `Res_AB`, etc.).
+    """
+    resolved = Path(root).expanduser().resolve()
+    if not resolved.is_dir():
+        return []
+    if (resolved / ".git").exists():
+        return [resolved]
+
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _walk(current: Path, depth: int) -> None:
+        if len(found) >= max_repos:
+            return
+        if (current / ".git").exists():
+            key = str(current.resolve()).casefold()
+            if key not in seen:
+                seen.add(key)
+                found.append(current.resolve())
+            return  # Do not descend inside an already-found Git repo.
+        if depth >= max_depth:
+            return
+        try:
+            children = sorted(current.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            return
+        for child in children:
+            if len(found) >= max_repos:
+                break
+            try:
+                if not child.is_dir() or child.is_symlink():
+                    continue
+            except OSError:
+                continue
+            cname = child.name.casefold()
+            if cname in _NESTED_SCAN_SKIP_DIRS or cname.startswith(("_resconflict_backup", ".")):
+                continue
+            if cname.endswith("_link"):
+                continue
+            _walk(child, depth + 1)
+
+    _walk(resolved, 0)
+    if found:
+        return found
+    direct = find_vcs_root(resolved)
+    if direct is not None and (direct / ".git").exists():
+        return [direct]
+    return []
 
 
 def _run_git(
@@ -58,6 +138,57 @@ def _run_git(
     )
 
 
+def _read_git_head_fast(vcs_root: Path) -> tuple[str, str, float, float]:
+    """Read branch name, HEAD sha, index mtime, and HEAD mtime without spawning git."""
+    git_entry = vcs_root / ".git"
+    git_dir = git_entry
+    if git_entry.is_file():
+        try:
+            raw_ptr = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+            if raw_ptr.lower().startswith("gitdir:"):
+                ptr = raw_ptr.split(":", 1)[1].strip()
+                git_dir = (vcs_root / ptr).resolve() if not Path(ptr).is_absolute() else Path(ptr)
+        except OSError:
+            return "", "", 0.0, 0.0
+    if not git_dir.is_dir():
+        return "", "", 0.0, 0.0
+
+    index_mtime = 0.0
+    head_mtime = 0.0
+    branch = ""
+    head_sha = ""
+    try:
+        idx = git_dir / "index"
+        hd = git_dir / "HEAD"
+        index_mtime = idx.stat().st_mtime if idx.exists() else 0.0
+        head_mtime = hd.stat().st_mtime if hd.exists() else 0.0
+        head_text = hd.read_text(encoding="utf-8", errors="replace").strip() if hd.is_file() else ""
+        if head_text.startswith("ref:"):
+            ref_name = head_text.split(":", 1)[1].strip()
+            if ref_name.startswith("refs/heads/"):
+                branch = ref_name[len("refs/heads/"):]
+            else:
+                branch = ref_name
+            ref_file = git_dir / ref_name
+            if ref_file.is_file():
+                head_sha = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+            else:
+                packed = git_dir / "packed-refs"
+                if packed.is_file():
+                    for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not line or line.startswith(("#", "^")):
+                            continue
+                        parts = line.split(" ", 1)
+                        if len(parts) == 2 and parts[1].strip() == ref_name:
+                            head_sha = parts[0].strip()
+                            break
+        elif len(head_text) >= 7:
+            head_sha = head_text
+    except OSError:
+        pass
+    return branch, head_sha, index_mtime, head_mtime
+
+
 def discover_git_repo_info(path: Path) -> dict[str, Any] | None:
     """Return normalized Git repository identity and HEAD/branch metadata."""
     resolved = Path(path).resolve()
@@ -72,39 +203,20 @@ def discover_git_repo_info(path: Path) -> dict[str, Any] | None:
                 origin = str(proc.stdout or "").strip()
         except (OSError, subprocess.SubprocessError):
             origin = ""
-    branch = ""
-    head_sha = ""
-    upstream_ref = ""
-    try:
-        bproc = _run_git(vcs_root, ["symbolic-ref", "--short", "HEAD"], timeout=5.0)
-        if bproc.returncode == 0:
-            branch = str(bproc.stdout or "").strip()
-        hproc = _run_git(vcs_root, ["rev-parse", "HEAD"], timeout=5.0)
-        if hproc.returncode == 0:
-            head_sha = str(hproc.stdout or "").strip()
-        uproc = _run_git(
-            vcs_root,
-            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-            timeout=5.0,
-        )
-        if uproc.returncode == 0:
-            upstream_ref = str(uproc.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
+    branch, head_sha, index_mtime, head_mtime = _read_git_head_fast(vcs_root)
+    if not head_sha:
+        try:
+            if not branch:
+                bproc = _run_git(vcs_root, ["symbolic-ref", "--short", "HEAD"], timeout=5.0)
+                if bproc.returncode == 0:
+                    branch = str(bproc.stdout or "").strip()
+            hproc = _run_git(vcs_root, ["rev-parse", "HEAD"], timeout=5.0)
+            if hproc.returncode == 0:
+                head_sha = str(hproc.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     repo_key = repo_key_from_git_origin(origin, fallback_name=vcs_root.name)
-    git_dir = vcs_root / ".git"
-    index_mtime = 0.0
-    head_mtime = 0.0
-    try:
-        if git_dir.is_dir():
-            idx = git_dir / "index"
-            hd = git_dir / "HEAD"
-            index_mtime = idx.stat().st_mtime if idx.exists() else 0.0
-            head_mtime = hd.stat().st_mtime if hd.exists() else 0.0
-    except OSError:
-        pass
-
     return {
         "repo_root": str(vcs_root),
         "repo_name": vcs_root.name,
@@ -112,7 +224,7 @@ def discover_git_repo_info(path: Path) -> dict[str, Any] | None:
         "repo_key": repo_key,
         "branch": branch or "HEAD",
         "head_sha": head_sha,
-        "upstream_ref": upstream_ref,
+        "upstream_ref": "",
         "index_mtime": index_mtime,
         "head_mtime": head_mtime,
     }
@@ -188,6 +300,38 @@ def _file_diff_text(
         return ""
 
 
+def _batched_file_diffs(
+    repo_root: Path,
+    rel_paths: Sequence[str],
+    *,
+    ignore_whitespace: bool = False,
+    chunk_size: int = 50,
+) -> dict[str, str]:
+    """Fetch unified diffs for many modified paths in minimal git subprocess calls."""
+    if not rel_paths:
+        return {}
+    result: dict[str, str] = {}
+    unique_paths = list(dict.fromkeys(rel_paths))
+    for offset in range(0, len(unique_paths), chunk_size):
+        chunk = unique_paths[offset : offset + chunk_size]
+        args = ["diff"]
+        if ignore_whitespace:
+            args.append("-w")
+        args.extend(["HEAD", "--", *chunk])
+        try:
+            proc = _run_git(repo_root, args, timeout=12.0)
+            text = str(proc.stdout or "") if proc.returncode == 0 else ""
+            if not text and proc.returncode != 0:
+                fallback = ["diff", "-w", "--", *chunk] if ignore_whitespace else ["diff", "--", *chunk]
+                proc2 = _run_git(repo_root, fallback, timeout=12.0)
+                text = str(proc2.stdout or "") if proc2.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+        if text:
+            result.update(_split_patch_by_file(text))
+    return result
+
+
 def scan_git_wip(
     path: Path,
     *,
@@ -222,7 +366,14 @@ def scan_git_wip(
         }
 
     raw_entries = _parse_porcelain_z(str(proc.stdout or ""))
-    candidates: list[dict[str, Any]] = []
+    dirty_non_meta_keys: set[str] = {
+        canonical_path_key(rel)
+        for _, rel in raw_entries
+        if not rel.casefold().endswith(".meta")
+    }
+    prelim: list[dict[str, Any]] = []
+    meta_diff_targets: list[str] = []
+    text_diff_targets: list[str] = []
     filtered_noise_count = 0
     dropped_stale_count = 0
     ignored_count = 0
@@ -253,30 +404,80 @@ def scan_git_wip(
         if hotness == "drop":
             hotness = "stale"
 
-        meta_tag = ""
-        diff_hash = ""
         is_meta = rel_path.casefold().endswith(".meta")
         if is_meta and change_kind == "M":
-            diff_text = _file_diff_text(repo_root, rel_path, ignore_whitespace=True)
-            is_substantive, reason_tag = classify_unity_meta_diff(diff_text)
+            meta_diff_targets.append(rel_path)
+        elif change_kind == "M" and not is_binary_non_patch_path(rel_path) and size_bytes <= 256 * 1024:
+            text_diff_targets.append(rel_path)
+
+        prelim.append(
+            {
+                "rel_path": rel_path,
+                "path_key": path_key,
+                "change_kind": change_kind,
+                "hotness": hotness,
+                "is_agent": is_agent,
+                "is_meta": is_meta,
+                "mtime_epoch": mtime_epoch,
+                "size_bytes": size_bytes,
+            }
+        )
+
+    meta_diffs = _batched_file_diffs(repo_root, meta_diff_targets, ignore_whitespace=True)
+    text_diffs = _batched_file_diffs(repo_root, text_diff_targets, ignore_whitespace=False)
+
+    candidates: list[dict[str, Any]] = []
+    for entry in prelim:
+        rel_path = entry["rel_path"]
+        path_key = entry["path_key"]
+        change_kind = entry["change_kind"]
+        is_agent = entry["is_agent"]
+        meta_tag = ""
+        diff_hash = ""
+        if entry["is_meta"] and change_kind == "M":
+            diff_text = meta_diffs.get(path_key, "")
+            companion_key = canonical_path_key(rel_path[:-5])
+            companion_dirty = companion_key in dirty_non_meta_keys
+            is_substantive, reason_tag = classify_unity_meta_diff(
+                diff_text,
+                companion_asset_changed=companion_dirty,
+            )
             if not is_substantive and not is_agent:
                 filtered_noise_count += 1
                 continue
             meta_tag = reason_tag if is_substantive else "meta:agent"
             diff_hash = conflict_diff_hash(diff_text)
-        elif change_kind == "M" and not is_binary_non_patch_path(rel_path) and size_bytes <= 256 * 1024:
-            diff_text = _file_diff_text(repo_root, rel_path, ignore_whitespace=False)
-            diff_hash = conflict_diff_hash(diff_text)
+        elif entry["is_meta"] and change_kind == "A" and not is_agent:
+            companion_key = canonical_path_key(rel_path[:-5])
+            folder_prefix = f"{companion_key}/" if companion_key else ""
+            has_dirty_companion = (
+                companion_key in dirty_non_meta_keys
+                or (
+                    bool(folder_prefix)
+                    and any(k.startswith(folder_prefix) for k in dirty_non_meta_keys)
+                )
+            )
+            if not has_dirty_companion:
+                meta_fp = repo_root / rel_path
+                try:
+                    if meta_fp.is_file() and meta_fp.stat().st_size <= 4096:
+                        if is_empty_folder_unity_meta(meta_fp.read_text(encoding="utf-8", errors="ignore")):
+                            filtered_noise_count += 1
+                            continue
+                except OSError:
+                    pass
+        elif change_kind == "M" and path_key in text_diffs:
+            diff_hash = conflict_diff_hash(text_diffs[path_key])
 
         candidates.append(
             {
                 "rel_path": rel_path,
                 "path_key": path_key,
                 "change_kind": change_kind,
-                "hotness": hotness,
+                "hotness": entry["hotness"],
                 "provenance": "agent_touched" if is_agent else "substantive_local",
-                "mtime_epoch": round(mtime_epoch, 3),
-                "size_bytes": int(size_bytes),
+                "mtime_epoch": round(entry["mtime_epoch"], 3),
+                "size_bytes": int(entry["size_bytes"]),
                 "diff_hash": diff_hash,
                 "meta_tag": meta_tag,
                 "is_excel": is_excel_config_path(rel_path),
@@ -318,6 +519,14 @@ def check_remote_drift(
         return {"status": "not_git_repo", "drifted_files": []}
     repo_root = Path(info["repo_root"])
     upstream = str(info.get("upstream_ref") or "").strip()
+    if not upstream:
+        uproc = _run_git(
+            repo_root,
+            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            timeout=4.0,
+        )
+        if uproc.returncode == 0:
+            upstream = str(uproc.stdout or "").strip()
     if not upstream and info.get("branch") and info["branch"] != "HEAD":
         probe = _run_git(repo_root, ["rev-parse", "--verify", f"origin/{info['branch']}"], timeout=4.0)
         if probe.returncode == 0:

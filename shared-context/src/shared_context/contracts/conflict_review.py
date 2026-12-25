@@ -19,7 +19,7 @@ CONFLICT_PAYLOAD_TTL_SECONDS = 900  # 15 minutes burn-after-read relay TTL
 CONFLICT_GRANT_TTL_SECONDS = 7200  # 2 hours short-lived peer grant
 CONFLICT_MAX_FILES_PER_REPO = 200
 CONFLICT_MAX_AUTO_PEERS = 3
-CONFLICT_CROWD_MIN_PEERS = 5
+CONFLICT_CROWD_MIN_PEERS = 3
 CONFLICT_CROWD_RATIO = 0.40
 CONFLICT_MAX_PATCH_BYTES = 512 * 1024
 CONFLICT_MAX_BUNDLE_BYTES = 2 * 1024 * 1024
@@ -252,11 +252,17 @@ def classify_hotness(
     return "drop"
 
 
-def classify_unity_meta_diff(diff_text: str) -> tuple[bool, str]:
+def classify_unity_meta_diff(
+    diff_text: str,
+    *,
+    companion_asset_changed: bool = False,
+) -> tuple[bool, str]:
     """Classify a Unity .meta git diff into (is_substantive, reason_tag).
 
-    Filters pure whitespace/EOL churn and known Unity reimport noise fields
-    while preserving real edits like assetBundleName, guid, and importer params.
+    Filters pure whitespace/EOL churn, known Unity reimport noise fields, and
+    orphan guid-only rewrites (Unity auto-regenerating duplicate GUIDs on editor
+    load when the companion asset itself was not touched) while preserving real
+    edits like assetBundleName, importer params, and paired guid changes.
     """
     changed_lines: list[str] = []
     for raw_line in str(diff_text or "").splitlines():
@@ -299,15 +305,59 @@ def classify_unity_meta_diff(diff_text: str) -> tuple[bool, str]:
         else:
             non_noise_unknown = True
 
-    if "meta:guid" in substantive_tags:
-        return True, "meta:guid"
     if "meta:ab_name" in substantive_tags:
         return True, "meta:ab_name"
     if "meta:importer" in substantive_tags:
         return True, "meta:importer"
     if non_noise_unknown:
         return True, "meta:other"
+    if "meta:guid" in substantive_tags:
+        if companion_asset_changed:
+            return True, "meta:guid"
+        return False, "meta_guid_only_noise"
     return False, "meta_engine_noise"
+
+
+def is_empty_folder_unity_meta(meta_text: str) -> bool:
+    """Return True when an untracked Unity .meta is a default empty-folder auto-generated stub."""
+    has_folder_flag = False
+    default_folder_keys = {
+        "fileformatversion",
+        "guid",
+        "folderasset",
+        "timecreated",
+        "licensetype",
+        "defaultimporter",
+        "serializedversion",
+    }
+    blank_allowed_keys = {
+        "externalobjects",
+        "userdata",
+        "assetbundlename",
+        "assetbundlevariant",
+    }
+    for raw_line in str(meta_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _YAML_KEY_RE.match(line)
+        if not match:
+            return False
+        key = match.group(1).casefold()
+        value = match.group(2).strip()
+        if key == "folderasset":
+            if value.casefold() in {"yes", "true", "1"}:
+                has_folder_flag = True
+                continue
+            return False
+        if key in default_folder_keys:
+            continue
+        if key in blank_allowed_keys:
+            if value not in {"", "{}", "[]", '""', "''"}:
+                return False
+            continue
+        return False
+    return has_folder_flag
 
 
 def recommended_exchange_mode(
