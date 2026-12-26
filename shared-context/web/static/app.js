@@ -942,7 +942,7 @@ function isAgentActionableHandoff(item) {
 
 function preferredCliAgent() {
   const saved = localStorage.getItem('sc-web:cli-agent') || 'codex'
-  return ['codex', 'antigravity', 'claude-code'].includes(saved) ? saved : 'codex'
+  return ['codex', 'antigravity', 'claude-code', 'codemaker'].includes(saved) ? saved : 'codex'
 }
 
 function curationBar(item) {
@@ -961,6 +961,7 @@ function curationBar(item) {
           <option value="codex" ${selectedAgent === 'codex' ? 'selected' : ''}>Codex</option>
           <option value="antigravity" ${selectedAgent === 'antigravity' ? 'selected' : ''}>Antigravity</option>
           <option value="claude-code" ${selectedAgent === 'claude-code' ? 'selected' : ''}>Claude Code</option>
+          <option value="codemaker" ${selectedAgent === 'codemaker' ? 'selected' : ''}>CodeMaker</option>
         </select>
         <button class="pill-btn accent" data-action="launch-cli">▶ 一键启动 CLI</button>
       </span>` : ''}
@@ -1421,7 +1422,7 @@ async function launchCliFromWeb(button) {
   const select = document.getElementById('cliAgentSelect')
   const agent = select ? select.value : preferredCliAgent()
   localStorage.setItem('sc-web:cli-agent', agent)
-  const agentLabels = { codex: 'Codex', antigravity: 'Antigravity', 'claude-code': 'Claude Code' }
+  const agentLabels = { codex: 'Codex', antigravity: 'Antigravity', 'claude-code': 'Claude Code', codemaker: 'CodeMaker' }
   const label = agentLabels[agent] || agent
   const prevText = button?.textContent || '▶ 一键启动 CLI'
   if (button) {

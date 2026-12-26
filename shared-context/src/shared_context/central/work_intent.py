@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping
 
+from ..contracts.change_bundle import CHANGE_BUNDLE_TTL_DAYS, is_change_bundle_media
 from ..contracts.http_server import BinaryFileResponse
 from ..contracts.governance import (
     AuthenticatedPrincipal,
@@ -341,6 +342,7 @@ class CentralWorkHandoffs:
             if not self._recipient_has_access(principal, scope, recipient["ref"]):
                 raise GovernanceAuthorizationError("work_handoff_recipient_access_required")
         if stream is not None:
+            self.purge_expired_change_bundle_media()
             with tempfile.TemporaryDirectory(dir=self.db_path.parent) as temporary:
                 stage = Path(temporary)
                 deadline = time.monotonic() + 120
@@ -390,6 +392,44 @@ class CentralWorkHandoffs:
     def _media_directory(self, team_id: str, handoff_id: str) -> Path:
         key = hashlib.sha256(f"{team_id}\n{handoff_id}".encode()).hexdigest()
         return self.db_path.parent / "media" / key
+
+    def purge_expired_change_bundle_media(
+        self, *, ttl_days: float = CHANGE_BUNDLE_TTL_DAYS
+    ) -> int:
+        """Delete expired change-bundle.zip files on disk while keeping handoff metadata intact."""
+        media_base = self.db_path.parent / "media"
+        if not media_base.is_dir():
+            return 0
+        cutoff = time.time() - max(1.0, float(ttl_days)) * 86400.0
+        removed = 0
+        try:
+            with closing(open_runtime_sqlite(self.db_path)) as db:
+                rows = db.execute(
+                    "SELECT handoff_id, team_id, snapshot_json FROM handoffs"
+                ).fetchall()
+            for row in rows:
+                try:
+                    snap = json.loads(str(row["snapshot_json"] or "{}"))
+                    intent = snap.get("intent") if isinstance(snap, dict) else {}
+                    media_list = intent.get("media") if isinstance(intent, dict) else []
+                    if not media_list:
+                        continue
+                    mdir = self._media_directory(str(row["team_id"]), str(row["handoff_id"]))
+                    for item in media_list:
+                        if not isinstance(item, dict) or not is_change_bundle_media(item):
+                            continue
+                        mid = str(item.get("media_id") or "")
+                        if not mid:
+                            continue
+                        fpath = mdir / mid
+                        if fpath.is_file() and fpath.stat().st_mtime < cutoff:
+                            fpath.unlink(missing_ok=True)
+                            removed += 1
+                except (OSError, ValueError, TypeError):
+                    continue
+        except Exception:
+            return removed
+        return removed
 
     def download(
         self, principal: AuthenticatedPrincipal, handoff_id: str, media_id: str,
@@ -471,6 +511,7 @@ class CentralWorkHandoffs:
                         else {}
                     ),
                     "next_action": intent["next_action"],
+                    **({"change_bundle": intent["change_bundle"]} if intent.get("change_bundle") else {}),
                     "recipient_status": str(row["recipient_status"] or "pending"),
                     "recipient_note": str(row["recipient_note"] or ""),
                     "recipient_updated_at": str(row["recipient_updated_at"] or ""),

@@ -1477,6 +1477,7 @@ class ConflictReviewCoordinator:
         remember_grant: bool = False,
         grant_ttl_seconds: float = CONFLICT_GRANT_TTL_SECONDS,
         agent: str = "codex",
+        permission_mode: str = "default",
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Execute peer's chosen response: bundled git patch, local AI review (with qz_gateway MCP), or decline."""
@@ -1570,6 +1571,7 @@ class ConflictReviewCoordinator:
                 sidecar_callback_url=callback_url,
                 sidecar_token=callback_token,
                 window_title=f"shared-context 冲突查验 | {local_repo.name}",
+                permission_mode=permission_mode,
                 extra_env={INTERNAL_CONFLICT_REVIEW_ENV: "1"},
                 dry_run=dry_run,
             )

@@ -369,7 +369,7 @@ class LiveHandler(BaseHTTPRequestHandler):
             handoff_id = str(body.get("handoff_id") or "").strip()
             agent = str(body.get("agent") or "codex").strip().lower()
             auto_reply = body.get("auto_reply", False)
-            if not handoff_id or agent not in {"codex", "antigravity", "claude-code"} or not isinstance(auto_reply, bool):
+            if not handoff_id or agent not in {"codex", "antigravity", "claude-code", "codemaker"} or not isinstance(auto_reply, bool):
                 return self.respond(400, {"error": "无效的 CLI 启动请求"})
             result = session.call(
                 "/web/inbox/launch-cli",

@@ -53,9 +53,14 @@ from ..contracts.generated_read import (
 from ..contracts.handbook import validate_user_handbook_read_selector
 from ..contracts.identity import USER_ID_BODY, USER_ID_FORMAT, USER_ID_PATTERN, normalize_user_id
 from ..contracts.work_intent import (
+    normalize_cli_permission_mode,
     normalize_recipients,
     work_handoff_display_name,
     work_intent_id,
+)
+from ..contracts.change_bundle import (
+    is_change_bundle_media,
+    normalize_change_bundle_mode,
 )
 from ..contracts.work_media import MEDIA_MAX_BYTES, MEDIA_TOTAL_BYTES, MEDIA_TYPES, receive_media, validate_media_id
 from ..contracts.query import (
@@ -943,6 +948,7 @@ class LocalSidecar:
         snapshot_fallback_enabled: bool | None = None,
         distill_enabled: bool | None = None,
         remote_agent_interaction_enabled: bool | None = None,
+        collaboration_cli_permission_mode: str | None = None,
         allowed_personal_asset_roots: list[str] | None = None,
         append_personal_asset_roots: list[str] | None = None,
         remove_personal_asset_roots: list[str] | None = None,
@@ -987,6 +993,19 @@ class LocalSidecar:
         for field_name, value in explicit_boolean_changes.items():
             if value is not None:
                 setattr(proposed, field_name, bool(value))
+        if collaboration_cli_permission_mode is not None:
+            try:
+                proposed.collaboration_cli_permission_mode = normalize_cli_permission_mode(
+                    collaboration_cli_permission_mode
+                )
+            except ValueError:
+                return {
+                    "status": "invalid_request",
+                    "reason": "collaboration_cli_permission_mode_invalid",
+                    "allowed_values": ["default", "full_access"],
+                    "scope": "local_personal_only",
+                    "not_team_permission": True,
+                }
 
         root_validation = normalize_personal_roots(allowed_personal_asset_roots or [])
         append_validation = normalize_personal_roots(append_personal_asset_roots or [])
@@ -8822,11 +8841,16 @@ class LocalSidecar:
         workspace_path: str = ".",
         demo_paths: list[str] | None = None,
         evidence_paths: list[dict[str, str]] | None = None,
+        include_local_changes: str = "none",
+        change_paths: list[str] | None = None,
+        include_related_repos: bool = False,
+        include_binary_blobs: bool = True,
     ) -> dict[str, Any]:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required"}
-        if not self.state.get_policies().route_enabled:
+        policies = self.state.get_policies()
+        if not policies.route_enabled:
             return {"status": "forbidden", "reason": "route_disabled"}
         workspace = self.state.find_workspace(
             workspace_path=Path(workspace_path),
@@ -8834,16 +8858,64 @@ class LocalSidecar:
         )
         if workspace is None or not workspace.enabled:
             return {"status": "workspace_required", "reason": "work_intent_enabled_workspace_required"}
+        cleaned_change_paths = [str(p).strip() for p in (change_paths or []) if str(p).strip()]
+        bundle_mode = normalize_change_bundle_mode(
+            include_local_changes,
+            default=("paths" if cleaned_change_paths else "none"),
+        )
+        if cleaned_change_paths and bundle_mode == "none":
+            bundle_mode = "paths"
+
+        intent_payload = {**intent, "workspace_id": workspace.workspace_id}
+        extra_media: list[dict[str, Any]] = []
+        unresolved_change_paths: list[dict[str, str]] = []
+        if bundle_mode != "none":
+            from .change_bundle import build_local_change_bundle
+
+            related_roots = [
+                Path(ws.root_path)
+                for ws in self.state.list_workspaces()
+                if ws.enabled and ws.root_path and Path(ws.root_path).is_dir()
+            ]
+            bundle = build_local_change_bundle(
+                workspace_root=Path(workspace.root_path),
+                workspace_id=workspace.workspace_id,
+                media_root=self.work_intents.media_root(identity.user_id),
+                policies=policies,
+                mode=bundle_mode,
+                change_paths=cleaned_change_paths,
+                related_roots=related_roots,
+                include_related_repos=include_related_repos,
+                include_binary_blobs=include_binary_blobs,
+            )
+            if bundle.get("status") != "ok":
+                return {
+                    "status": (
+                        "no_local_changes_found"
+                        if bundle.get("status") == "empty"
+                        else str(bundle.get("status") or "error")
+                    ),
+                    "reason": str(bundle.get("reason") or "change_bundle_failed"),
+                    "unresolved_change_paths": bundle.get("unresolved_paths", []),
+                    "hint": "当前未检测到可打包的本地改动；可显式指定 change_paths，或将 include_local_changes 设为 'none' 仅发送文字意图。",
+                }
+            extra_media.append(bundle["media_entry"])
+            intent_payload["change_bundle"] = bundle["summary"]
+            unresolved_change_paths = list(bundle.get("unresolved_paths") or [])
+
         result = self.work_intents.create_or_update(
             command_id=command_id,
             owner_user_id=identity.user_id,
-            payload={**intent, "workspace_id": workspace.workspace_id},
+            payload=intent_payload,
             intent_id=intent_id,
             expected_revision=expected_revision,
             demo_paths=demo_paths,
             evidence_paths=evidence_paths,
+            extra_media=extra_media or None,
             resolve_attachments=lambda paths: self._resolve_work_intent_attachments(identity, workspace, paths),
         )
+        if unresolved_change_paths:
+            result["unresolved_change_paths"] = unresolved_change_paths
         self.audit.record(
             "work_intent_create",
             identity.user_id,
@@ -8854,6 +8926,7 @@ class LocalSidecar:
             payload={
                 "intent_type": result.get("intent_type", ""),
                 "revision": result.get("revision", 0),
+                **({"has_change_bundle": True} if extra_media else {}),
             },
         )
         return result
@@ -9357,7 +9430,14 @@ class LocalSidecar:
             "reason": reason,
         }
 
-    def read_work_intent(self, intent_id: str = "", handoff_id: str = "", media_id: str = "") -> dict[str, Any]:
+    def read_work_intent(
+        self,
+        intent_id: str = "",
+        handoff_id: str = "",
+        media_id: str = "",
+        *,
+        auto_extract_bundle: bool = True,
+    ) -> dict[str, Any]:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required"}
@@ -9369,17 +9449,63 @@ class LocalSidecar:
             return self.work_intents.get(owner_user_id=identity.user_id, intent_id=intent_id)
         work_intent_id(handoff_id)
         result = self._read_central_work_handoff(handoff_id=handoff_id)
-        if not media_id or result.get("status") != "ok":
+        if result.get("status") != "ok":
+            return result
+        root = self.paths.runtime / "work-intents" / "media-incoming" / stable_id("receiver", identity.user_id)
+        if not media_id:
+            bundle_meta = result.get("intent", {}).get("change_bundle") if isinstance(result.get("intent"), dict) else None
+            if auto_extract_bundle and isinstance(bundle_meta, dict) and bundle_meta.get("media_id"):
+                bundle_mid = str(bundle_meta["media_id"])
+                bundle_item = next(
+                    (
+                        item
+                        for item in result["intent"].get("media", [])
+                        if isinstance(item, dict) and item.get("media_id") == bundle_mid
+                    ),
+                    None,
+                )
+                if bundle_item is not None:
+                    try:
+                        dl = self.team.download_work_handoff_media(handoff_id, bundle_item, root)
+                        if dl.get("status") == "ok" and dl.get("local_path"):
+                            from .change_bundle import extract_change_bundle
+
+                            extracted = extract_change_bundle(
+                                Path(dl["local_path"]),
+                                root / f"{bundle_mid[:16]}_bundle",
+                            )
+                            if extracted.get("status") == "ok":
+                                result["change_bundle_extracted"] = extracted
+                    except (ValueError, OSError):
+                        result["change_bundle_extract_error"] = "work_handoff_change_bundle_download_failed"
             return result
         validate_media_id(media_id)
         selected = next((item for item in result["intent"].get("media", []) if item["media_id"] == media_id), None)
         if selected is None:
             return {"status": "not_found", "reason": "work_handoff_media_not_found"}
-        root = self.paths.runtime / "work-intents" / "media-incoming" / stable_id("receiver", identity.user_id)
         try:
-            return self.team.download_work_handoff_media(handoff_id, selected, root)
+            downloaded = self.team.download_work_handoff_media(handoff_id, selected, root)
         except (ValueError, OSError):
             return {"status": "unavailable", "reason": "work_handoff_media_download_failed"}
+        if downloaded.get("status") == "ok" and downloaded.get("local_path") and is_change_bundle_media(selected):
+            try:
+                from .change_bundle import extract_change_bundle
+
+                extracted = extract_change_bundle(
+                    Path(downloaded["local_path"]),
+                    root / f"{selected['media_id'][:16]}_bundle",
+                )
+                if extracted.get("status") == "ok":
+                    downloaded["change_bundle_extracted"] = extracted
+                    downloaded["extracted_dir"] = extracted["extracted_dir"]
+                    downloaded["manifest_path"] = extracted["manifest_path"]
+                    downloaded["summary_path"] = extracted["summary_path"]
+                    downloaded["patch_files"] = extracted["patch_files"]
+                    downloaded["diff_files"] = extracted["diff_files"]
+                    downloaded["blob_files"] = extracted["blob_files"]
+            except (ValueError, OSError):
+                downloaded["change_bundle_extract_error"] = "change_bundle_extract_failed"
+        return downloaded
 
     def list_work_intents(
         self,
@@ -9750,6 +9876,7 @@ class LocalSidecar:
         summary_text: str = "",
         remember_grant: bool = False,
         agent: str = "codex",
+        permission_mode: str = "default",
         dry_run: bool = False,
     ) -> dict[str, Any]:
         return self.conflicts.respond_to_review_request(
@@ -9765,6 +9892,7 @@ class LocalSidecar:
             summary_text=summary_text,
             remember_grant=remember_grant,
             agent=agent,
+            permission_mode=permission_mode,
             dry_run=dry_run,
         )
 
@@ -11083,6 +11211,7 @@ PERSONAL_PERMISSION_PRESETS: dict[str, dict[str, bool]] = {
         "snapshot_fallback_enabled": False,
         "distill_enabled": False,
         "remote_agent_interaction_enabled": False,
+        "collaboration_cli_permission_mode": "default",
     },
     "team_sharing_off": {
         "upload_enabled": False,
@@ -11165,6 +11294,10 @@ def personal_permission_logic(policies: LocalPolicies) -> dict[str, Any]:
             "value": policies.remote_agent_interaction_enabled,
             "controls": "是否允许同事通过跨端协作触发本机可见 Agent/CLI 执行与回传；触发时仍需本机桌面弹窗确认，且所有提示词与执行历史强制写入本机聊天记录与审计日志。默认关闭，需用户显式开启。",
             "when_false": "远端触发的本地 CLI 交互与回传会被 PolicyGate 拒绝，原因是 remote_agent_interaction_disabled（仍允许手动复制指令）。",
+        },
+        "collaboration_cli_permission_mode": {
+            "value": policies.collaboration_cli_permission_mode,
+            "controls": "从跨端协作弹窗启动可见 CLI 时的权限模式：'full_access' 为全权限免确认无沙箱（Codex 传 --dangerously-bypass-approvals-and-sandbox，Claude Code 传 --dangerously-skip-permissions）；'default' 沿用 CLI 默认审批与沙箱策略。",
         },
         "permission_boundary": "这些都是本机个人策略，只限制本机参与和本机授权范围；不授予团队角色、不设置项目负责人、不修改中央服 ACL。",
     }

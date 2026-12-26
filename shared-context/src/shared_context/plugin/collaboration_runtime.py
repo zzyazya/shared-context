@@ -7,14 +7,17 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from uuid import uuid4
 
+from ..contracts.change_bundle import is_change_bundle_media
 from ..contracts.models import ContextEvent
 from ..contracts.policy import PolicyGate
 from ..contracts.utils import now_iso
 from ..contracts.work_intent import (
     AGENT_ACTIONABLE_COLLABORATION_MODES,
+    COLLABORATION_CLI_PERMISSION_MODE_ENV,
     build_inbound_collaboration_prompt,
     build_reply_continuation_prompt,
     format_human_readable_intent,
+    normalize_cli_permission_mode,
     work_intent_id,
 )
 from ..contracts.conflict_review import (
@@ -383,6 +386,7 @@ class CollaborationCoordinator:
                         "next_action": item.get("next_action", ""),
                         "intent_type": item.get("intent_type", "general_intent"),
                         "collaboration_mode": item.get("collaboration_mode", "handoff"),
+                        **({"change_bundle": item["change_bundle"]} if item.get("change_bundle") else {}),
                         "created_at": item.get("created_at", ""),
                     },
                     spawn_ui=spawn_ui,
@@ -421,6 +425,31 @@ class CollaborationCoordinator:
         except Exception:
             pass
         return {"status": "ok", "new_notifications": new_count}
+
+    def _resolve_cli_permission_mode(self, payload: dict[str, Any] | None = None) -> str:
+        raw_explicit = str((payload or {}).get("permission_mode") or "").strip()
+        if raw_explicit:
+            resolved = normalize_cli_permission_mode(raw_explicit, default="full_access")
+            if bool((payload or {}).get("save_permission_mode", False)):
+                policies = self.sidecar.state.get_policies()
+                if policies.collaboration_cli_permission_mode != resolved:
+                    policies.collaboration_cli_permission_mode = resolved
+                    self.sidecar.state.save_policies(policies)
+            return resolved
+        raw_env = str(os.environ.get(COLLABORATION_CLI_PERMISSION_MODE_ENV, "")).strip()
+        if raw_env:
+            try:
+                return normalize_cli_permission_mode(raw_env, default="full_access")
+            except ValueError:
+                pass
+        policies = self.sidecar.state.get_policies()
+        try:
+            return normalize_cli_permission_mode(
+                getattr(policies, "collaboration_cli_permission_mode", "full_access"),
+                default="full_access",
+            )
+        except ValueError:
+            return "full_access"
 
     def pending_popup_payload(self) -> dict[str, Any]:
         policies = self.sidecar.state.get_policies()
@@ -461,6 +490,7 @@ class CollaborationCoordinator:
             "agents": detect_available_agents(),
             "workspaces": workspaces,
             "remote_agent_interaction_enabled": bool(policies.remote_agent_interaction_enabled),
+            "collaboration_cli_permission_mode": self._resolve_cli_permission_mode(),
         }
 
     def _build_handoff_prompt_and_media(
@@ -471,10 +501,17 @@ class CollaborationCoordinator:
         expect_reply: bool,
         fallback_notif: dict[str, Any] | None = None,
         download_images: bool = False,
-    ) -> tuple[str, dict[str, Any], list[str]]:
+    ) -> tuple[str, dict[str, Any], list[str], list[str]]:
         identity = self.sidecar.state.get_identity()
         recipient_uid = identity.user_id if identity else ""
-        detail = self.sidecar.read_work_intent(handoff_id=handoff_id) if handoff_id else {}
+        detail = (
+            self.sidecar.read_work_intent(
+                handoff_id=handoff_id,
+                auto_extract_bundle=download_images,
+            )
+            if handoff_id
+            else {}
+        )
         if detail.get("status") != "ok":
             notif = fallback_notif or {}
             detail = {
@@ -491,11 +528,20 @@ class CollaborationCoordinator:
                     "next_action": notif.get("next_action") or "",
                     "collaboration_mode": notif.get("collaboration_mode") or "handoff",
                     "thread_id": notif.get("thread_id") or handoff_id,
+                    **({"change_bundle": notif["change_bundle"]} if notif.get("change_bundle") else {}),
                 },
             }
         intent = detail.get("intent") if isinstance(detail.get("intent"), dict) else {}
         image_paths: list[str] = []
         downloaded_paths: list[str] = []
+        extra_dirs: list[str] = []
+        extracted_bundle = (
+            detail.get("change_bundle_extracted")
+            if isinstance(detail.get("change_bundle_extracted"), dict)
+            else None
+        )
+        if extracted_bundle and extracted_bundle.get("extracted_dir"):
+            extra_dirs.append(str(extracted_bundle["extracted_dir"]))
         if download_images and handoff_id:
             for media_item in intent.get("media", []):
                 if not isinstance(media_item, dict):
@@ -503,6 +549,14 @@ class CollaborationCoordinator:
                 mid = str(media_item.get("media_id") or "")
                 fname = str(media_item.get("file_name") or "")
                 if not mid:
+                    continue
+                if is_change_bundle_media(media_item):
+                    if extracted_bundle is None:
+                        dl = self.sidecar.read_work_intent(handoff_id=handoff_id, media_id=mid)
+                        if isinstance(dl.get("change_bundle_extracted"), dict):
+                            extracted_bundle = dl["change_bundle_extracted"]
+                            if extracted_bundle.get("extracted_dir"):
+                                extra_dirs.append(str(extracted_bundle["extracted_dir"]))
                     continue
                 dl = self.sidecar.read_work_intent(handoff_id=handoff_id, media_id=mid)
                 if dl.get("status") == "ok" and dl.get("local_path"):
@@ -520,9 +574,10 @@ class CollaborationCoordinator:
             collaboration_mode=str(detail.get("collaboration_mode") or intent.get("collaboration_mode") or "handoff"),
             intent=intent,
             downloaded_media_paths=downloaded_paths,
+            extracted_change_bundle=extracted_bundle,
             expect_reply=expect_reply,
         )
-        return prompt, detail, image_paths
+        return prompt, detail, image_paths, extra_dirs
 
     def _acknowledge_handoff_on_broker(
         self,
@@ -664,6 +719,7 @@ class CollaborationCoordinator:
                 summary_text=str(payload.get("summary_text") or ""),
                 remember_grant=bool(payload.get("remember_grant", False)),
                 agent=str(payload.get("agent") or "codex"),
+                permission_mode=self._resolve_cli_permission_mode(payload),
                 dry_run=dry_run,
             )
             if res.get("status") in {"ok", "fallback_clipboard"} and event_key:
@@ -762,7 +818,7 @@ class CollaborationCoordinator:
                     origin_summary=str(origin.get("summary") or queued_notif.get("handoff_goal") or ""),
                 )
             else:
-                prompt, _, _ = self._build_handoff_prompt_and_media(
+                prompt, _, _, _ = self._build_handoff_prompt_and_media(
                     handoff_id,
                     workspace_label=workspace_path or str(queued_notif.get("matched_workspace_path") or ""),
                     expect_reply=bool(payload.get("auto_reply", False)),
@@ -840,7 +896,7 @@ class CollaborationCoordinator:
                 origin.get("agent") or explicit_agent or "codex"
             ).strip().casefold()
             origin_sid = str(origin.get("session_id") or "").strip()
-            can_resume = bool(origin_sid and target_agent in {"codex", "claude-code"})
+            can_resume = bool(origin_sid and target_agent in {"codex", "claude-code", "codemaker"})
             if (can_resume or force_launch) and ws_dir and Path(ws_dir).is_dir():
                 callback_url, callback_token = self._sidecar_callback_connection()
                 launch = self.launcher.launch(
@@ -855,6 +911,7 @@ class CollaborationCoordinator:
                     sidecar_callback_url=callback_url,
                     sidecar_token=callback_token,
                     window_title=f"shared-context 续接 | {target_agent}",
+                    permission_mode=self._resolve_cli_permission_mode(payload),
                     dry_run=dry_run,
                 )
                 if launch.get("status") in {"ok", "fallback_clipboard"}:
@@ -958,7 +1015,7 @@ class CollaborationCoordinator:
             if not ws_dir or not Path(ws_dir).is_dir():
                 return {"status": "invalid_request", "reason": "workspace_directory_not_found"}
 
-            prompt, detail, image_paths = self._build_handoff_prompt_and_media(
+            prompt, detail, image_paths, extra_dirs = self._build_handoff_prompt_and_media(
                 handoff_id,
                 workspace_label=ws_dir,
                 expect_reply=auto_reply or collab_mode in {"quick_query", "collaborate"},
@@ -990,6 +1047,8 @@ class CollaborationCoordinator:
                 sidecar_callback_url=callback_url,
                 sidecar_token=callback_token,
                 window_title=f"shared-context | {detail.get('intent', {}).get('title', handoff_id)[:28]}",
+                permission_mode=self._resolve_cli_permission_mode(payload),
+                add_dirs=extra_dirs,
                 dry_run=dry_run,
             )
             if launch.get("status") in {"ok", "fallback_clipboard"}:
@@ -1027,7 +1086,7 @@ class CollaborationCoordinator:
         except ValueError:
             return {"status": "invalid_request", "reason": "work_intent_id_invalid"}
         agent = str(payload.get("agent") or "codex").strip().casefold()
-        if agent not in {"codex", "antigravity", "claude-code"}:
+        if agent not in {"codex", "antigravity", "claude-code", "codemaker"}:
             return {"status": "invalid_request", "reason": "unsupported_agent"}
 
         # Verify the handoff directly from Broker when available so we never trust unverified mode/workspace.
@@ -1062,6 +1121,7 @@ class CollaborationCoordinator:
                 "agent": agent,
                 "mode": mode,
                 "auto_reply": auto_reply,
+                **({"permission_mode": payload["permission_mode"]} if payload.get("permission_mode") else {}),
                 "source": str(payload.get("source") or "web_workspace"),
             },
             dry_run=dry_run,
@@ -1103,6 +1163,13 @@ class CollaborationCoordinator:
                 transcript_path = discovered["transcript_path"]
             if not reply_text and transcript_path:
                 reply_text = extract_last_assistant_message_from_codex_jsonl(Path(transcript_path))
+        elif agent == "codemaker" and not session_id:
+            active_cm = self.store.latest_active_session(
+                workspace_path=workspace_path,
+                agent="codemaker",
+            )
+            if active_cm and active_cm.get("session_id"):
+                session_id = str(active_cm["session_id"])
 
         if session_id and thread_id:
             ws = self.sidecar.state.find_workspace(workspace_path=Path(workspace_path), exact=False) if workspace_path else None

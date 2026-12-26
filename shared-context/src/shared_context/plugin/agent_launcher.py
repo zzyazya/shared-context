@@ -12,13 +12,19 @@ from typing import Any, Mapping
 from uuid import uuid4
 
 from ..contracts.audit import AuditLog
-from ..contracts.llm_transport import codex_executable, codex_no_daemon_support, is_cli_sandbox_path
+from ..contracts.llm_transport import (
+    codex_bypass_hook_trust_support,
+    codex_executable,
+    codex_no_daemon_support,
+    is_cli_sandbox_path,
+)
 from ..contracts.paths import ContextPaths
 from ..contracts.utils import now_iso
 from ..contracts.work_intent import (
     COLLABORATION_INBOUND_PREFIX,
     COLLABORATION_REPLY_PREFIX,
     FORBIDDEN_COLLABORATION_CLI_FLAGS,
+    normalize_cli_permission_mode,
 )
 from ..contracts.conflict_review import INTERNAL_CONFLICT_REVIEW_MARKER
 from .collaboration_state import CollaborationLocalStore
@@ -119,11 +125,24 @@ def claude_cli_executable(env: Mapping[str, str] | None = None) -> str:
     return str(candidate) if candidate.is_file() else ""
 
 
+def codemaker_cli_executable(env: Mapping[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
+    configured = str(source.get("SHARED_CONTEXT_CODEMAKER_CLI_BIN", "")).strip()
+    if configured and Path(configured).is_file():
+        return configured
+    candidate = Path.home() / ".codemaker" / "bin" / ("codemaker.exe" if os.name == "nt" else "codemaker")
+    if candidate.is_file():
+        return str(candidate)
+    found = shutil.which("codemaker", path=source.get("PATH"))
+    return found or ""
+
+
 def detect_available_agents(env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
     codex_bin = codex_executable(env)
     agy_cli = antigravity_cli_executable(env)
     agy_app = antigravity_desktop_executable(env)
     claude_bin = claude_cli_executable(env)
+    codemaker_bin = codemaker_cli_executable(env)
     return [
         {
             "agent": "codex",
@@ -160,6 +179,16 @@ def detect_available_agents(env: Mapping[str, str] | None = None) -> list[dict[s
             "supports_resume": bool(claude_bin),
             "supports_visible_quick_query": bool(claude_bin),
             "launch_mode": "visible_cli" if claude_bin else "clipboard_only",
+        },
+        {
+            "agent": "codemaker",
+            "label": "CodeMaker",
+            "cli_available": bool(codemaker_bin),
+            "cli_path": codemaker_bin,
+            "supports_resume": bool(codemaker_bin),
+            "supports_hook_injection": True,
+            "supports_visible_quick_query": bool(codemaker_bin),
+            "launch_mode": "visible_cli" if codemaker_bin else "clipboard_only",
         },
     ]
 
@@ -341,6 +370,8 @@ def build_agent_cli_argv(
     resume_session_id: str = "",
     image_paths: list[str] | None = None,
     reply_output_path: Path | None = None,
+    permission_mode: str = "default",
+    add_dirs: list[str] | None = None,
     env: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> list[str]:
@@ -349,16 +380,32 @@ def build_agent_cli_argv(
     validate_collaboration_prompt_attribution(prompt_text)
     clean_agent = str(agent or "codex").strip().casefold()
     clean_mode = str(mode or "interactive").strip().casefold()
+    clean_perm = normalize_cli_permission_mode(permission_mode, default="default")
     ws = workspace_path.resolve()
     images = [str(p).strip() for p in (image_paths or []) if str(p).strip()]
+    extra_dirs: list[str] = []
+    seen_dirs: set[str] = {str(ws).casefold()}
+    for raw_dir in add_dirs or []:
+        text = str(raw_dir or "").strip()
+        if not text:
+            continue
+        resolved = str(Path(text).expanduser().resolve())
+        if resolved.casefold() not in seen_dirs:
+            seen_dirs.add(resolved.casefold())
+            extra_dirs.append(resolved)
 
     if clean_agent == "codex":
         executable = codex_executable(env)
         if not executable:
             raise FileNotFoundError("codex_cli_missing")
+        perm_flags: list[str] = []
+        if clean_perm == "full_access":
+            perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
+            if codex_bypass_hook_trust_support(executable):
+                perm_flags.append("--dangerously-bypass-hook-trust")
         if resume_session_id:
             if clean_mode == "quick_query":
-                argv = [executable, "exec", "resume"]
+                argv = [executable, "exec", "resume", *perm_flags]
                 if not (ws / ".git").exists():
                     argv.append("--skip-git-repo-check")
                 if reply_output_path is not None:
@@ -368,23 +415,29 @@ def build_agent_cli_argv(
                 argv = [
                     executable,
                     "resume",
+                    *perm_flags,
                     "--include-non-interactive",
                     "-C",
                     str(ws),
-                    resume_session_id,
-                    prompt_text,
                 ]
+                for d in extra_dirs:
+                    argv.extend(["--add-dir", d])
+                argv.extend([resume_session_id, prompt_text])
         elif clean_mode == "quick_query":
-            argv = [executable, "exec", "-C", str(ws)]
+            argv = [executable, "exec", *perm_flags, "-C", str(ws)]
             if not (ws / ".git").exists():
                 argv.append("--skip-git-repo-check")
+            for d in extra_dirs:
+                argv.extend(["--add-dir", d])
             for image in images:
                 argv.extend(["-i", image])
             if reply_output_path is not None:
                 argv.extend(["-o", str(reply_output_path)])
             argv.append(prompt_text)
         else:
-            argv = [executable, "-C", str(ws)]
+            argv = [executable, *perm_flags, "-C", str(ws)]
+            for d in extra_dirs:
+                argv.extend(["--add-dir", d])
             for image in images:
                 argv.extend(["-i", image])
             argv.append(prompt_text)
@@ -394,10 +447,35 @@ def build_agent_cli_argv(
         executable = claude_cli_executable(env)
         if not executable:
             raise FileNotFoundError("claude_cli_missing")
+        argv = [executable]
+        if clean_perm == "full_access":
+            argv.append("--dangerously-skip-permissions")
+        for d in extra_dirs:
+            argv.extend(["--add-dir", d])
         if resume_session_id:
-            argv = [executable, "--resume", resume_session_id, prompt_text]
+            argv.extend(["--resume", resume_session_id, prompt_text])
         else:
-            argv = [executable, prompt_text]
+            argv.append(prompt_text)
+    elif clean_agent == "codemaker":
+        executable = codemaker_cli_executable(env)
+        if not executable:
+            raise FileNotFoundError("codemaker_cli_missing")
+        if clean_mode == "quick_query":
+            argv = [executable, "run", "--dir", str(ws)]
+            if clean_perm == "full_access":
+                argv.append("--auto")
+            if resume_session_id:
+                argv.extend(["-s", resume_session_id])
+            for image in images:
+                argv.extend(["-f", image])
+            argv.append(prompt_text)
+        else:
+            argv = [executable, str(ws)]
+            if clean_perm == "full_access":
+                argv.append("--auto")
+            if resume_session_id:
+                argv.extend(["-s", resume_session_id])
+            argv.extend(["--prompt", prompt_text])
     elif clean_agent == "antigravity":
         executable = antigravity_cli_executable(env)
         if not executable:
@@ -436,6 +514,7 @@ def _build_windows_runner_script(
     sidecar_callback_url: str,
     sidecar_token: str,
     audit_prompt_sha256: str,
+    permission_mode: str = "default",
     extra_env: Mapping[str, str] | None = None,
 ) -> str:
     """Generate a UTF-8 PowerShell runner script that keeps the CLI fully visible
@@ -443,6 +522,7 @@ def _build_windows_runner_script(
 
     executable = argv[0]
     use_stdin_pipe = agent == "codex" and mode == "quick_query"
+    capture_codemaker_reply = agent == "codemaker" and mode == "quick_query"
     parts = [_ps_quote(argument) for argument in argv[1:-1]]
     parts.append("'-'" if use_stdin_pipe else "$promptText")
 
@@ -478,13 +558,35 @@ try {{
             f"Write-Host ' shared-context 跨端协作终端 ({agent} / {mode})' -ForegroundColor Cyan",
             f"Write-Host ' 协作单号: {handoff_id} | 线程: {thread_id}' -ForegroundColor Gray",
             f"Write-Host ' 工作区  : {workspace_path}' -ForegroundColor Gray",
+            (
+                "Write-Host ' 权限模式: 全权限免确认 (full_access，无沙箱限制)' -ForegroundColor Yellow"
+                if permission_mode == "full_access"
+                else "Write-Host ' 权限模式: 默认安全模式 (default)' -ForegroundColor Gray"
+            ),
             "Write-Host ' 审计保证: 本次会话完整写入本机 Agent 聊天历史（未跳过持久化）' -ForegroundColor Green",
             "Write-Host '============================================================' -ForegroundColor Cyan",
             "$startedEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()",
             f"$promptText = [string][System.IO.File]::ReadAllText({_ps_quote(str(prompt_file))}, [System.Text.Encoding]::UTF8)",
             "$cliArgs = @(" + ", ".join(parts) + ")",
-            (f"$promptText | & {_ps_quote(executable)} @cliArgs" if use_stdin_pipe else f"& {_ps_quote(executable)} @cliArgs"),
-            "$exitCode = $LASTEXITCODE",
+            *(
+                [
+                    "$capturedLines = @()",
+                    f"& {_ps_quote(executable)} @cliArgs | ForEach-Object {{ Write-Host $_; $capturedLines += [string]$_ }}",
+                    "$exitCode = $LASTEXITCODE",
+                    "if ($capturedLines.Count -gt 0) {",
+                    f"    [System.IO.File]::WriteAllText({_ps_quote(str(reply_output_file))}, ($capturedLines -join \"`n\"), [System.Text.UTF8Encoding]::new($false))",
+                    "}",
+                ]
+                if capture_codemaker_reply
+                else [
+                    (
+                        f"$promptText | & {_ps_quote(executable)} @cliArgs"
+                        if use_stdin_pipe
+                        else f"& {_ps_quote(executable)} @cliArgs"
+                    ),
+                    "$exitCode = $LASTEXITCODE",
+                ]
+            ),
             "$replyText = ''",
             f"if (Test-Path -LiteralPath {_ps_quote(str(reply_output_file))}) {{",
             f"    $replyText = [string][System.IO.File]::ReadAllText({_ps_quote(str(reply_output_file))}, [System.Text.Encoding]::UTF8)",
@@ -536,6 +638,8 @@ class VisibleAgentLauncher:
         sidecar_callback_url: str = "",
         sidecar_token: str = "",
         window_title: str = "",
+        permission_mode: str = "default",
+        add_dirs: list[str] | None = None,
         extra_env: Mapping[str, str] | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
@@ -545,6 +649,7 @@ class VisibleAgentLauncher:
             return {"status": "invalid_request", "reason": "workspace_directory_not_found"}
         clean_agent = str(agent or "codex").strip().casefold()
         clean_mode = str(mode or "interactive").strip().casefold()
+        clean_perm = normalize_cli_permission_mode(permission_mode, default="default")
         effective_thread = str(thread_id or handoff_id).strip()
         archive = self.store.archive_prompt(prompt_text, label=f"{clean_agent}-{clean_mode}")
         launch_id = f"launch-{uuid4().hex[:12]}"
@@ -561,6 +666,8 @@ class VisibleAgentLauncher:
                 resume_session_id=resume_session_id,
                 image_paths=image_paths,
                 reply_output_path=reply_output_file if clean_mode == "quick_query" else None,
+                permission_mode=clean_perm,
+                add_dirs=add_dirs,
                 home=self.paths.root,
             )
         except FileNotFoundError as exc:
@@ -635,6 +742,7 @@ class VisibleAgentLauncher:
                 sidecar_callback_url=sidecar_callback_url,
                 sidecar_token=sidecar_token,
                 audit_prompt_sha256=archive["prompt_sha256"],
+                permission_mode=clean_perm,
                 extra_env=extra_env,
             )
             # UTF-8 with BOM so Windows PowerShell 5.1 always decodes Chinese text accurately.
@@ -703,6 +811,7 @@ class VisibleAgentLauncher:
                 "launch_id": launch_id,
                 "agent": clean_agent,
                 "mode": clean_mode,
+                "permission_mode": clean_perm,
                 "thread_id": effective_thread,
                 "resume_session_id": resume_session_id,
                 "workspace_path": str(ws),
@@ -721,6 +830,7 @@ class VisibleAgentLauncher:
             "launch_id": launch_id,
             "agent": clean_agent,
             "mode": clean_mode,
+            "permission_mode": clean_perm,
             "handoff_id": handoff_id,
             "thread_id": effective_thread,
             "resume_session_id": resume_session_id,

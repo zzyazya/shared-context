@@ -181,6 +181,7 @@ def dispatch_hook(
             agent,
             native_hook_event,
             admission_state=admission_state,
+            admission_reason=admission_reason,
             semantic_hint=semantic_hint,
         )
         if canonical_hook_event(native_hook_event) == "userpromptsubmit":
@@ -428,9 +429,10 @@ def local_gate_output(
     native_hook_event: str,
     *,
     admission_state: str,
+    admission_reason: str = "",
     semantic_hint: str = "none",
 ) -> dict[str, object]:
-    """Return the fixed Codex turn contract without opening local services."""
+    """Return the fixed Codex/CodeMaker turn contract without opening local services."""
 
     agent = canonical_agent_name(agent_name)
     event = canonical_hook_event(native_hook_event)
@@ -438,6 +440,27 @@ def local_gate_output(
         agent == "codex"
         and event == "userpromptsubmit"
         and admission_state != "paused"
+    ):
+        contract = (
+            HIGH_CONFIDENCE_WORK_STATE_CONTRACT
+            if semantic_hint == "work_state"
+            else LOCAL_SEMANTIC_ADMISSION_CONTRACT
+        )
+        return {
+            "continue": True,
+            "hookSpecificOutput": {
+                "hookEventName": native_hook_event,
+                "additionalContext": contract,
+            },
+        }
+    if (
+        agent == "codemaker"
+        and event == "userpromptsubmit"
+        and admission_state != "paused"
+        and (
+            admission_reason in {"agent_semantic_admission", "explicit_resume"}
+            or semantic_hint == "work_state"
+        )
     ):
         contract = (
             HIGH_CONFIDENCE_WORK_STATE_CONTRACT

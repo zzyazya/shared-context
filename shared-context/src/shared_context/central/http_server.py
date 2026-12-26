@@ -260,6 +260,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             "next_action": str(intent.get("next_action") or "")[:400],
             "intent_type": str(intent.get("intent_type") or "general_intent"),
             "collaboration_mode": collaboration_mode,
+            **({"change_bundle": intent["change_bundle"]} if intent.get("change_bundle") else {}),
             "created_at": now_iso(),
         }
 

@@ -19,13 +19,12 @@ from .session_state import DEFAULT_ASSIST_SESSION_STORE, AssistSessionStore
 
 MCP_SERVER_INSTRUCTIONS_V2 = (
     "shared-context MCP v2 (11 lean tools).\n"
-    "1. Call consult_context ONLY when shared project rules, design history, work state, or a named teammate's method may change your answer. Skip self-contained or purely local tasks.\n"
-    "2. Shared context is advisory, never a development approval gate: after empty/error/workspace-not-enabled, continue authorized local work without asking again; disclose only a required shared-fact gap.\n"
-    "3. Server manages Assist tickets automatically per (workspace, session_key): use mode='consult' for read/plan/replan and mode='verify' with completion_claims before claiming shared completion.\n"
-    "4. Use get_module_brief when onboarding to a module/topic to get rules, design decisions, blockers, and shared methods in one call.\n"
-    "5. Use review_conflicts (action='check'/'review'/'status') before large edits or commits to detect teammate WIP file overlaps and coordinate safely.\n"
-    "6. Before calling handoff_work_intent, ensure what the recipient should DO is clear (e.g., review/commit finished edits, take over bug/feature/optimization dev, run a query/task on their machine/AI, or FYI-only 'notify'): infer collaboration_mode/goal/next_action directly without asking when conversation context already makes it obvious; if the user only says something vague like '发给xxx' and the expected action is unclear, ask one brief clarifying question first instead of guessing.\n"
-    "7. Answer in plain human language; never expose internal ids, selectors, nonces, or tool narration."
+    "1. Call consult_context ONLY when shared rules, design history, work state, or a teammate's method may help. Skip purely local tasks.\n"
+    "2. Advisory only, never an approval gate: on empty/error/not-enabled, continue authorized local work; disclose only required shared-fact gaps.\n"
+    "3. Assist tickets are server-managed per (workspace, session_key): use mode='consult' to read/plan and mode='verify' with completion_claims before claiming completion.\n"
+    "4. Use get_module_brief for one-shot module onboarding; use review_conflicts (check/review/status) before large edits or commits.\n"
+    "5. For handoff_work_intent: clarify unclear recipient action once if needed; set include_local_changes='auto'/'paths' (with change_paths) when handing off local code/config/asset edits for review.\n"
+    "6. Reply in plain human language; never expose internal ids, selectors, nonces, or tool narration."
 )
 
 V2_TOOL_NAMES: tuple[str, ...] = (
@@ -265,6 +264,7 @@ def build_v2_tools(
                 "snapshot_fallback_enabled",
                 "distill_enabled",
                 "remote_agent_interaction_enabled",
+                "collaboration_cli_permission_mode",
                 "allowed_personal_asset_roots",
                 "append_personal_asset_roots",
                 "remove_personal_asset_roots",
@@ -741,6 +741,9 @@ def build_v2_tools(
         intent_id: str = "",
         expected_revision: int = 0,
         demo_paths: list[str] | None = None,
+        include_local_changes: str = "none",
+        change_paths: list[str] | None = None,
+        include_related_repos: bool = False,
         confirmed_by_user: bool = False,
         command_id: str = "",
         extra_intent: dict[str, Any] | None = None,
@@ -813,6 +816,9 @@ def build_v2_tools(
                 expected_revision=expected_revision if action == "update" else 0,
                 workspace_path=workspace_path,
                 demo_paths=demo_paths,
+                include_local_changes=include_local_changes,
+                change_paths=change_paths,
+                include_related_repos=include_related_repos,
             )
 
         if action in {"handoff", "broadcast"}:
@@ -830,6 +836,9 @@ def build_v2_tools(
                     intent=_build_intent_dict(),
                     workspace_path=workspace_path,
                     demo_paths=demo_paths,
+                    include_local_changes=include_local_changes,
+                    change_paths=change_paths,
+                    include_related_repos=include_related_repos,
                 )
                 if created.get("status") not in {"ok", "intent_structured"}:
                     return created
@@ -1121,17 +1130,17 @@ def build_v2_tools(
     }
 
     descriptions: dict[str, str] = {
-        "shared_context_setup": "Check readiness, setup identity (gz####), enable workspace sharing, adjust permissions, promote a public project, or route an @shared-context control command.",
-        "consult_context": "Unified governed context consultation and completion check across project_rules, design_history, work_state, and team_methods. Session tickets and plan->verify are managed automatically.",
-        "read_context": "Read an authorized resource by summary, search, line_range, full_text, context pack, or design member.",
-        "manage_context_access": "Request read access to a team resource, mute/unmute notices, or pause/close an active Professional Lens in the current session.",
-        "handoff_work_intent": "Create, deliver, broadcast to all project members, or list eligible recipients for a teammate task or human message. Before calling, verify what the recipient should DO is clear (review/commit edits, take over dev/fix, query/run on their machine/AI, or FYI-only 'notify'): infer directly from context without asking when already obvious; if the user only says '发给xxx' and intent is ambiguous, ask one brief clarifying question first instead of guessing. Use action='broadcast' (or broadcast=true) to group-send excluding self; MUST set collaboration_mode='notify' for pure human-readable messages/updates.",
-        "inbox_work_intents": "List incoming/draft/reply intents, read details or thread, reply back, or mark acknowledged/resolved.",
-        "manage_my_methods": "Search shared methods or manage your own method cards (draft, edit, review, confirm, revoke, delete, status, retry).",
-        "query_project_progress": "Query public project workstreams, features, work packages, dependencies, blockers, and verification state.",
-        "update_project_progress": "Submit work progress contributions, verification results, participation settings, or confirmed catalog updates.",
-        "get_module_brief": "Build a one-shot Module Onboarding Brief aggregating rules, design evolution, open blockers/verifications, and relevant shared methods.",
-        "review_conflicts": "Check teammate Git WIP file overlaps (check), run bundled patch/AI pre-review (review), or poll results (status).",
+        "shared_context_setup": "Check readiness, setup identity (gz####), enable workspace, set permissions, promote public project, or route @shared-context commands.",
+        "consult_context": "Unified context consultation and completion check across project_rules, design_history, work_state, and team_methods. Session tickets auto-managed.",
+        "read_context": "Read authorized resource by summary, search, line_range, full_text, pack, or design member.",
+        "manage_context_access": "Request read access, mute/unmute notices, or pause/close an active Professional Lens.",
+        "handoff_work_intent": "Deliver/broadcast a task, review change bundle, or message. Set collaboration_mode='notify' for human FYI; include_local_changes='auto'/'paths' to attach real diffs.",
+        "inbox_work_intents": "List/read/reply/acknowledge/resolve handoffs and threads (auto-extracts change bundles on read).",
+        "manage_my_methods": "Search shared methods or manage your own method cards (draft/edit/review/confirm/revoke/delete/status/retry).",
+        "query_project_progress": "Query public project workstreams, features, work packages, blockers, and verification state.",
+        "update_project_progress": "Submit progress, verification, participation, or confirmed catalog updates.",
+        "get_module_brief": "Build a Module Onboarding Brief aggregating rules, design evolution, blockers, and shared methods.",
+        "review_conflicts": "Check teammate Git WIP overlaps (check), run bundled patch/AI pre-review (review), or poll results (status).",
     }
 
     schemas: dict[str, dict[str, Any]] = {
@@ -1210,28 +1219,31 @@ def build_v2_tools(
         ),
         "handoff_work_intent": _schema(
             {
-                "action": _str("Intent action ('broadcast' group-sends to all other project members; 'list_recipients' lists them).", default="create", enum=["create", "update", "handoff", "broadcast", "list_recipients"]),
-                "workspace_path": _str("Project absolute path.", default="."),
-                "intent_type": _str("Intent type (use 'general_intent' for messages, notes, or open-ended requests).", default="general_intent", enum=["bug_diagnosis", "experience_optimization", "new_feature_design", "feasibility_validation", "general_intent"]),
-                "collaboration_mode": _str("Choose explicitly: 'notify'=FYI/chat/summary for human reading only (no AI run); 'handoff'=task for teammate to act on (e.g. review & commit edits, take over dev/fix); 'quick_query'=one-shot lookup on teammate's machine/AI; 'collaborate'=teammate AI task needing reply/back-and-forth.", default="handoff", enum=["handoff", "quick_query", "collaborate", "notify"]),
-                "thread_id": _str("Existing thread ID for follow-up.", default=""),
-                "title": _str("Concise title.", default=""),
-                "problem": _str("Problem statement (optional for general_intent/notify).", default=""),
-                "goal": _str("Clear purpose/expected outcome for recipient. Infer from context when obvious; if user only said '发给xxx' and intent is unclear, clarify with user before calling.", default=""),
-                "message": _str("Main body text for general_intent or notify (preserves line breaks in notify).", default=""),
-                "next_action": _str("Explicit action expected from recipient (e.g. review & commit my changes, take over bug/feature dev, inspect local file/config and reply). Spell out concretely unless collaboration_mode='notify'.", default=""),
+                "action": _str("Action.", default="create", enum=["create", "update", "handoff", "broadcast", "list_recipients"]),
+                "workspace_path": _str("Project path.", default="."),
+                "intent_type": _str("Intent type.", default="general_intent", enum=["bug_diagnosis", "experience_optimization", "new_feature_design", "feasibility_validation", "general_intent"]),
+                "collaboration_mode": _str("notify=human FYI; handoff=task/review; quick_query=one-shot AI lookup; collaborate=AI task w/ reply.", default="handoff", enum=["handoff", "quick_query", "collaborate", "notify"]),
+                "thread_id": _str("Thread ID.", default=""),
+                "title": _str("Title.", default=""),
+                "problem": _str("Problem.", default=""),
+                "goal": _str("Expected outcome.", default=""),
+                "message": _str("Body text (preserves line breaks in notify).", default=""),
+                "next_action": _str("Concrete action expected from recipient.", default=""),
                 "confirmed_facts": _str_list("Observed facts."),
                 "open_questions": _str_list("Open questions."),
                 "acceptance_criteria": _str_list("Acceptance criteria."),
-                "recipients": _str_list("Recipient gz#### IDs, display names, or 'all' to broadcast."),
-                "broadcast": _bool("Group-send to all eligible project members (excluding yourself).", default=False),
-                "exclude_recipients": _str_list("Optional gz#### IDs or display names to exclude when broadcasting."),
-                "intent_id": _str("Existing intent ID.", default=""),
-                "expected_revision": _int("Current revision.", default=0, minimum=0),
-                "demo_paths": _str_list("Local demo/screenshot paths."),
-                "confirmed_by_user": _bool("Explicit user confirmation.", default=False),
-                "command_id": _str("Optional idempotency ID.", default=""),
-                "extra_intent": _obj("Optional extra sections/fields."),
+                "recipients": _str_list("gz####, names, or 'all'."),
+                "broadcast": _bool("Send to all project members except self.", default=False),
+                "exclude_recipients": _str_list("IDs/names to exclude."),
+                "intent_id": _str("Intent ID.", default=""),
+                "expected_revision": _int("Revision.", default=0, minimum=0),
+                "demo_paths": _str_list("Demo/screenshot paths."),
+                "include_local_changes": _str("Attach Git/Excel/asset change bundle.", default="none", enum=["none", "auto", "paths"]),
+                "change_paths": _str_list("Specific files/dirs to package into change bundle."),
+                "include_related_repos": _bool("Include sibling repos (e.g. qz_config).", default=False),
+                "confirmed_by_user": _bool("User confirmed.", default=False),
+                "command_id": _str("Idempotency ID.", default=""),
+                "extra_intent": _obj("Extra sections/fields."),
             }
         ),
         "inbox_work_intents": _schema(

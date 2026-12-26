@@ -46,7 +46,7 @@ def handle_web_inbox_launch_cli(
     handoff_id = str(payload.get("handoff_id") or "").strip()
     agent = str(payload.get("agent") or "codex").strip().lower()
     auto_reply = payload.get("auto_reply", False)
-    if not handoff_id or agent not in {"codex", "antigravity", "claude-code"} or not isinstance(auto_reply, bool):
+    if not handoff_id or agent not in {"codex", "antigravity", "claude-code", "codemaker"} or not isinstance(auto_reply, bool):
         raise ValueError("web_inbox_launch_invalid")
     entry = work_handoffs.read(principal, handoff_id, can_access_artifact)
     if entry.get("status") != "ok":

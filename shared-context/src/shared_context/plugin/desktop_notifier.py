@@ -436,6 +436,7 @@ def _run_tk_loop(
                     }
                 ],
                 "remote_agent_interaction_enabled": True,
+                "collaboration_cli_permission_mode": "full_access",
             }
         try:
             base_url, token = _sidecar_connection(paths, sidecar_port=sidecar_port)
@@ -493,15 +494,17 @@ def _run_tk_loop(
         return 0
     state["cards"] = cards
     if initial.get("agents"):
-        # Keep popup clean: show Codex & Antigravity first (plus Claude Code only if installed)
+        # Keep popup clean: show Codex & Antigravity plus any installed CLI (Claude Code / CodeMaker)
         filtered = [
             a for a in initial["agents"]
             if a.get("agent") in {"codex", "antigravity"} or a.get("cli_available")
         ]
-        state["agents"] = filtered[:3] or list(initial["agents"])[:2]
+        state["agents"] = filtered[:4] or list(initial["agents"])[:2]
     if initial.get("workspaces"):
         state["workspaces"] = list(initial["workspaces"])
     state["remote_interaction_enabled"] = bool(initial.get("remote_agent_interaction_enabled", False))
+    state["cli_permission_mode"] = str(initial.get("collaboration_cli_permission_mode") or "full_access")
+    state["perm_mode_dirty"] = False
     for a in state["agents"]:
         if a.get("cli_available"):
             state["selected_agent"] = str(a.get("agent") or "codex")
@@ -1002,8 +1005,20 @@ def _run_tk_loop(
                 seg_buttons.append((aid, lbl, inactive_bg))
         refresh_agent_pills()
 
-    # Compact reply toggle right next to agent switcher
+    # Compact reply & full-access toggles right next to agent switcher
     auto_reply_var = tk.BooleanVar(value=False)
+    full_access_var = tk.BooleanVar(value=(state["cli_permission_mode"] == "full_access"))
+
+    def _on_toggle_full_access() -> None:
+        state["cli_permission_mode"] = "full_access" if full_access_var.get() else "default"
+        state["perm_mode_dirty"] = True
+
+    def _cli_permission_payload() -> dict[str, Any]:
+        return {
+            "permission_mode": "full_access" if full_access_var.get() else "default",
+            "save_permission_mode": bool(state.get("perm_mode_dirty", False)),
+        }
+
     reply_chk = tk.Checkbutton(
         footer,
         text="回传",
@@ -1019,6 +1034,22 @@ def _run_tk_loop(
     )
     reply_chk.pack(side="left", padx=(s(6), 0))
 
+    full_access_chk = tk.Checkbutton(
+        footer,
+        text="全权限",
+        variable=full_access_var,
+        command=_on_toggle_full_access,
+        bg=card_bg,
+        activebackground=card_bg,
+        fg=text_secondary,
+        selectcolor=surface_bg,
+        font=font_small,
+        bd=0,
+        highlightthickness=0,
+        cursor="hand2",
+    )
+    full_access_chk.pack(side="left", padx=(s(4), 0))
+
     drawer_reply_chk = tk.Checkbutton(
         ai_drawer,
         text="回传",
@@ -1033,6 +1064,22 @@ def _run_tk_loop(
         cursor="hand2",
     )
     drawer_reply_chk.pack(side="left", padx=(8, 0))
+
+    drawer_full_access_chk = tk.Checkbutton(
+        ai_drawer,
+        text="全权限",
+        variable=full_access_var,
+        command=_on_toggle_full_access,
+        bg="#EEF1F6",
+        activebackground="#EEF1F6",
+        fg=text_secondary,
+        selectcolor=surface_bg,
+        font=font_small,
+        bd=0,
+        highlightthickness=0,
+        cursor="hand2",
+    )
+    drawer_full_access_chk.pack(side="left", padx=(6, 0))
 
     # Left (reading mode): subtle 转给 AI toggle
     escalate_lbl = tk.Label(
@@ -1159,6 +1206,7 @@ def _run_tk_loop(
                     "goal": notif.get("goal", ""),
                     "response_mode": alt_mode,
                     "agent": state["selected_agent"],
+                    **_cli_permission_payload(),
                 }
             )
             if res.get("status") in {"ok", "fallback_clipboard"}:
@@ -1183,6 +1231,7 @@ def _run_tk_loop(
                 "reply_id": notif.get("reply_id", ""),
                 "workspace_path": state["selected_workspace"],
                 "auto_reply": bool(auto_reply_var.get()),
+                **_cli_permission_payload(),
             }
         )
         if res.get("status") == "ok":
@@ -1210,6 +1259,7 @@ def _run_tk_loop(
                     "agent": state["selected_agent"],
                     "workspace_path": state["selected_workspace"],
                     "force_launch": True,
+                    **_cli_permission_payload(),
                 }
             )
         else:
@@ -1222,6 +1272,7 @@ def _run_tk_loop(
                     "mode": "interactive",
                     "workspace_path": state["selected_workspace"],
                     "auto_reply": bool(auto_reply_var.get()),
+                    **_cli_permission_payload(),
                 }
             )
         if res.get("status") == "ok":
@@ -1300,6 +1351,7 @@ def _run_tk_loop(
                     "response_mode": resp_mode,
                     "remember_grant": bool(auto_reply_var.get()),
                     "agent": state["selected_agent"],
+                    **_cli_permission_payload(),
                 }
             )
             if res.get("status") in {"ok", "fallback_clipboard"}:
@@ -1344,6 +1396,7 @@ def _run_tk_loop(
                     "reply_id": notif.get("reply_id", ""),
                     "agent": state["selected_agent"],
                     "workspace_path": state["selected_workspace"],
+                    **_cli_permission_payload(),
                 }
             )
             if res.get("status") in {"ok", "fallback_clipboard", "hook_armed"}:
@@ -1369,6 +1422,7 @@ def _run_tk_loop(
                 "mode": exec_mode,
                 "workspace_path": state["selected_workspace"],
                 "auto_reply": bool(auto_reply_var.get()),
+                **_cli_permission_payload(),
             }
         )
         if res.get("status") == "ok":
@@ -1532,7 +1586,7 @@ def _run_tk_loop(
         for w in (subtitle_lbl, body_lbl, reading_border, quick_reply_wrap, ai_drawer, edit_box):
             if w.winfo_ismapped():
                 w.pack_forget()
-        for w in (seg_frame, reply_chk, escalate_lbl):
+        for w in (seg_frame, reply_chk, full_access_chk, escalate_lbl):
             if w.winfo_ismapped():
                 w.pack_forget()
         escalate_lbl.configure(text="转给 AI ▾")
@@ -1624,6 +1678,7 @@ def _run_tk_loop(
             rec_mode = str(notif.get("recommended_mode") or "patch")
             if rec_mode == "ask_ai":
                 seg_frame.pack(side="left")
+                full_access_chk.pack(side="left", padx=(s(4), 0))
                 primary_btn.set_text("AI查验回复", width=s(86))
                 copy_btn.set_text("暂不共享", width=s(70))
             else:
@@ -1646,10 +1701,11 @@ def _run_tk_loop(
             title_lbl.configure(text=str(notif.get("handoff_title") or "收到协作回传"))
             body_lbl.configure(text=truncate_summary(str(notif.get("summary") or notif.get("details") or "")))
             seg_frame.pack(side="left")
+            full_access_chk.pack(side="left", padx=(s(4), 0))
             origin = notif.get("origin_session") or {}
             origin_agent = str(origin.get("agent") or "")
             origin_sid = str(origin.get("session_id") or "")
-            if origin_sid and origin_agent in {"codex", "claude-code"}:
+            if origin_sid and origin_agent in {"codex", "claude-code", "codemaker"}:
                 primary_btn.set_text("续上对话", width=s(76))
             elif origin_sid:
                 set_notice("已挂载原对话，切回原窗口发送任意消息即可续接", "#15803D")
@@ -1664,9 +1720,19 @@ def _run_tk_loop(
             sender_lbl.configure(text=sender)
             title_lbl.configure(text=str(notif.get("title") or "收到一条协作"))
             summary = str(notif.get("goal") or notif.get("next_action") or "").strip()
-            body_lbl.configure(text=truncate_summary(summary))
+            bundle = notif.get("change_bundle") if isinstance(notif.get("change_bundle"), dict) else None
+            if bundle:
+                b_files = int(bundle.get("total_files") or 0)
+                b_patch = int(bundle.get("patch_files") or 0)
+                b_xls = int(bundle.get("excel_diff_files") or 0)
+                b_blob = int(bundle.get("blob_files") or 0)
+                bundle_tag = f"📦 变更包：{b_files} 文件（补丁 {b_patch} · 表差异 {b_xls} · 原件 {b_blob}）"
+                body_lbl.configure(text=f"{truncate_summary(summary, 92)}\n{bundle_tag}")
+            else:
+                body_lbl.configure(text=truncate_summary(summary))
             seg_frame.pack(side="left")
             reply_chk.pack(side="left", padx=(s(6), 0))
+            full_access_chk.pack(side="left", padx=(s(4), 0))
             collab_mode = str(notif.get("collaboration_mode") or "handoff")
             auto_reply_var.set(collab_mode in {"quick_query", "collaborate"})
             has_thread_session = bool(notif.get("local_thread_session_id"))

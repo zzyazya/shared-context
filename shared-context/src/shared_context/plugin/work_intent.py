@@ -93,6 +93,7 @@ class WorkIntentService:
         expected_revision: int = 0,
         demo_paths: list[str] | None = None,
         evidence_paths: list[dict[str, str]] | None = None,
+        extra_media: list[dict[str, Any]] | None = None,
         resolve_attachments: Callable[
             [list[dict[str, str]]], tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]
         ] | None = None,
@@ -124,9 +125,12 @@ class WorkIntentService:
             raise ValueError("work_intent_evidence_paths_invalid")
         if len(demos) + len(evidence) > 8:
             raise ValueError("work_intent_attachment_paths_limit")
+        staged_extra_media = list(extra_media or [])
         command_payload = ["upsert", owner_user_id, intent_id, expected_revision, normalized, demos]
         if evidence:
             command_payload.append(evidence)
+        if staged_extra_media:
+            command_payload.append(staged_extra_media)
         payload_hash = sha256_text(_json(command_payload))
         with closing(open_runtime_sqlite(self.db_path)) as db:
             replay = self._command_replay(db, command_id, payload_hash)
@@ -140,16 +144,26 @@ class WorkIntentService:
             raise ValueError("work_intent_reproduction_requires_observation")
         paths = [{"path": path, "role": "demo"} for path in demos] + evidence
         unresolved = list(range(len(paths)))
+        merged_media: list[dict[str, Any]] = []
         if paths and resolve_attachments is not None:
             attachments, media, unresolved = resolve_attachments(paths)
-            if media:
-                normalized["media"] = media
+            merged_media.extend(media)
             for item in attachments:
                 if not any(
                     existing["exact_selector"] == item["exact_selector"]
                     for existing in normalized["artifacts"]
                 ):
                     normalized["artifacts"].append(item)
+        if staged_extra_media:
+            seen_ids = {str(item.get("media_id") or "") for item in merged_media}
+            for item in staged_extra_media:
+                mid = str(item.get("media_id") or "")
+                if mid and mid not in seen_ids:
+                    seen_ids.add(mid)
+                    merged_media.append(item)
+        if merged_media or (paths and resolve_attachments is not None):
+            if merged_media:
+                normalized["media"] = merged_media
             normalized = normalize_work_intent_payload(
                 normalized, owner_user_id=owner_user_id, workspace_id=normalized["workspace_id"]
             )

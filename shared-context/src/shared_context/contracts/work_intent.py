@@ -6,6 +6,7 @@ import unicodedata
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from .change_bundle import normalize_change_bundle_summary
 from .identity import USER_ID_PATTERN
 from .selectors import validate_exact_resource_selector
 from .text_quality import require_clean_canonical_text
@@ -36,11 +37,24 @@ WORK_INTENT_REPLY_STATUSES = (
 )
 COLLABORATION_INBOUND_PREFIX = "[@shared-context 跨端协作指令]"
 COLLABORATION_REPLY_PREFIX = "[@shared-context 跨端协作回传]"
+CLI_PERMISSION_MODES = ("default", "full_access")
+COLLABORATION_CLI_PERMISSION_MODE_ENV = "SHARED_CONTEXT_COLLABORATION_CLI_PERMISSION_MODE"
 FORBIDDEN_COLLABORATION_CLI_FLAGS = (
     "--ephemeral",
     "--no-session-persistence",
     "--ignore-user-config",
 )
+
+
+def normalize_cli_permission_mode(value: Any, *, default: str = "default") -> str:
+    raw = str(value or "").strip().casefold()
+    if not raw:
+        return default if default in CLI_PERMISSION_MODES else "default"
+    if raw in {"full", "full_access", "bypass", "yolo", "unrestricted", "all"}:
+        return "full_access"
+    if raw in {"default", "standard", "safe", "sandbox"}:
+        return "default"
+    raise ValueError(f"cli_permission_mode_invalid:{raw}")
 OWNER_NOTIFY_PATH = "/owner/notify"
 OWNER_LAUNCH_CLI_PATH = "/owner/collaboration/launch"
 WORK_INTENT_STATUSES = (
@@ -130,7 +144,7 @@ def normalize_work_intent_payload(
         "confirmed_facts", "demo_observations", "ai_hypotheses", "open_questions",
         "acceptance_criteria", "next_action", "autonomy_decisions", "scope_summary",
         "technical_boundary", "artifacts", "source_refs", "sections", "inferences",
-        "external_links", "media", "collaboration_mode", "thread_id",
+        "external_links", "media", "change_bundle", "collaboration_mode", "thread_id",
         "reply_to_handoff_id", "origin_session",
     }
     if set(value) - allowed:
@@ -167,6 +181,7 @@ def normalize_work_intent_payload(
             next_action = _text(goal.replace("\n", " ")[:1600], 1600)
     links = _external_links(value.get("external_links", []))
     media = normalize_media(value.get("media", []))
+    change_bundle = normalize_change_bundle_summary(value.get("change_bundle"))
     return {
         "owner_user_id": owner_user_id,
         "workspace_id": workspace_id,
@@ -205,6 +220,7 @@ def normalize_work_intent_payload(
         **({"origin_session": origin_session} if origin_session else {}),
         **({"external_links": links} if links else {}),
         **({"media": media} if media else {}),
+        **({"change_bundle": change_bundle} if change_bundle else {}),
     }
 
 
@@ -569,6 +585,7 @@ def build_inbound_collaboration_prompt(
     collaboration_mode: str = "handoff",
     intent: Mapping[str, Any],
     downloaded_media_paths: list[str] | None = None,
+    extracted_change_bundle: Mapping[str, Any] | None = None,
     expect_reply: bool = False,
 ) -> str:
     """Build the mandatory, audit-attributed prompt injected into a recipient agent/CLI."""
@@ -633,6 +650,45 @@ def build_inbound_collaboration_prompt(
     if media_paths:
         lines.append("已下载附件：")
         lines.extend(f"- {path}" for path in media_paths)
+
+    bundle_summary = intent.get("change_bundle") if isinstance(intent.get("change_bundle"), Mapping) else None
+    if isinstance(extracted_change_bundle, Mapping) and extracted_change_bundle.get("extracted_dir"):
+        lines.append("已解包对方本地变更审阅包（请先读取 manifest.json / SUMMARY.md 了解完整改动）：")
+        lines.append(f"- 审阅目录：{extracted_change_bundle['extracted_dir']}")
+        if extracted_change_bundle.get("summary_path"):
+            lines.append(f"- 变更总览：{extracted_change_bundle['summary_path']}")
+        if extracted_change_bundle.get("manifest_path"):
+            lines.append(f"- 总账清单：{extracted_change_bundle['manifest_path']}")
+        for p in (extracted_change_bundle.get("patch_files") or [])[:12]:
+            lines.append(f"- 代码/文本补丁：{p}")
+        for d in (extracted_change_bundle.get("diff_files") or [])[:12]:
+            lines.append(f"- Excel 配置差异：{d}")
+        blobs = extracted_change_bundle.get("blob_files") or []
+        if blobs:
+            lines.append(
+                f"- 附带二进制/原件（共 {len(blobs)} 个）："
+                + ", ".join(str(b) for b in blobs[:6])
+                + (f" 等" if len(blobs) > 6 else "")
+            )
+        lines.append(
+            "  提示：如需查看某个修改文件的完整上下文，可结合 manifest.json 中的 repo_key / head_sha 直接读取本机对应仓库文件或 git show。"
+        )
+    elif bundle_summary:
+        repos_desc = ", ".join(
+            f"{r.get('repo_name') or r.get('repo_key')}({r.get('file_count', 0)}文件)"
+            for r in (bundle_summary.get("repos") or [])[:6]
+            if isinstance(r, Mapping)
+        )
+        lines.append(
+            f"附带本地变更包：{bundle_summary.get('file_name', 'change-bundle.zip')} "
+            f"（共 {bundle_summary.get('total_files', 0)} 个文件：补丁 {bundle_summary.get('patch_files', 0)}、"
+            f"Excel 差异 {bundle_summary.get('excel_diff_files', 0)}、附带原件 {bundle_summary.get('blob_files', 0)}"
+            + (f"；涉及仓库：{repos_desc}" if repos_desc else "")
+            + "）"
+        )
+        lines.append(
+            f"  获取方式：调用 `inbox_work_intents(action='read', handoff_id='{handoff_id}')` 即可自动下载并解包到本地审阅目录。"
+        )
 
     links = [
         item for item in intent.get("external_links", []) if isinstance(item, Mapping) and item.get("url")

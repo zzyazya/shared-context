@@ -25,6 +25,7 @@ SECTIONS = {
 MEDIA_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
     ".gif": "image/gif", ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+    ".zip": "application/zip",
 }
 
 
@@ -93,7 +94,8 @@ def handoff_content(intent, prefix):
     for item in intent.get("media", []):
         mime = MEDIA_TYPES.get(Path(item["file_name"]).suffix.lower())
         if mime:
-            materials.append({"kind": mime.split("/")[0], "title": item["file_name"],
+            kind = "document" if mime == "application/zip" else mime.split("/")[0]
+            materials.append({"kind": kind, "title": item["file_name"],
                               "url": prefix + item["media_id"]})
     for item in intent.get("external_links", []):
         address = urlsplit(item["url"])

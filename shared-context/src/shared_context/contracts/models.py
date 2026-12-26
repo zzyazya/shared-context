@@ -101,6 +101,7 @@ class LocalPolicies:
     snapshot_fallback_enabled: bool = True
     distill_enabled: bool = False
     remote_agent_interaction_enabled: bool = False
+    collaboration_cli_permission_mode: str = "full_access"
     allowed_personal_asset_roots: list[str] = field(default_factory=list)
     blocked_patterns: list[str] = field(
         default_factory=lambda: [

@@ -43,20 +43,42 @@ function deliver(eventName, payload) {
       const child = spawn(
         launchCommand[0],
         [...launchCommand.slice(1), "--agent", "codemaker", "--event", eventName, "--home", sharedHome],
-        { shell: false, windowsHide: true, stdio: ["pipe", "ignore", "ignore"], timeout: 2000 },
+        { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: 2000 },
       );
-      child.once("error", resolve);
-      child.once("close", resolve);
+      let stdout = "";
+      const maxStdout = 65536;
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk) => {
+        if (stdout.length < maxStdout) {
+          stdout += String(chunk).slice(0, maxStdout - stdout.length);
+        }
+      });
+      let settled = false;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      child.once("error", () => done(null));
+      child.once("close", () => {
+        try {
+          const parsed = stdout.trim() ? JSON.parse(stdout) : null;
+          done(parsed && typeof parsed === "object" ? parsed : null);
+        } catch {
+          done(null);
+        }
+      });
       child.stdin.on("error", () => {});
       child.stdin.end(JSON.stringify(payload), "utf8");
     } catch {
-      resolve();
+      resolve(null);
     }
   });
 }
 
 export default async function sharedContextCodemaker({ client }) {
   const turns = new Map();
+  const pendingSystemContext = new Map();
 
   return {
     "chat.message": async (input, output) => {
@@ -71,6 +93,7 @@ export default async function sharedContextCodemaker({ client }) {
           turns.get(sessionId)?.has(turnId)
         ) return;
 
+        pendingSystemContext.delete(sessionId);
         const prompt = visibleText(output.parts);
         if (!prompt) return;
 
@@ -88,7 +111,23 @@ export default async function sharedContextCodemaker({ client }) {
         const turn = { cwd: session.directory, session_id: sessionId, turn_id: turnId };
         pending.set(turnId, turn);
         turns.set(sessionId, pending);
-        await deliver("UserPromptSubmit", { ...turn, prompt });
+        const result = await deliver("UserPromptSubmit", { ...turn, prompt });
+        const injected = result?.hookSpecificOutput?.additionalContext;
+        if (typeof injected === "string" && injected.trim()) {
+          pendingSystemContext.set(sessionId, injected.trim());
+        }
+      } catch {}
+    },
+
+    "experimental.chat.system.transform": async (input, output) => {
+      try {
+        if (process.env.SHARED_CONTEXT_INTERNAL_LLM_CALL === "1") return;
+        const sessionId = input?.sessionID;
+        if (!validId(sessionId) || !Array.isArray(output?.system)) return;
+        const injected = pendingSystemContext.get(sessionId);
+        if (typeof injected === "string" && injected.trim()) {
+          output.system.push(injected);
+        }
       } catch {}
     },
 
@@ -98,9 +137,11 @@ export default async function sharedContextCodemaker({ client }) {
         const sessionId = event?.properties?.sessionID;
         if (event?.type === "session.deleted") {
           turns.delete(sessionId);
+          pendingSystemContext.delete(sessionId);
           return;
         }
         if (event?.type !== "session.idle") return;
+        pendingSystemContext.delete(sessionId);
         const pending = turns.get(sessionId);
         if (!pending) return;
         turns.delete(sessionId);

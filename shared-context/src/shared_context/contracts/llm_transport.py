@@ -749,16 +749,17 @@ def codex_cli_failure_code(error: Exception) -> str:
 
 
 @lru_cache(maxsize=16)
-def _probe_codex_no_daemon(executable: str, mtime_ns: int, size: int) -> bool:
+def _probe_codex_help_flags(executable: str, mtime_ns: int, size: int) -> frozenset[str]:
     result = subprocess.run(
         [executable, "--help"], stdin=subprocess.DEVNULL, capture_output=True,
         timeout=3, check=True, env=codex_child_env(), cwd=tempfile.gettempdir(),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    return b"--no-daemon" in result.stdout.split()
+    tokens = result.stdout.decode("utf-8", errors="ignore").split()
+    return frozenset(tok for tok in tokens if tok.startswith("--"))
 
 
-def codex_no_daemon_support(executable: str) -> bool | None:
+def _codex_help_flag_support(executable: str, flag: str) -> bool | None:
     try:
         path = Path(executable)
         if not path.is_absolute():
@@ -767,9 +768,17 @@ def codex_no_daemon_support(executable: str) -> bool | None:
                 return None
             path = Path(resolved)
         stat = path.stat()
-        return _probe_codex_no_daemon(str(path), stat.st_mtime_ns, stat.st_size)
+        return flag in _probe_codex_help_flags(str(path), stat.st_mtime_ns, stat.st_size)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def codex_no_daemon_support(executable: str) -> bool | None:
+    return _codex_help_flag_support(executable, "--no-daemon")
+
+
+def codex_bypass_hook_trust_support(executable: str) -> bool | None:
+    return _codex_help_flag_support(executable, "--dangerously-bypass-hook-trust")
 
 
 def codex_cli_status() -> dict[str, Any]:
