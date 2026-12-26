@@ -359,7 +359,9 @@ pub fn push_and_show(app: &AppHandle, card: PopupNotification) {
 
     let state_json = current_state_json();
     let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    // CRITICAL on Windows WebView2: WebviewWindowBuilder::build() MUST run off the main UI thread,
+    // NEVER inside app.run_on_main_thread or a synchronous #[tauri::command], otherwise it deadlocks!
+    tauri::async_runtime::spawn_blocking(move || {
         let window = match ensure_notifier_window(&app_handle, is_dark) {
             Some(w) => w,
             None => return,
@@ -381,7 +383,7 @@ pub fn dismiss(app: &AppHandle, event_key: &str) {
     };
     let state_json = current_state_json();
     let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         if let Some(win) = app_handle.get_webview_window(NOTIFIER_LABEL) {
             if remaining == 0 {
                 hide_notifier_window(&win);
@@ -397,7 +399,7 @@ pub fn dismiss_all(app: &AppHandle) {
         guard.items.clear();
     }
     let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         if let Some(win) = app_handle.get_webview_window(NOTIFIER_LABEL) {
             hide_notifier_window(&win);
         }
@@ -407,7 +409,7 @@ pub fn dismiss_all(app: &AppHandle) {
 pub fn resize_notifier(app: &AppHandle, height_logical: f64) {
     let clamped = height_logical.clamp(180.0, 420.0);
     let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         if let Some(win) = app_handle.get_webview_window(NOTIFIER_LABEL) {
             position_bottom_right(&win, LOGICAL_WIDTH, clamped);
         }

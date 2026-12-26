@@ -481,7 +481,8 @@ pub fn create_desktop_shortcut() -> Result<Value, String> {
             .unwrap_or_default()
             .replace('\'', "''");
         let ps = format!(
-            "$ws = New-Object -ComObject WScript.Shell; \
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $ws = New-Object -ComObject WScript.Shell; \
              $desk = [Environment]::GetFolderPath('Desktop'); \
              $sc = $ws.CreateShortcut((Join-Path $desk 'Shared Context 工作台.lnk')); \
              $sc.TargetPath = '{target_escaped}'; \
@@ -490,10 +491,16 @@ pub fn create_desktop_shortcut() -> Result<Value, String> {
              $sc.Save(); \
              Write-Output $sc.FullName"
         );
+        use base64::Engine as _;
+        let utf16_bytes: Vec<u8> = ps
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16_bytes);
         let mut cmd = Command::new("powershell.exe");
         apply_no_window(&mut cmd);
         let out = cmd
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
             .output()
             .map_err(|e| format!("create_shortcut_failed: {e}"))?;
         if !out.status.success() {

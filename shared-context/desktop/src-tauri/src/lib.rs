@@ -4,10 +4,13 @@ mod runtime;
 mod services;
 
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+
+static APP_EXITING: AtomicBool = AtomicBool::new(false);
 
 fn initial_nav_slot() -> &'static Mutex<Option<Value>> {
     static SLOT: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
@@ -75,13 +78,17 @@ async fn service_control(target: String, action: String) -> Result<Value, String
 }
 
 #[tauri::command]
-fn service_set_autostart(target: String, enabled: bool) -> Result<Value, String> {
-    services::set_service_autostart(&target, enabled)
+async fn service_set_autostart(target: String, enabled: bool) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || services::set_service_autostart(&target, enabled))
+        .await
+        .map_err(|e| format!("task_join_failed: {e}"))?
 }
 
 #[tauri::command]
-fn service_logs(target: String, lines: Option<usize>) -> Result<Value, String> {
-    services::read_service_logs(&target, lines.unwrap_or(150))
+async fn service_logs(target: String, lines: Option<usize>) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || services::read_service_logs(&target, lines.unwrap_or(150)))
+        .await
+        .map_err(|e| format!("task_join_failed: {e}"))?
 }
 
 #[tauri::command]
@@ -90,17 +97,21 @@ async fn host_broker_action(action: String, payload: Option<Value>) -> Result<Va
 }
 
 #[tauri::command]
-fn set_close_to_tray(enabled: bool) -> Result<Value, String> {
-    services::set_workbench_pref("close_to_tray", json!(enabled))
+async fn set_close_to_tray(enabled: bool) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || services::set_workbench_pref("close_to_tray", json!(enabled)))
+        .await
+        .map_err(|e| format!("task_join_failed: {e}"))?
 }
 
 #[tauri::command]
-fn open_local_path(path: String) -> Result<Value, String> {
-    services::open_local_path(&path)
+async fn open_local_path(path: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || services::open_local_path(&path))
+        .await
+        .map_err(|e| format!("task_join_failed: {e}"))?
 }
 
 #[tauri::command]
-fn take_initial_navigation() -> Value {
+async fn take_initial_navigation() -> Value {
     if let Ok(mut guard) = initial_nav_slot().lock() {
         return guard.take().unwrap_or(Value::Null);
     }
@@ -108,30 +119,30 @@ fn take_initial_navigation() -> Value {
 }
 
 #[tauri::command]
-fn notifier_get_state() -> Value {
+async fn notifier_get_state() -> Value {
     notifier::current_state_json()
 }
 
 #[tauri::command]
-fn notifier_dismiss(app: AppHandle, event_key: String) -> Value {
+async fn notifier_dismiss(app: AppHandle, event_key: String) -> Value {
     notifier::dismiss(&app, &event_key);
     json!({ "status": "ok" })
 }
 
 #[tauri::command]
-fn notifier_dismiss_all(app: AppHandle) -> Value {
+async fn notifier_dismiss_all(app: AppHandle) -> Value {
     notifier::dismiss_all(&app);
     json!({ "status": "ok" })
 }
 
 #[tauri::command]
-fn notifier_resize(app: AppHandle, height: f64) -> Value {
+async fn notifier_resize(app: AppHandle, height: f64) -> Value {
     notifier::resize_notifier(&app, height);
     json!({ "status": "ok" })
 }
 
 #[tauri::command]
-fn notifier_open_in_workbench(
+async fn notifier_open_in_workbench(
     app: AppHandle,
     module_id: String,
     selected_id: Option<String>,
@@ -147,7 +158,7 @@ fn notifier_open_in_workbench(
 }
 
 #[tauri::command]
-fn notifier_preview_popup(app: AppHandle, payload: Option<Value>) -> Value {
+async fn notifier_preview_popup(app: AppHandle, payload: Option<Value>) -> Value {
     let raw = payload.unwrap_or_else(|| json!({}));
     let card = notifier::PopupNotification {
         event_key: raw
@@ -266,7 +277,7 @@ fn apply_windows_titlebar_theme(window: &tauri::WebviewWindow, dark: bool) {
 }
 
 #[tauri::command]
-fn set_window_theme(app: AppHandle, theme: String) -> Result<Value, String> {
+async fn set_window_theme(app: AppHandle, theme: String) -> Result<Value, String> {
     let dark = theme.trim().to_lowercase() != "light";
     #[cfg(target_os = "windows")]
     if let Some(window) = app.get_webview_window("main") {
@@ -277,8 +288,10 @@ fn set_window_theme(app: AppHandle, theme: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn create_desktop_shortcut() -> Result<Value, String> {
-    services::create_desktop_shortcut()
+async fn create_desktop_shortcut() -> Result<Value, String> {
+    tokio::task::spawn_blocking(services::create_desktop_shortcut)
+        .await
+        .map_err(|e| format!("task_join_failed: {e}"))?
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -348,6 +361,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 });
             }
             "quit" => {
+                APP_EXITING.store(true, Ordering::SeqCst);
                 app.exit(0);
             }
             _ => {}
@@ -418,6 +432,9 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                if APP_EXITING.load(Ordering::SeqCst) {
+                    return;
+                }
                 if window.label() == "notifier" {
                     api.prevent_close();
                     if let Some(w) = window.app_handle().get_webview_window("notifier") {
