@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for Shared Context Workbench main and notifier windows",
+  "windows": ["main", "notifier"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:default",
+    "notification:default"
+  ]
+}

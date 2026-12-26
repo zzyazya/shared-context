@@ -35,6 +35,14 @@ from ..contracts.conflict_review import (
     CONFLICT_REVIEWS_STATUS_PATH,
 )
 
+class BrokerHttpError(RuntimeError):
+    def __init__(self, status_code: int, reason: str, payload: dict[str, Any] | None = None):
+        super().__init__(reason or f"broker_http_{status_code}")
+        self.status_code = int(status_code)
+        self.reason = str(reason or f"broker_http_{status_code}")
+        self.payload = dict(payload or {})
+
+
 class HttpTeamBrokerClient:
     def __init__(self, base_url: str, token: str = ""):
         self.base_url = base_url.rstrip("/")
@@ -80,6 +88,37 @@ class HttpTeamBrokerClient:
             timeout=timeout,
             extra_headers=self._principal_headers(),
         )
+
+    def post_route(
+        self,
+        route: str,
+        payload: Mapping[str, Any],
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        clean_route = "/" + str(route or "").lstrip("/")
+        try:
+            return self._authenticated_post(
+                self.base_url + clean_route,
+                dict(payload),
+                timeout=timeout,
+            )
+        except HTTPError as exc:
+            body_payload: dict[str, Any] = {}
+            reason = ""
+            try:
+                raw = exc.read(16384)
+                parsed = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+                if isinstance(parsed, dict):
+                    body_payload = parsed
+                    reason = str(parsed.get("error") or parsed.get("reason") or "")
+            except Exception:
+                pass
+            raise BrokerHttpError(
+                getattr(exc, "code", 502),
+                reason or f"broker_http_{getattr(exc, 'code', 502)}",
+                body_payload,
+            ) from exc
 
     def health(
         self,

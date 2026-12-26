@@ -50,3 +50,9 @@ temp/
 .mcp.json
 .mcp.json.bak.*
 *.bak.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_*
+
+# Desktop Workbench (Tauri v2 + Vite) build outputs
+shared-context/desktop/node_modules/
+shared-context/desktop/dist/
+shared-context/desktop/src-tauri/target/
+shared-context/desktop/src-tauri/gen/

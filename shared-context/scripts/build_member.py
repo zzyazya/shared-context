@@ -102,6 +102,8 @@ def build(
                 "--hidden-import", "shared_context.contracts.conflict_review",
                 "--hidden-import", "shared_context.plugin.change_bundle",
                 "--hidden-import", "shared_context.contracts.change_bundle",
+                "--hidden-import", "shared_context.plugin.desktop_api",
+                "--hidden-import", "shared_context.plugin.desktop_projections",
                 "--collect-data", "jsonschema_specifications",
                 "--copy-metadata", "mcp", "--copy-metadata", "mcp-types",
                 "--exclude-module", "shared_context.central",

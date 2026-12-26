@@ -1,0 +1,231 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  BootstrapSnapshot,
+  BundlePreviewData,
+  HandoffDetail,
+  InboxItem,
+  ServicesStatusSnapshot,
+  TeamProjectSummary,
+  TeamWorkspaceData,
+} from "./types";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+}
+
+export async function sidecarGet<T = Record<string, unknown>>(path: string): Promise<T> {
+  if (isTauriRuntime()) {
+    return invoke<T>("sidecar_request", { method: "GET", path, body: null });
+  }
+  const resp = await fetch(path);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return (await resp.json()) as T;
+}
+
+export async function sidecarPost<T = Record<string, unknown>>(
+  path: string,
+  body: Record<string, unknown> = {},
+): Promise<T> {
+  if (isTauriRuntime()) {
+    return invoke<T>("sidecar_request", { method: "POST", path, body });
+  }
+  const resp = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return (await resp.json()) as T;
+}
+
+export async function fetchMediaDataUrl(
+  handoffId: string,
+  mediaId: string,
+): Promise<{ status: string; mime: string; size_bytes: number; data_url: string }> {
+  return invoke("sidecar_media_data_url", { handoffId, mediaId });
+}
+
+// ------------------------------------------------------------------
+// Direct Rust-shell Service Control (works even when Sidecar is stopped!)
+// ------------------------------------------------------------------
+export async function fetchServiceStatus(): Promise<ServicesStatusSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      status: "ok",
+      close_to_tray: true,
+      sidecar: {
+        running: false,
+        status: "browser_preview",
+        autostart: true,
+        log_path: "",
+        home: "",
+        team_home: "",
+        client_available: false,
+      },
+      broker: { is_host: false, running: false, status: "not_host" },
+    };
+  }
+  return invoke<ServicesStatusSnapshot>("service_status");
+}
+
+export async function controlService(
+  target: "sidecar" | "broker",
+  action: "start" | "stop" | "restart",
+): Promise<{ control: Record<string, unknown>; services: ServicesStatusSnapshot }> {
+  return invoke("service_control", { target, action });
+}
+
+export async function setServiceAutostart(
+  target: "sidecar" | "broker",
+  enabled: boolean,
+): Promise<Record<string, unknown>> {
+  return invoke("service_set_autostart", { target, enabled });
+}
+
+export async function fetchServiceLogs(
+  target: "sidecar" | "broker",
+  lines = 180,
+): Promise<{ status: string; target: string; log_path: string; exists: boolean; lines: string[] }> {
+  if (isTauriRuntime()) {
+    return invoke("service_logs", { target, lines });
+  }
+  return sidecarGet(`/desktop/logs?target=${encodeURIComponent(target)}&lines=${lines}`);
+}
+
+export async function runHostBrokerAction(
+  action: string,
+  payload?: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (isTauriRuntime()) {
+    return invoke("host_broker_action", { action, payload: payload ?? null });
+  }
+  return sidecarPost("/desktop/host/action", { action, ...(payload ?? {}) });
+}
+
+export async function setCloseToTray(enabled: boolean): Promise<Record<string, unknown>> {
+  return invoke("set_close_to_tray", { enabled });
+}
+
+export async function setWindowTheme(theme: "dark" | "light"): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("set_window_theme", { theme });
+  } catch {
+    // ignore on non-Windows
+  }
+}
+
+export async function openLocalPath(path: string): Promise<Record<string, unknown>> {
+  return invoke("open_local_path", { path });
+}
+
+export async function createDesktopShortcut(): Promise<{ status: string; shortcut_path?: string; target?: string }> {
+  return invoke("create_desktop_shortcut");
+}
+
+export async function takeInitialNavigation(): Promise<{ moduleId?: string; params?: Record<string, string> } | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const res = await invoke<{ moduleId?: string; params?: Record<string, string> } | null>("take_initial_navigation");
+    return res && res.moduleId ? res : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function previewDesktopPopup(payload?: Record<string, unknown>): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("notifier_preview_popup", { payload: payload ?? null });
+}
+
+// ------------------------------------------------------------------
+// Typed Desktop API Helpers
+// ------------------------------------------------------------------
+export const api = {
+  bootstrap: () => sidecarGet<BootstrapSnapshot>("/desktop/bootstrap"),
+  onboarding: (body: Record<string, unknown>) =>
+    sidecarPost<{ status: string; bootstrap?: BootstrapSnapshot; reason?: string; ai_message?: string; existing_devices?: Array<Record<string, unknown>> }>("/desktop/onboarding", body),
+  updateProfile: (body: { display_name?: string; job_title?: string }) =>
+    sidecarPost("/desktop/profile", body),
+  listAgents: () => sidecarGet("/desktop/agents"),
+  manageAgents: (body: { target: string; action: "install" | "uninstall" | "repair"; workspace_path?: string }) =>
+    sidecarPost("/desktop/agents", body),
+  updatePolicies: (body: Record<string, unknown>) => sidecarPost("/desktop/policies", body),
+  getLlmSettings: () => sidecarGet("/desktop/llm-settings"),
+  manageLlmSettings: (body: Record<string, unknown>) => sidecarPost("/desktop/llm-settings", body),
+  getWorkspaces: () => sidecarGet("/desktop/workspaces"),
+  manageWorkspaces: (body: Record<string, unknown>) => sidecarPost("/desktop/workspaces", body),
+  getNotifications: (all = false) => sidecarGet(`/desktop/notifications?all=${all ? "1" : "0"}`),
+  notificationAction: (body: Record<string, unknown>) => sidecarPost("/desktop/notifications/action", body),
+  localCleanup: (body: Record<string, unknown>) => sidecarPost("/desktop/cleanup", body),
+
+  // Team
+  teamProjects: () => sidecarGet<{ status: string; projects: TeamProjectSummary[]; error?: string }>("/desktop/team/projects"),
+  teamWorkspace: (projectId = "", query = "") =>
+    sidecarGet<{ status: string; viewer: string; projects: TeamProjectSummary[]; current: TeamWorkspaceData | null; error?: string }>(
+      `/desktop/team/workspace?project=${encodeURIComponent(projectId)}&q=${encodeURIComponent(query)}`,
+    ),
+  teamSource: (projectId: string, itemId: string) =>
+    sidecarGet<{ status: string; content?: string; outline?: Array<{ title: string; changes: Array<{ title: string; change: string; reason: string }> }>; error?: string }>(
+      `/desktop/team/source?project=${encodeURIComponent(projectId)}&id=${encodeURIComponent(itemId)}`,
+    ),
+  teamInbox: () =>
+    sidecarGet<{ status: string; viewer: string; items: InboxItem[]; by_project: Record<string, InboxItem[]>; error?: string }>("/desktop/team/inbox"),
+  teamHandoffDetail: (handoffId: string) =>
+    sidecarGet<HandoffDetail>(`/desktop/team/handoff/detail?handoff_id=${encodeURIComponent(handoffId)}`),
+  teamBundlePreview: (handoffId: string) =>
+    sidecarGet<BundlePreviewData>(`/desktop/team/handoff/bundle-preview?handoff_id=${encodeURIComponent(handoffId)}`),
+  teamInboxStatus: (body: { handoff_id: string; status: string; note?: string }) =>
+    sidecarPost("/desktop/team/inbox/status", body),
+  teamInboxReply: (body: { handoff_id: string; summary: string; details?: string; status_hint?: string }) =>
+    sidecarPost("/desktop/team/inbox/reply", body),
+  teamInboxLaunchCli: (body: { handoff_id: string; agent: string; auto_reply?: boolean; permission_mode?: string; mode?: string }) =>
+    sidecarPost("/desktop/team/inbox/launch-cli", body),
+  teamChanges: (params: { project?: string; allRepos?: boolean; user?: string; repo?: string; includeStale?: boolean }) =>
+    sidecarGet(
+      `/desktop/team/changes?project=${encodeURIComponent(params.project || "")}&all_repos=${params.allRepos ? "1" : "0"}&user=${encodeURIComponent(params.user || "")}&repo=${encodeURIComponent(params.repo || "")}&include_stale=${params.includeStale === false ? "0" : "1"}`,
+    ),
+  teamChangesMutate: (body: Record<string, unknown>) => sidecarPost("/desktop/team/changes/mutate", body),
+  teamConflictsReview: (body: Record<string, unknown>) => sidecarPost("/desktop/team/conflicts/review", body),
+  teamConflictsRespond: (body: Record<string, unknown>) => sidecarPost("/desktop/team/conflicts/respond", body),
+  teamFeedback: (body: Record<string, unknown>) => sidecarPost("/desktop/team/feedback", body),
+  teamDesignAction: (body: Record<string, unknown>) => sidecarPost("/desktop/team/design/action", body),
+  teamMethodsAction: (body: Record<string, unknown>) => sidecarPost("/desktop/team/methods/action", body),
+  teamBrief: (projectId: string, moduleTopic: string) =>
+    sidecarGet<{ status: string; brief_markdown?: string; counts?: Record<string, number>; error?: string }>(
+      `/desktop/team/brief?project=${encodeURIComponent(projectId)}&module=${encodeURIComponent(moduleTopic)}`,
+    ),
+  teamDiagnostics: () => sidecarGet("/desktop/team/diagnostics"),
+};
+
+export async function subscribeTauriEvents(handlers: {
+  onSidecarEvent?: (payload: { event: string; data: Record<string, unknown> }) => void;
+  onSidecarConnection?: (payload: { connected: boolean; port?: number }) => void;
+  onNavigate?: (payload: { moduleId: string; params?: Record<string, string> }) => void;
+  onUnityProjectHint?: (payload: { projectPath: string }) => void;
+}): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const unlisteners: UnlistenFn[] = [];
+  if (handlers.onSidecarEvent) {
+    unlisteners.push(await listen("sidecar-event", (ev) => handlers.onSidecarEvent?.(ev.payload as never)));
+  }
+  if (handlers.onSidecarConnection) {
+    unlisteners.push(await listen("sidecar-connection", (ev) => handlers.onSidecarConnection?.(ev.payload as never)));
+  }
+  if (handlers.onNavigate) {
+    unlisteners.push(await listen("workbench-navigate", (ev) => handlers.onNavigate?.(ev.payload as never)));
+  }
+  if (handlers.onUnityProjectHint) {
+    unlisteners.push(await listen("unity-project-hint", (ev) => handlers.onUnityProjectHint?.(ev.payload as never)));
+  }
+  return () => {
+    for (const un of unlisteners) un();
+  };
+}

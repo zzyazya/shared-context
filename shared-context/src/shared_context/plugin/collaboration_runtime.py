@@ -48,6 +48,21 @@ class CollaborationCoordinator:
         self.store = CollaborationLocalStore(self.paths)
         self.launcher = VisibleAgentLauncher(self.paths)
 
+    def _emit_desktop_event(self, event_type: str, payload: dict[str, Any]) -> bool:
+        """Push real-time event to connected Desktop Workbench SSE clients.
+
+        Returns True when at least one workbench client is subscribed (so legacy
+        Tkinter popups can be suppressed).
+        """
+        hub = getattr(self.sidecar, "_desktop_event_hub", None)
+        if hub is None:
+            return False
+        try:
+            hub.publish(event_type, payload)
+            return int(hub.subscriber_count()) > 0
+        except Exception:
+            return False
+
     def _sidecar_callback_connection(self) -> tuple[str, str]:
         services = self.paths.runtime / "services"
         token = ""
@@ -165,13 +180,18 @@ class CollaborationCoordinator:
                 enriched["matched_workspace_path"] = matched_ws
             is_new = self.store.enqueue_notification(event_key, enriched)
             popup_spawned = False
-            if is_new and spawn_ui:
-                bound_port = int(getattr(self.sidecar, "_bound_local_port", 0) or 0)
-                popup_spawned = spawn_desktop_popup(
-                    self.paths.root,
-                    team_home=self.paths.team_root,
-                    sidecar_port=bound_port,
+            if is_new:
+                handled_by_workbench = self._emit_desktop_event(
+                    "notification",
+                    {"event_key": event_key, "notification": enriched},
                 )
+                if spawn_ui and not handled_by_workbench:
+                    bound_port = int(getattr(self.sidecar, "_bound_local_port", 0) or 0)
+                    popup_spawned = spawn_desktop_popup(
+                        self.paths.root,
+                        team_home=self.paths.team_root,
+                        sidecar_port=bound_port,
+                    )
             return {
                 "status": "ok",
                 "event_key": event_key,
@@ -204,13 +224,18 @@ class CollaborationCoordinator:
             )
             is_new = self.store.enqueue_notification(event_key, enriched)
             popup_spawned = False
-            if is_new and spawn_ui:
-                bound_port = int(getattr(self.sidecar, "_bound_local_port", 0) or 0)
-                popup_spawned = spawn_desktop_popup(
-                    self.paths.root,
-                    team_home=self.paths.team_root,
-                    sidecar_port=bound_port,
+            if is_new:
+                handled_by_workbench = self._emit_desktop_event(
+                    "notification",
+                    {"event_key": event_key, "notification": enriched},
                 )
+                if spawn_ui and not handled_by_workbench:
+                    bound_port = int(getattr(self.sidecar, "_bound_local_port", 0) or 0)
+                    popup_spawned = spawn_desktop_popup(
+                        self.paths.root,
+                        team_home=self.paths.team_root,
+                        sidecar_port=bound_port,
+                    )
             return {
                 "status": "ok",
                 "event_key": event_key,
@@ -335,13 +360,18 @@ class CollaborationCoordinator:
 
         is_new = self.store.enqueue_notification(event_key, enriched)
         popup_spawned = False
-        if is_new and spawn_ui:
-            bound_port = int(getattr(self.sidecar, "_bound_local_port", 0) or 0)
-            popup_spawned = spawn_desktop_popup(
-                self.paths.root,
-                team_home=self.paths.team_root,
-                sidecar_port=bound_port,
+        if is_new:
+            handled_by_workbench = self._emit_desktop_event(
+                "notification",
+                {"event_key": event_key, "notification": enriched},
             )
+            if spawn_ui and not handled_by_workbench:
+                bound_port = int(getattr(self.sidecar, "_bound_local_port", 0) or 0)
+                popup_spawned = spawn_desktop_popup(
+                    self.paths.root,
+                    team_home=self.paths.team_root,
+                    sidecar_port=bound_port,
+                )
         return {
             "status": "ok",
             "event_key": event_key,

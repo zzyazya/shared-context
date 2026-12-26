@@ -112,6 +112,9 @@ class BrokerHTTPServer(ThreadingHTTPServer):
         super().__init__(*args, **kwargs)
 
     def start_workspace(self, home: Path, token: str) -> None:
+        if os.environ.get("SHARED_CONTEXT_ENABLE_LEGACY_WEB_WORKSPACE", "").strip().lower() not in {"1", "true", "yes"}:
+            self.workspace_status = "retired"
+            return
         path = home / "web-workspace.json"
         if not path.is_file():
             return

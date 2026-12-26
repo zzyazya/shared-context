@@ -1,0 +1,377 @@
+export interface IdentityInfo {
+  exists: boolean;
+  user_id: string;
+  display_name: string;
+  job_title: string;
+  team_id: string;
+  local_device_id: string;
+}
+
+export interface CentralStatus {
+  configured: boolean;
+  url: string;
+  reachable: boolean;
+  status: string;
+  version?: string;
+  reason?: string;
+}
+
+export interface BrokerHostInfo {
+  is_host: boolean;
+  central_url?: string;
+  bind_host?: string;
+  port?: number;
+  home?: string;
+  team_home?: string;
+}
+
+export interface LocalPolicies {
+  route_enabled: boolean;
+  hook_observation_enabled: boolean;
+  upload_enabled: boolean;
+  share_enabled: boolean;
+  workspace_index_enabled: boolean;
+  artifact_index_enabled: boolean;
+  owner_read_through_enabled: boolean;
+  team_broker_enabled: boolean;
+  snapshot_fallback_enabled: boolean;
+  distill_enabled: boolean;
+  remote_agent_interaction_enabled: boolean;
+  collaboration_cli_permission_mode: "full_access" | "default" | string;
+  allowed_personal_asset_roots: string[];
+  blocked_patterns: string[];
+  allowed_text_extensions: string[];
+  max_read_bytes: number;
+}
+
+export interface AgentInfo {
+  id: string;
+  name: string;
+  detected: boolean;
+  cli_available: boolean;
+  cli_executable: string;
+  mcp_installed: boolean;
+  hooks_installed: boolean;
+  config_paths: string[];
+  supports_cli_launch: boolean;
+  restart_hint: string;
+}
+
+export interface WorkspaceRecord {
+  workspace_id: string;
+  root_path: string;
+  display_name: string;
+  enabled: boolean;
+  enabled_as: string;
+  vcs_root?: string;
+  updated_at?: string;
+}
+
+export interface LlmSettingsData {
+  status?: string;
+  settings_path?: string;
+  endpoint: string;
+  model: string;
+  api_protocol: string;
+  http_protocol: string;
+  cli_model: string;
+  cli_supported?: boolean;
+  fast_model?: string;
+  deep_model?: string;
+  endpoint_defaults?: Record<string, string>;
+  enabled: string;
+  api_key_present: boolean;
+}
+
+export interface CodexCliStatus {
+  status: string;
+  reason?: string;
+  executable?: string;
+  default_model?: string;
+}
+
+export interface LlmUsageSummary {
+  status: string;
+  since?: string;
+  calls: number;
+  ok_calls: number;
+  error_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cache_hit_ratio: number;
+  tasks?: Array<{
+    side: string;
+    task: string;
+    model: string;
+    tier: string;
+    transport: string;
+    calls: number;
+    total_tokens: number;
+    error_calls: number;
+  }>;
+}
+
+export interface BootstrapSnapshot {
+  status: string;
+  version: string;
+  ctx_home: string;
+  team_home: string;
+  sidecar_port: number;
+  identity: IdentityInfo;
+  central: CentralStatus;
+  is_broker_host: boolean;
+  broker_host: BrokerHostInfo;
+  policies: LocalPolicies;
+  llm_settings: LlmSettingsData;
+  codex_cli: CodexCliStatus;
+  agents: AgentInfo[];
+  workspaces: WorkspaceRecord[];
+  unread_notifications: number;
+  local_llm_usage: LlmUsageSummary;
+}
+
+export interface SidecarServiceState {
+  running: boolean;
+  status: string;
+  pid?: number | null;
+  port?: number | null;
+  url?: string;
+  started_at?: string;
+  autostart: boolean;
+  log_path: string;
+  home: string;
+  team_home: string;
+  client_available: boolean;
+  health?: Record<string, unknown> | null;
+  error?: string;
+}
+
+export interface BrokerServiceState {
+  is_host: boolean;
+  running: boolean;
+  status: string;
+  pid?: number | null;
+  port?: number | null;
+  bind_host?: string;
+  central_url?: string;
+  started_at?: string;
+  autostart?: boolean;
+  log_path?: string;
+  home?: string;
+  team_home?: string;
+  health?: Record<string, unknown> | null;
+  error?: string;
+}
+
+export interface ServicesStatusSnapshot {
+  status: string;
+  close_to_tray: boolean;
+  sidecar: SidecarServiceState;
+  broker: BrokerServiceState;
+}
+
+export interface TeamProjectSummary {
+  id: string;
+  project_id: string;
+  name: string;
+  governance: string;
+  workspace_ids?: string[];
+}
+
+export interface FeedbackSummary {
+  helpful: number;
+  outdated: number;
+  inaccurate: number;
+  archived: boolean;
+  pinned: boolean;
+  viewer_vote: string;
+}
+
+export interface WorkspaceItem {
+  id: string;
+  kind: "work" | "designs" | "docs" | "methods" | string;
+  title: string;
+  owner: string;
+  owner_user_id: string;
+  date: string;
+  text: string;
+  context?: string;
+  status?: string;
+  status_code?: string;
+  blocker?: string;
+  resource_id?: string;
+  resource_type?: string;
+  source_format?: string;
+  feedback?: FeedbackSummary;
+  can_curate?: boolean;
+  snapshot?: boolean;
+  filename?: string;
+  design_group?: string;
+  related_plan_id?: string;
+  documents?: Array<{ id?: string; title: string; filename?: string; text?: string }>;
+  canonical_resource_id?: string;
+  is_owner?: boolean;
+  confirmation_state?: string;
+  inferred?: boolean;
+  advice?: string;
+}
+
+export interface WorkspaceMember {
+  id: string;
+  user: string;
+  title: string;
+  role: string;
+  avatar: number;
+}
+
+export interface TeamWorkspaceData {
+  id: string;
+  project_id: string;
+  name: string;
+  governance: string;
+  workspace_ids: string[];
+  warnings: string[];
+  members: WorkspaceMember[];
+  items: WorkspaceItem[];
+}
+
+export interface InboxItem {
+  id: string;
+  handoff_id: string;
+  revision: number;
+  sender: string;
+  sender_display_name?: string;
+  date: string;
+  created_at: string;
+  title: string;
+  intent_type: string;
+  collaboration_mode: string;
+  workspace_id: string;
+  project_id: string;
+  project_name: string;
+  thread_id: string;
+  text: string;
+  next_action: string;
+  recipient_status: "pending" | "acknowledged" | "resolved" | string;
+  recipient_note: string;
+  recipient_updated_at?: string;
+  has_change_bundle?: boolean;
+  change_bundle?: ChangeBundleSummary;
+}
+
+export interface ChangeBundleSummary {
+  schema?: string;
+  media_id: string;
+  file_name: string;
+  size_bytes: number;
+  repo_count: number;
+  total_files: number;
+  patch_files: number;
+  excel_diff_files: number;
+  blob_files: number;
+  skipped_files: number;
+  repos: Array<{
+    repo_key: string;
+    repo_name: string;
+    branch: string;
+    head_sha: string;
+    file_count: number;
+    sample_files: string[];
+  }>;
+}
+
+export interface HandoffDetail {
+  status: string;
+  handoff_id: string;
+  workspace_id: string;
+  sender_user_id: string;
+  sender_display_name?: string;
+  recipient_status: string;
+  recipient_note: string;
+  created_at: string;
+  thread_id: string;
+  title: string;
+  intent_type: string;
+  collaboration_mode: string;
+  sections: Array<{ title: string; content: string }>;
+  materials: Array<{
+    kind: string;
+    media_id?: string;
+    file_name?: string;
+    title: string;
+    size_bytes?: number;
+    mime?: string;
+    url: string;
+  }>;
+  change_bundle?: ChangeBundleSummary | null;
+  thread_replies: Array<{
+    reply_id?: string;
+    author_user_id?: string;
+    author_display_name?: string;
+    summary?: string;
+    details?: string;
+    status_hint?: string;
+    execution_agent?: string;
+    execution_mode?: string;
+    created_at?: string;
+  }>;
+}
+
+export interface ExcelDiffCell {
+  column: string;
+  old_value: string;
+  new_value: string;
+}
+
+export interface ExcelDiffRow {
+  kind: "added" | "modified" | "deleted";
+  label: string;
+  cells: ExcelDiffCell[];
+  raw: string;
+}
+
+export interface ExcelDiffSheet {
+  name: string;
+  summary: string;
+  notes: string[];
+  rows: ExcelDiffRow[];
+}
+
+export interface BundlePreviewData {
+  status: string;
+  handoff_id: string;
+  media_id: string;
+  extracted_dir: string;
+  manifest: Record<string, unknown>;
+  summary_md: string;
+  patches: Array<{
+    path: string;
+    file_name: string;
+    repo_slug: string;
+    size_bytes: number;
+    truncated: boolean;
+    content: string;
+  }>;
+  excel_diffs: Array<{
+    path: string;
+    file_name: string;
+    size_bytes: number;
+    truncated: boolean;
+    markdown: string;
+    sheets: ExcelDiffSheet[];
+  }>;
+  blobs: Array<{
+    path: string;
+    file_name: string;
+    local_path: string;
+    size_bytes: number;
+  }>;
+}
+
+export interface PendingNotificationItem {
+  event_key: string;
+  status: string;
+  received_at: string;
+  notification: Record<string, unknown>;
+}

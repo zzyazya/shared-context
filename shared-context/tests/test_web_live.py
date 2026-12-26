@@ -14,13 +14,20 @@ from shared_context.plugin.http_server import make_sidecar_server
 from shared_context.plugin.sidecar import LocalSidecar
 
 
-def test_web_workspace_follows_broker_lifetime_only_when_configured(tmp_path):
+def test_web_workspace_follows_broker_lifetime_only_when_configured(tmp_path, monkeypatch):
     from shared_context.central.http_server import make_broker_server
 
     team = tmp_path / "team"
+    config = tmp_path / "web-workspace.json"
+    config.write_text(json.dumps({"host": "127.0.0.1", "port": 0}), encoding="utf8")
+    # By default legacy web workspace is retired even when web-workspace.json exists.
     with make_broker_server("127.0.0.1", 0, team, token="test-broker") as server:
         assert server.workspace_server is None
-    config = tmp_path / "web-workspace.json"
+        assert server.workspace_status == "retired"
+    monkeypatch.setenv("SHARED_CONTEXT_ENABLE_LEGACY_WEB_WORKSPACE", "1")
+    config.unlink()
+    with make_broker_server("127.0.0.1", 0, team, token="test-broker") as server:
+        assert server.workspace_server is None
     config.write_text(json.dumps({"host": "127.0.0.1", "port": 0}), encoding="utf8")
     with make_broker_server("127.0.0.1", 0, team, token="test-broker") as server:
         assert server.workspace_status == "running"

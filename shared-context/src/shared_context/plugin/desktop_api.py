@@ -1,0 +1,1730 @@
+"""Loopback-only Desktop Workbench Control API mounted on LocalSidecar HTTP server.
+
+Strictly respects package boundaries: NEVER imports ``shared_context.central``.
+All team queries go through ``LocalSidecar``'s authenticated ``HttpTeamBrokerClient``,
+and host-only Broker controls run via the registered ``broker-host.json`` runtime.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import hashlib
+from http import HTTPStatus
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import threading
+import time
+from typing import Any, TYPE_CHECKING
+from urllib.parse import parse_qs, quote, urlsplit
+
+from ..contracts.change_bundle import is_change_bundle_media
+from ..contracts.config import broker_url
+from ..contracts.llm_transport import codex_cli_status
+from ..contracts.llm_usage import usage_summary
+from ..contracts.utils import now_iso, to_plain
+from ..installer import (
+    CODEMAKER_HOOK_FILENAME,
+    CODEMAKER_HOOK_MARKER,
+    SHARED_CONTEXT_MCP_BEGIN,
+    SHARED_CONTEXT_MCP_NAME,
+    antigravity_mcp_config_path,
+    claude_code_hooks_config_path,
+    codemaker_mcp_config_path,
+    codex_hooks_config_path,
+    codex_mcp_config_path,
+    cursor_hooks_config_path,
+    cursor_mcp_config_path,
+    install_antigravity_mcp,
+    install_claude_code_hooks,
+    install_claude_code_mcp,
+    install_codemaker_mcp,
+    install_codex_hooks,
+    install_codex_mcp_config,
+    install_cursor_hooks,
+    install_cursor_mcp,
+    is_antigravity_hook_entry,
+    is_antigravity_mcp_entry,
+    is_codemaker_mcp_entry,
+    is_shared_context_hook_command,
+    read_json,
+    uninstall_antigravity_hooks,
+    uninstall_antigravity_mcp,
+    uninstall_claude_code_hooks,
+    uninstall_claude_code_mcp,
+    uninstall_codemaker_mcp,
+    uninstall_codex_hooks,
+    uninstall_codex_mcp_config,
+    uninstall_cursor_hooks,
+    uninstall_cursor_mcp,
+)
+from ..maintenance import cleanup_plan, execute_cleanup
+from ..member_settings import (
+    list_member_models,
+    member_settings_status,
+    probe_cli_inference,
+    save_member_settings,
+)
+from ..version import __version__
+from .agent_launcher import detect_available_agents
+from .central_client import BrokerHttpError, HttpTeamBrokerClient
+from .change_bundle import extract_change_bundle
+from .desktop_projections import (
+    MEDIA_MIME_TYPES,
+    ProjectionUnavailable,
+    build_module_brief,
+    fetch_source_content,
+    list_authorized_projects,
+    parse_design_outline,
+    parse_excel_diff_markdown,
+    project_handoff_content,
+    project_inbox,
+    project_workspace_data,
+)
+
+if TYPE_CHECKING:
+    from .sidecar import LocalSidecar
+
+
+MAX_PREVIEW_TEXT_BYTES = 512 * 1024
+MAX_LOG_TAIL_LINES = 500
+HOST_REGISTRATION_SCHEMA = "shared_context_broker_host.v1"
+SUPPORTED_AGENTS = ("codex", "codemaker", "claude-code", "antigravity", "cursor")
+
+
+class DesktopEventHub:
+    """In-process fan-out hub powering ``GET /desktop/events`` Server-Sent Events."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: set[queue.Queue[dict[str, Any] | None]] = set()
+        self._closed = False
+        self._seq = 0
+
+    def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
+        q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
+        with self._lock:
+            if self._closed:
+                q.put_nowait(None)
+                return q
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any] | None]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def subscriber_count(self) -> int:
+        with self._lock:
+            return len(self._subscribers)
+
+    def publish(self, event_type: str, data: dict[str, Any]) -> int:
+        with self._lock:
+            if self._closed:
+                return 0
+            self._seq += 1
+            envelope = {
+                "id": self._seq,
+                "event": str(event_type or "message"),
+                "data": dict(data),
+                "ts": now_iso(),
+            }
+            targets = list(self._subscribers)
+        delivered = 0
+        for q in targets:
+            try:
+                q.put_nowait(envelope)
+                delivered += 1
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(envelope)
+                    delivered += 1
+                except queue.Empty:
+                    pass
+        return delivered
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            targets = list(self._subscribers)
+            self._subscribers.clear()
+        for q in targets:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(None)
+                except queue.Empty:
+                    pass
+
+
+def _manager_root() -> Path:
+    configured = os.environ.get("QZ_MCP_HOME", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    local = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share"))
+    return local / "QZ" / "Mcp"
+
+
+def _agent_home() -> Path:
+    configured = os.environ.get("SHARED_CONTEXT_AGENT_HOME", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return Path.home()
+
+
+def _read_broker_host_registration() -> dict[str, Any] | None:
+    reg_path = _manager_root() / "broker-host.json"
+    if not reg_path.is_file():
+        return None
+    try:
+        data = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != HOST_REGISTRATION_SCHEMA:
+        return None
+    home = Path(str(data.get("home") or "")).expanduser()
+    team_home = Path(str(data.get("team_home") or "")).expanduser()
+    python_exe = Path(str(data.get("python") or "")).expanduser()
+    source_root = Path(str(data.get("source_root") or "")).expanduser()
+    if not home.is_dir() or not team_home.is_dir() or not python_exe.is_file() or not source_root.is_dir():
+        return None
+    central_url = ""
+    port = 8766
+    try:
+        cfg = json.loads((home / "config.json").read_text(encoding="utf-8-sig"))
+        central_url = str((cfg.get("central") or {}).get("url") or "").strip()
+        parsed = urlsplit(central_url)
+        if parsed.port:
+            port = int(parsed.port)
+    except (OSError, ValueError):
+        pass
+    return {
+        "registration_path": str(reg_path),
+        "python": str(python_exe),
+        "source_root": str(source_root),
+        "home": str(home),
+        "team_home": str(team_home),
+        "bind_host": str(data.get("bind_host") or "0.0.0.0"),
+        "central_url": central_url,
+        "port": port,
+    }
+
+
+def _tail_file_lines(path: Path, max_lines: int = 120) -> list[str]:
+    count = max(1, min(int(max_lines or 120), MAX_LOG_TAIL_LINES))
+    if not path.is_file():
+        return []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            return [line.rstrip("\r\n") for line in deque(fh, maxlen=count)]
+    except OSError:
+        return []
+
+
+def _has_nested_shared_hook(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        data = read_json(path, {})
+    except (OSError, ValueError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    for items in hooks.values():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            nested = item.get("hooks")
+            if isinstance(nested, list):
+                if any(isinstance(h, dict) and is_shared_context_hook_command(h.get("command")) for h in nested):
+                    return True
+            elif is_shared_context_hook_command(item.get("command")):
+                return True
+    return False
+
+
+def _has_flat_shared_hook(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        data = read_json(path, {})
+    except (OSError, ValueError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    for items in hooks.values():
+        if isinstance(items, list) and any(
+            isinstance(item, dict) and is_shared_context_hook_command(item.get("command"))
+            for item in items
+        ):
+            return True
+    return False
+
+
+class DesktopControlApi:
+    """Controller implementing ``/desktop/*`` routes on the local Sidecar HTTP server."""
+
+    def __init__(self, sidecar: LocalSidecar):
+        self.sidecar = sidecar
+        self.paths = sidecar.paths
+        self.events = DesktopEventHub()
+        self._ref_lock = threading.Lock()
+        self._references: dict[tuple[str, str], tuple[str, Any, Any]] = {}
+
+    # ------------------------------------------------------------------
+    # Route Dispatch
+    # ------------------------------------------------------------------
+    def handle_get(self, raw_path: str) -> dict[str, Any]:
+        parsed = urlsplit(raw_path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = parse_qs(parsed.query, max_num_fields=16)
+
+        def q(name: str, default: str = "") -> str:
+            values = qs.get(name)
+            return str(values[0]) if values else default
+
+        if path == "/desktop/bootstrap":
+            return self.bootstrap()
+        if path == "/desktop/agents":
+            return {"status": "ok", "agents": self.inspect_agents()}
+        if path == "/desktop/policies":
+            return self.get_policies()
+        if path == "/desktop/llm-settings":
+            return self.get_llm_settings()
+        if path == "/desktop/workspaces":
+            return self.get_workspaces()
+        if path == "/desktop/notifications":
+            include_all = q("all", "0") in {"1", "true", "yes"}
+            return self.get_notifications(include_all=include_all)
+        if path == "/desktop/logs":
+            target = q("target", "sidecar").strip().lower()
+            try:
+                lines = int(q("lines", "120") or 120)
+            except ValueError:
+                lines = 120
+            return self.get_logs(target=target, lines=lines)
+        if path == "/desktop/host/status":
+            include_endpoints = q("endpoints", "0") in {"1", "true", "yes"}
+            return self.host_status(include_endpoints=include_endpoints)
+        if path == "/desktop/team/projects":
+            return self.team_projects()
+        if path == "/desktop/team/workspace":
+            return self.team_workspace(project_id=q("project"), query=q("q")[:160])
+        if path == "/desktop/team/source":
+            return self.team_source(project_id=q("project"), item_id=q("id"))
+        if path == "/desktop/team/inbox":
+            return self.team_inbox()
+        if path == "/desktop/team/handoff/detail":
+            return self.team_handoff_detail(handoff_id=q("handoff_id"))
+        if path == "/desktop/team/handoff/bundle-preview":
+            return self.team_handoff_bundle_preview(handoff_id=q("handoff_id"))
+        if path == "/desktop/team/changes":
+            return self.team_changes(
+                project_id=q("project"),
+                all_repos=q("all_repos", "0") in {"1", "true", "yes"},
+                user_filter=q("user")[:32],
+                repo_filter=q("repo")[:128],
+                include_stale=q("include_stale", "1") not in {"0", "false", "no"},
+            )
+        if path == "/desktop/team/brief":
+            return self.team_brief(project_id=q("project"), module=q("module")[:120])
+        if path == "/desktop/team/diagnostics":
+            return self.team_diagnostics()
+        return {"status": "not_found", "path": path}
+
+    def handle_post(self, raw_path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        path = urlsplit(raw_path).path.rstrip("/") or "/"
+        body = payload if isinstance(payload, dict) else {}
+
+        if path == "/desktop/onboarding":
+            return self.onboarding(body)
+        if path == "/desktop/profile":
+            return self.update_profile(body)
+        if path == "/desktop/agents":
+            return self.manage_agents(body)
+        if path == "/desktop/policies":
+            return self.update_policies(body)
+        if path == "/desktop/llm-settings":
+            return self.manage_llm_settings(body)
+        if path == "/desktop/workspaces":
+            return self.manage_workspaces(body)
+        if path == "/desktop/notifications/action":
+            return self.notification_action(body)
+        if path == "/desktop/cleanup":
+            return self.local_cleanup(body)
+        if path == "/desktop/host/action":
+            return self.host_action(body)
+        if path == "/desktop/team/inbox/status":
+            return self.team_inbox_status(body)
+        if path == "/desktop/team/inbox/reply":
+            return self.team_inbox_reply(body)
+        if path == "/desktop/team/inbox/launch-cli":
+            return self.team_inbox_launch_cli(body)
+        if path == "/desktop/team/changes/mutate":
+            return self.team_changes_mutate(body)
+        if path == "/desktop/team/conflicts/check":
+            return self.sidecar.check_conflicts(
+                workspace_path=str(body.get("workspace_path") or "."),
+                target_files=body.get("target_files"),
+                include_related_repos=bool(body.get("include_related_repos", True)),
+                include_stale=bool(body.get("include_stale", False)),
+                sync_first=bool(body.get("sync_first", True)),
+            )
+        if path == "/desktop/team/conflicts/review":
+            return self.sidecar.review_conflicts(
+                workspace_path=str(body.get("workspace_path") or "."),
+                target_files=body.get("target_files"),
+                peers=body.get("peers"),
+                exchange_mode=str(body.get("exchange_mode") or "auto"),
+                goal=str(body.get("goal") or ""),
+                wait_seconds=float(body.get("wait_seconds", 30.0) or 30.0),
+                include_related_repos=bool(body.get("include_related_repos", True)),
+                include_stale=bool(body.get("include_stale", False)),
+                force_fanout=bool(body.get("force_fanout", False)),
+                trigger_source="desktop_workbench",
+            )
+        if path == "/desktop/team/conflicts/status":
+            return self.sidecar.get_conflict_review_status(
+                str(body.get("review_id") or ""),
+                consume_payloads=bool(body.get("consume_payloads", True)),
+            )
+        if path == "/desktop/team/conflicts/respond":
+            return self.sidecar.respond_conflict_review(
+                review_id=str(body.get("review_id") or ""),
+                response_mode=str(body.get("response_mode") or "patch"),
+                repo_key=str(body.get("repo_key") or ""),
+                workspace_id=str(body.get("workspace_id") or ""),
+                files=list(body.get("files") or []),
+                requester_user_id=str(body.get("requester_user_id") or ""),
+                requester_display_name=str(body.get("requester_display_name") or ""),
+                goal=str(body.get("goal") or ""),
+                note=str(body.get("note") or ""),
+                summary_text=str(body.get("summary_text") or ""),
+                remember_grant=bool(body.get("remember_grant", False)),
+                agent=str(body.get("agent") or "codex"),
+                dry_run=bool(body.get("dry_run", False)),
+            )
+        if path == "/desktop/team/feedback":
+            return self.team_feedback(body)
+        if path == "/desktop/team/design/action":
+            return self.team_design_action(body)
+        if path == "/desktop/team/methods/action":
+            return self.team_methods_action(body)
+        return {"status": "not_found", "path": path}
+
+    # ------------------------------------------------------------------
+    # Streamed GET routes (SSE + Verified Media Streaming)
+    # ------------------------------------------------------------------
+    def stream_events(self, handler: Any, _payload: dict[str, Any]) -> None:
+        sub = self.events.subscribe()
+        try:
+            handler.send_response(HTTPStatus.OK.value)
+            handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            handler.send_header("Cache-Control", "no-cache")
+            handler.send_header("Connection", "keep-alive")
+            handler.send_header("X-Accel-Buffering", "no")
+            handler.end_headers()
+
+            pending = self.sidecar.collaboration.store.list_notifications(pending_only=True)
+            hello = json.dumps(
+                {
+                    "status": "connected",
+                    "unread_notifications": len(pending),
+                    "ts": now_iso(),
+                },
+                ensure_ascii=False,
+            )
+            handler.wfile.write(f"event: connected\ndata: {hello}\n\n".encode("utf-8"))
+            handler.wfile.flush()
+
+            while True:
+                try:
+                    msg = sub.get(timeout=15.0)
+                except queue.Empty:
+                    handler.wfile.write(b": heartbeat\n\n")
+                    handler.wfile.flush()
+                    continue
+                if msg is None:
+                    break
+                encoded = json.dumps(to_plain(msg["data"]), ensure_ascii=False)
+                chunk = (
+                    f"id: {msg['id']}\n"
+                    f"event: {msg['event']}\n"
+                    f"data: {encoded}\n\n"
+                ).encode("utf-8")
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            handler.close_connection = True
+        finally:
+            self.events.unsubscribe(sub)
+
+    def stream_handoff_media(self, handler: Any, _payload: dict[str, Any]) -> None:
+        qs = parse_qs(urlsplit(handler.path).query, max_num_fields=8)
+        handoff_id = str((qs.get("handoff_id") or [""])[0]).strip()
+        media_id = str((qs.get("media_id") or [""])[0]).strip()
+        if not handoff_id or not media_id:
+            handler._send({"status": "invalid_request", "reason": "handoff_id_and_media_id_required"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            call = self._broker_caller()
+            entry = call("/work-intents/read", {"handoff_id": handoff_id})
+        except Exception as exc:
+            handler._send({"status": "unavailable", "error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        intent = entry.get("intent") if isinstance(entry, dict) else None
+        if entry.get("status") != "ok" or not isinstance(intent, dict):
+            handler._send({"status": "not_found", "reason": "handoff_not_found"}, HTTPStatus.NOT_FOUND)
+            return
+        attachment = next(
+            (row for row in (intent.get("media") or []) if isinstance(row, dict) and row.get("media_id") == media_id),
+            None,
+        )
+        if not attachment:
+            handler._send({"status": "not_found", "reason": "media_not_found"}, HTTPStatus.NOT_FOUND)
+            return
+        file_name = str(attachment.get("file_name") or "")
+        mime = MEDIA_MIME_TYPES.get(Path(file_name).suffix.lower())
+        size = int(attachment.get("size_bytes") or 0)
+        if not mime or not 0 < size <= 256 * 1024 * 1024:
+            handler._send({"status": "invalid_request", "reason": "unsupported_media_type_or_size"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        cache_root = self.paths.cache / "desktop-media"
+        suffix = Path(file_name).suffix.casefold()
+        cached_path = cache_root / f"{media_id}{suffix}"
+        if not (cached_path.is_file() and cached_path.stat().st_size == size):
+            cache_root.mkdir(parents=True, exist_ok=True)
+            team = self._require_http_team()
+            dl = team.download_work_handoff_media(handoff_id, attachment, cache_root)
+            if dl.get("status") != "ok" or not dl.get("local_path"):
+                handler._send({"status": "unavailable", "reason": "media_download_failed"}, HTTPStatus.BAD_GATEWAY)
+                return
+            cached_path = Path(str(dl["local_path"]))
+
+        actual_size = cached_path.stat().st_size
+        first, last = 0, actual_size - 1
+        partial = handler.headers.get("Range", "") if mime.startswith("video/") else ""
+        if partial:
+            match = re.fullmatch(r"bytes=(\d{0,16})-(\d{0,16})", partial)
+            start, end = match.groups() if match else ("", "")
+            first = int(start) if start else max(0, actual_size - int(end or 0))
+            last = min(actual_size - 1, int(end)) if start and end else actual_size - 1
+            if first > last or first >= actual_size:
+                handler.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE.value)
+                handler.send_header("Content-Range", f"bytes */{actual_size}")
+                handler.end_headers()
+                return
+        try:
+            with cached_path.open("rb") as fh:
+                fh.seek(first)
+                handler.send_response(HTTPStatus.PARTIAL_CONTENT.value if partial else HTTPStatus.OK.value)
+                if mime.startswith("video/"):
+                    handler.send_header("Accept-Ranges", "bytes")
+                if partial:
+                    handler.send_header("Content-Range", f"bytes {first}-{last}/{actual_size}")
+                handler.send_header("Content-Type", mime)
+                handler.send_header("Content-Length", str(last - first + 1))
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("X-Content-Type-Options", "nosniff")
+                handler.end_headers()
+                remaining = last - first + 1
+                while remaining > 0:
+                    chunk = fh.read(min(remaining, 256 * 1024))
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    remaining -= len(chunk)
+                handler.wfile.flush()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            handler.close_connection = True
+
+    # ------------------------------------------------------------------
+    # Local Control Implementations
+    # ------------------------------------------------------------------
+    def _central_health_summary(self) -> dict[str, Any]:
+        url = broker_url(self.sidecar.runtime_config)
+        if not url:
+            return {"configured": False, "url": "", "reachable": False, "status": "not_configured"}
+        team = self.sidecar.team
+        if not isinstance(team, HttpTeamBrokerClient):
+            return {"configured": True, "url": url, "reachable": False, "status": "disabled"}
+        health = team.health(timeout=1.2)
+        reachable = health.get("status") in {"ok", "partial"}
+        return {
+            "configured": True,
+            "url": url,
+            "reachable": reachable,
+            "status": str(health.get("status") or "unknown"),
+            "version": str(health.get("package_version") or ""),
+            "reason": str(health.get("reason") or ""),
+        }
+
+    def bootstrap(self) -> dict[str, Any]:
+        identity = self.sidecar.state.get_identity()
+        device = self.sidecar.state.get_device()
+        policies = self.sidecar.state.get_policies()
+        host_reg = _read_broker_host_registration()
+        pending = self.sidecar.collaboration.store.list_notifications(pending_only=True)
+        workspaces = [to_plain(w) for w in self.sidecar.state.list_workspaces()]
+        return {
+            "status": "ok",
+            "version": __version__,
+            "ctx_home": str(self.paths.root),
+            "team_home": str(self.paths.team_root),
+            "sidecar_port": int(getattr(self.sidecar, "_bound_local_port", 0) or 0),
+            "identity": (
+                {
+                    "exists": True,
+                    "user_id": identity.user_id,
+                    "display_name": identity.display_name,
+                    "job_title": identity.job_title,
+                    "team_id": identity.team_id,
+                    "local_device_id": identity.local_device_id,
+                }
+                if identity is not None
+                else {"exists": False, "user_id": "", "display_name": "", "job_title": "", "team_id": "", "local_device_id": ""}
+            ),
+            "device": to_plain(device) if device is not None else None,
+            "central": self._central_health_summary(),
+            "is_broker_host": host_reg is not None,
+            "broker_host": (
+                {
+                    "is_host": True,
+                    "central_url": host_reg["central_url"],
+                    "bind_host": host_reg["bind_host"],
+                    "port": host_reg["port"],
+                    "home": host_reg["home"],
+                    "team_home": host_reg["team_home"],
+                }
+                if host_reg is not None
+                else {"is_host": False}
+            ),
+            "policies": to_plain(policies),
+            "llm_settings": member_settings_status(self.paths.root),
+            "codex_cli": codex_cli_status(),
+            "agents": self.inspect_agents(),
+            "workspaces": workspaces,
+            "unread_notifications": len(pending),
+            "local_llm_usage": usage_summary(self.paths.root, include_plugin=True, days=1),
+        }
+
+    def onboarding(self, body: dict[str, Any]) -> dict[str, Any]:
+        user_id = str(body.get("user_id") or "").strip()
+        display_name = str(body.get("display_name") or "").strip()
+        job_title = str(body.get("job_title") or "").strip()
+        team_id = str(body.get("team_id") or "").strip()
+        confirm_shared = bool(body.get("confirm_shared_user_id", False))
+        selected_agents = body.get("agents")
+        workspace_path = str(body.get("workspace_path") or "").strip()
+
+        existing = self.sidecar.state.get_identity()
+        if existing is not None and not user_id:
+            user_id = existing.user_id
+
+        identity_result = self.sidecar.setup_identity(
+            user_id=user_id,
+            display_name=display_name,
+            team_id=team_id,
+            job_title=job_title,
+            confirm_shared_user_id=confirm_shared,
+        )
+        if identity_result.get("status") not in {"ready", "partial"}:
+            return identity_result
+
+        # Best-effort sync of display_name / job_title to Broker member profile.
+        if (display_name or job_title) and isinstance(self.sidecar.team, HttpTeamBrokerClient):
+            try:
+                self.sidecar.refresh_identity_binding()
+                profile_args: dict[str, str] = {}
+                if display_name:
+                    profile_args["display_name"] = display_name
+                if job_title:
+                    profile_args["job_title"] = job_title
+                self.sidecar.team.register_member_profile(**profile_args)
+            except Exception:
+                pass
+
+        agent_results: list[dict[str, Any]] = []
+        if isinstance(selected_agents, list):
+            for raw_target in selected_agents:
+                target = str(raw_target or "").strip().lower()
+                if target in SUPPORTED_AGENTS:
+                    agent_results.append(
+                        self.manage_agents(
+                            {
+                                "target": target,
+                                "action": "install",
+                                "workspace_path": workspace_path,
+                            }
+                        )
+                    )
+
+        workspace_result: dict[str, Any] | None = None
+        if workspace_path:
+            workspace_result = self.sidecar.setup_workspace(
+                workspace_path=workspace_path,
+                confirmed_by_user=True,
+                opened_by_agent="desktop_workbench",
+            )
+
+        self.events.publish("state_changed", {"scope": "onboarding"})
+        return {
+            "status": "ok",
+            "identity_result": identity_result,
+            "agent_results": agent_results,
+            "workspace_result": workspace_result,
+            "bootstrap": self.bootstrap(),
+        }
+
+    def update_profile(self, body: dict[str, Any]) -> dict[str, Any]:
+        identity = self.sidecar.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "reason": "local_identity_missing"}
+        display_name = str(body.get("display_name") or "").strip()
+        job_title = str(body.get("job_title") or "").strip()
+        updated = self.sidecar.state.register_identity(
+            identity.user_id,
+            display_name=display_name or identity.display_name,
+            team_id=identity.team_id,
+            job_title=job_title or identity.job_title,
+        )
+        broker_synced = False
+        if isinstance(self.sidecar.team, HttpTeamBrokerClient):
+            try:
+                self.sidecar.refresh_identity_binding()
+                profile_args: dict[str, str] = {}
+                if updated.display_name:
+                    profile_args["display_name"] = updated.display_name
+                if updated.job_title:
+                    profile_args["job_title"] = updated.job_title
+                if profile_args:
+                    res = self.sidecar.team.register_member_profile(**profile_args)
+                    broker_synced = res.get("status") == "ok"
+            except Exception:
+                broker_synced = False
+        self.events.publish("state_changed", {"scope": "profile"})
+        return {
+            "status": "ok",
+            "identity": to_plain(updated),
+            "broker_synced": broker_synced,
+        }
+
+    def inspect_agents(self) -> list[dict[str, Any]]:
+        home = _agent_home()
+        detected_cli = {
+            str(item.get("agent") or ""): item
+            for item in detect_available_agents()
+            if isinstance(item, dict)
+        }
+        enabled_workspaces = [w for w in self.sidecar.state.list_workspaces() if w.enabled and w.root_path]
+
+        # 1. Codex
+        codex_mcp_path = codex_mcp_config_path(home)
+        codex_hook_path = codex_hooks_config_path(home)
+        codex_mcp_installed = False
+        if codex_mcp_path.is_file():
+            try:
+                text = codex_mcp_path.read_text(encoding="utf-8-sig")
+                codex_mcp_installed = (
+                    SHARED_CONTEXT_MCP_BEGIN in text
+                    or f"[mcp_servers.{SHARED_CONTEXT_MCP_NAME}]" in text
+                    or f'[mcp_servers."{SHARED_CONTEXT_MCP_NAME}"]' in text
+                )
+            except OSError:
+                pass
+        codex_hook_installed = _has_nested_shared_hook(codex_hook_path)
+        codex_cli_info = detected_cli.get("codex") or {}
+
+        # 2. CodeMaker
+        cm_mcp_path = codemaker_mcp_config_path(home)
+        cm_hook_path = cm_mcp_path.with_name(CODEMAKER_HOOK_FILENAME)
+        cm_mcp_installed = False
+        if cm_mcp_path.is_file():
+            try:
+                cm_data = read_json(cm_mcp_path, {})
+                cm_entry = (cm_data.get("mcp") or {}).get(SHARED_CONTEXT_MCP_NAME) if isinstance(cm_data, dict) else None
+                cm_mcp_installed = is_codemaker_mcp_entry(cm_entry)
+            except (OSError, ValueError):
+                pass
+        cm_hook_installed = False
+        if cm_hook_path.is_file():
+            try:
+                cm_hook_installed = CODEMAKER_HOOK_MARKER in cm_hook_path.read_text(encoding="utf-8")
+            except OSError:
+                pass
+        cm_cli_info = detected_cli.get("codemaker") or {}
+        cm_detected = bool(cm_cli_info.get("cli_available")) or (home / ".codemaker").is_dir()
+
+        # 3. Claude Code
+        cc_hook_path = claude_code_hooks_config_path(home)
+        cc_hook_installed = _has_nested_shared_hook(cc_hook_path)
+        cc_mcp_paths: list[str] = []
+        cc_mcp_installed = False
+        for ws in enabled_workspaces:
+            candidate = Path(ws.root_path) / ".mcp.json"
+            if candidate.is_file():
+                try:
+                    data = read_json(candidate, {})
+                    if isinstance(data, dict) and SHARED_CONTEXT_MCP_NAME in (data.get("mcpServers") or {}):
+                        cc_mcp_installed = True
+                        cc_mcp_paths.append(str(candidate))
+                except (OSError, ValueError):
+                    pass
+        cc_cli_info = detected_cli.get("claude-code") or {}
+        cc_detected = bool(cc_cli_info.get("cli_available")) or (home / ".claude").is_dir()
+
+        # 4. Antigravity
+        ag_mcp_path = antigravity_mcp_config_path(home)
+        ag_hook_path = ag_mcp_path.with_name("hooks.json")
+        ag_mcp_installed = False
+        if ag_mcp_path.is_file():
+            try:
+                ag_data = read_json(ag_mcp_path, {})
+                ag_entry = (ag_data.get("mcpServers") or {}).get(SHARED_CONTEXT_MCP_NAME) if isinstance(ag_data, dict) else None
+                ag_mcp_installed = is_antigravity_mcp_entry(ag_entry)
+            except (OSError, ValueError):
+                pass
+        ag_hook_installed = False
+        if ag_hook_path.is_file():
+            try:
+                ag_hooks = read_json(ag_hook_path, {})
+                ag_hook_installed = is_antigravity_hook_entry(
+                    ag_hooks.get(SHARED_CONTEXT_MCP_NAME) if isinstance(ag_hooks, dict) else None
+                )
+            except (OSError, ValueError):
+                pass
+        ag_cli_info = detected_cli.get("antigravity") or {}
+        ag_detected = (
+            bool(ag_cli_info.get("cli_available") or ag_cli_info.get("app_available"))
+            or any(
+                (home / ".gemini" / name).is_dir()
+                for name in ("antigravity", "antigravity-cli", "antigravity-ide")
+            )
+            or ag_mcp_path.is_file()
+        )
+
+        # 5. Cursor
+        cur_mcp_path = cursor_mcp_config_path(home)
+        cur_hook_path = cursor_hooks_config_path(home)
+        cur_mcp_installed = False
+        if cur_mcp_path.is_file():
+            try:
+                cur_data = read_json(cur_mcp_path, {})
+                cur_mcp_installed = isinstance(cur_data, dict) and SHARED_CONTEXT_MCP_NAME in (cur_data.get("mcpServers") or {})
+            except (OSError, ValueError):
+                pass
+        cur_hook_installed = _has_flat_shared_hook(cur_hook_path)
+        cur_detected = (home / ".cursor").is_dir()
+
+        return [
+            {
+                "id": "codex",
+                "name": "Codex",
+                "detected": bool(codex_cli_info.get("cli_available")) or (home / ".codex").is_dir(),
+                "cli_available": bool(codex_cli_info.get("cli_available")),
+                "cli_executable": str(codex_cli_info.get("cli_path") or ""),
+                "mcp_installed": codex_mcp_installed,
+                "hooks_installed": codex_hook_installed,
+                "config_paths": [str(codex_mcp_path), str(codex_hook_path)],
+                "supports_cli_launch": True,
+                "restart_hint": "修改 MCP/Hook 后请重启 Codex 客户端；首次安装 Hook 需在 Codex 内确认 /hooks 信任。",
+            },
+            {
+                "id": "codemaker",
+                "name": "CodeMaker",
+                "detected": cm_detected,
+                "cli_available": bool(cm_cli_info.get("cli_available")),
+                "cli_executable": str(cm_cli_info.get("cli_path") or ""),
+                "mcp_installed": cm_mcp_installed,
+                "hooks_installed": cm_hook_installed,
+                "config_paths": [str(cm_mcp_path), str(cm_hook_path)],
+                "supports_cli_launch": True,
+                "restart_hint": "修改 MCP/插件 Hook 后请重启 CodeMaker 会话或客户端。",
+            },
+            {
+                "id": "claude-code",
+                "name": "Claude Code",
+                "detected": cc_detected,
+                "cli_available": bool(cc_cli_info.get("cli_available")),
+                "cli_executable": str(cc_cli_info.get("cli_path") or ""),
+                "mcp_installed": cc_mcp_installed,
+                "hooks_installed": cc_hook_installed,
+                "config_paths": [*cc_mcp_paths, str(cc_hook_path)],
+                "supports_cli_launch": True,
+                "restart_hint": "MCP 写入工作区 .mcp.json，用户 Hook 写入 ~/.claude/settings.json；修改后请重启 Claude Code。",
+            },
+            {
+                "id": "antigravity",
+                "name": "Antigravity",
+                "detected": ag_detected,
+                "cli_available": bool(ag_cli_info.get("cli_available")),
+                "cli_executable": str(ag_cli_info.get("cli_path") or ag_cli_info.get("app_path") or ""),
+                "mcp_installed": ag_mcp_installed,
+                "hooks_installed": ag_hook_installed,
+                "config_paths": [str(ag_mcp_path), str(ag_hook_path)],
+                "supports_cli_launch": bool(ag_cli_info.get("cli_available")),
+                "restart_hint": "修改 MCP/Hook 后请重启 Antigravity 生效。",
+            },
+            {
+                "id": "cursor",
+                "name": "Cursor",
+                "detected": cur_detected,
+                "cli_available": False,
+                "cli_executable": "",
+                "mcp_installed": cur_mcp_installed,
+                "hooks_installed": cur_hook_installed,
+                "config_paths": [str(cur_mcp_path), str(cur_hook_path)],
+                "supports_cli_launch": False,
+                "restart_hint": "修改 MCP/Hook 后请重新加载 Cursor 窗口。",
+            },
+        ]
+
+    def manage_agents(self, body: dict[str, Any]) -> dict[str, Any]:
+        target = str(body.get("target") or "").strip().lower()
+        action = str(body.get("action") or "install").strip().lower()
+        workspace_path = str(body.get("workspace_path") or "").strip()
+        if action not in {"install", "uninstall", "repair"}:
+            return {"status": "invalid_request", "reason": "agent_action_invalid"}
+        targets = list(SUPPORTED_AGENTS) if target == "all" else [target]
+        if any(t not in SUPPORTED_AGENTS for t in targets):
+            return {"status": "invalid_request", "reason": "agent_target_invalid"}
+
+        home = _agent_home()
+        shared_home = self.paths.root
+        team_home = self.paths.team_root
+        enabled_workspaces = [
+            Path(w.root_path)
+            for w in self.sidecar.state.list_workspaces()
+            if w.enabled and w.root_path and Path(w.root_path).is_dir()
+        ]
+        if workspace_path and Path(workspace_path).is_dir():
+            ws_p = Path(workspace_path).resolve()
+            if ws_p not in enabled_workspaces:
+                enabled_workspaces.insert(0, ws_p)
+
+        results: list[dict[str, Any]] = []
+        for item in targets:
+            if action in {"install", "repair"}:
+                if item == "codex":
+                    results.append(install_codex_mcp_config(agent_home=home, shared_home=shared_home, team_home=team_home))
+                    results.append(install_codex_hooks(agent_home=home, shared_home=shared_home))
+                elif item == "codemaker":
+                    results.append(install_codemaker_mcp(agent_home=home, shared_home=shared_home, team_home=team_home))
+                elif item == "claude-code":
+                    results.append(install_claude_code_hooks(agent_home=home, shared_home=shared_home))
+                    for ws_dir in enabled_workspaces:
+                        results.append(install_claude_code_mcp(ws_dir, shared_home=shared_home, team_home=team_home))
+                elif item == "antigravity":
+                    results.append(install_antigravity_mcp(agent_home=home, shared_home=shared_home, team_home=team_home))
+                elif item == "cursor":
+                    results.append(install_cursor_mcp(agent_home=home, shared_home=shared_home, team_home=team_home))
+                    results.append(install_cursor_hooks(agent_home=home, shared_home=shared_home))
+            else:
+                if item == "codex":
+                    results.append(uninstall_codex_mcp_config(agent_home=home))
+                    results.append(uninstall_codex_hooks(agent_home=home))
+                elif item == "codemaker":
+                    results.append(uninstall_codemaker_mcp(agent_home=home))
+                elif item == "claude-code":
+                    results.append(uninstall_claude_code_hooks(agent_home=home))
+                    for ws_dir in enabled_workspaces:
+                        results.append(uninstall_claude_code_mcp(ws_dir))
+                elif item == "antigravity":
+                    results.append(uninstall_antigravity_mcp(agent_home=home))
+                    results.append(uninstall_antigravity_hooks(agent_home=home))
+                elif item == "cursor":
+                    results.append(uninstall_cursor_mcp(agent_home=home))
+                    results.append(uninstall_cursor_hooks(agent_home=home))
+
+        all_ok = all(r.get("status") == "ok" for r in results)
+        self.events.publish("state_changed", {"scope": "agents", "target": target, "action": action})
+        return {
+            "status": "ok" if all_ok else "partial",
+            "target": target,
+            "action": action,
+            "results": results,
+            "agents": self.inspect_agents(),
+        }
+
+    def get_policies(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "policies": to_plain(self.sidecar.state.get_policies()),
+        }
+
+    def update_policies(self, body: dict[str, Any]) -> dict[str, Any]:
+        allowed_keys = {
+            "preset",
+            "route_enabled",
+            "hook_observation_enabled",
+            "upload_enabled",
+            "share_enabled",
+            "workspace_index_enabled",
+            "artifact_index_enabled",
+            "owner_read_through_enabled",
+            "team_broker_enabled",
+            "snapshot_fallback_enabled",
+            "distill_enabled",
+            "remote_agent_interaction_enabled",
+            "collaboration_cli_permission_mode",
+            "allowed_personal_asset_roots",
+            "append_personal_asset_roots",
+            "remove_personal_asset_roots",
+            "blocked_patterns",
+            "allowed_text_extensions",
+            "max_read_bytes",
+            "dry_run",
+        }
+        kwargs = {k: body[k] for k in body if k in allowed_keys}
+        kwargs["confirmed_by_user"] = True
+        result = self.sidecar.set_personal_permissions(**kwargs)
+        if result.get("updated"):
+            self.events.publish("state_changed", {"scope": "policies"})
+        return {
+            **result,
+            "policies": to_plain(self.sidecar.state.get_policies()),
+        }
+
+    def get_llm_settings(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "settings": member_settings_status(self.paths.root),
+            "codex_cli": codex_cli_status(),
+            "local_llm_usage": usage_summary(self.paths.root, include_plugin=True, days=7),
+        }
+
+    def manage_llm_settings(self, body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "set").strip().lower()
+        settings = body.get("settings") if isinstance(body.get("settings"), dict) else {}
+        if action == "check_cli":
+            return {"status": "ok", "codex_cli": codex_cli_status()}
+        if action == "models":
+            return list_member_models(self.paths.root, settings)
+        if action == "test_cli":
+            return probe_cli_inference(settings)
+        if action == "test_api":
+            return list_member_models(self.paths.root, settings)
+        if action == "clear_key":
+            res = save_member_settings(self.paths.root, {"clear_api_key": True})
+            self.events.publish("state_changed", {"scope": "llm_settings"})
+            return res
+        if action == "set":
+            res = save_member_settings(self.paths.root, settings)
+            if res.get("status") == "ok":
+                self.events.publish("state_changed", {"scope": "llm_settings"})
+            return res
+        return {"status": "invalid_request", "reason": "llm_settings_action_invalid"}
+
+    def get_workspaces(self) -> dict[str, Any]:
+        workspaces = [to_plain(w) for w in self.sidecar.state.list_workspaces()]
+        try:
+            conflict_repos = self.sidecar.list_conflict_repos()
+        except Exception as exc:
+            conflict_repos = {"status": "error", "reason": str(exc), "repos": [], "scan_roots": []}
+        return {
+            "status": "ok",
+            "workspaces": workspaces,
+            "conflict_repos": conflict_repos,
+        }
+
+    def manage_workspaces(self, body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "").strip().lower()
+        if action == "enable":
+            ws_path = str(body.get("workspace_path") or "").strip()
+            if not ws_path:
+                return {"status": "invalid_request", "reason": "workspace_path_required"}
+            res = self.sidecar.setup_workspace(
+                workspace_path=ws_path,
+                display_name=str(body.get("display_name") or "").strip(),
+                opened_by_agent="desktop_workbench",
+                confirmed_by_user=True,
+                force=bool(body.get("force", False)),
+            )
+            self.events.publish("state_changed", {"scope": "workspaces"})
+            return {**res, "workspaces": [to_plain(w) for w in self.sidecar.state.list_workspaces()]}
+        if action == "disable":
+            ws_id = str(body.get("workspace_id") or "").strip()
+            ws_path = str(body.get("workspace_path") or "").strip()
+            record = self.sidecar.state.find_workspace(
+                workspace_id=ws_id or None,
+                workspace_path=Path(ws_path) if ws_path else None,
+                exact=True,
+            )
+            if record is None:
+                return {"status": "not_found", "reason": "workspace_not_found"}
+            updated = self.sidecar.state.mark_workspace_decision(
+                Path(record.root_path),
+                decision="disabled",
+                workspace_id=record.workspace_id,
+                display_name=record.display_name,
+            )
+            self.events.publish("state_changed", {"scope": "workspaces"})
+            return {
+                "status": "ok",
+                "workspace": to_plain(updated),
+                "workspaces": [to_plain(w) for w in self.sidecar.state.list_workspaces()],
+            }
+        if action == "add_conflict_root":
+            root_path = str(body.get("root_path") or "").strip()
+            if not root_path:
+                return {"status": "invalid_request", "reason": "root_path_required"}
+            res = self.sidecar.add_conflict_scan_root(root_path)
+            self.events.publish("state_changed", {"scope": "workspaces"})
+            return res
+        if action == "remove_conflict_root":
+            root_path = str(body.get("root_path") or "").strip()
+            if not root_path:
+                return {"status": "invalid_request", "reason": "root_path_required"}
+            res = self.sidecar.remove_conflict_scan_root(root_path)
+            self.events.publish("state_changed", {"scope": "workspaces"})
+            return res
+        if action == "sync_now":
+            ws_path = str(body.get("workspace_path") or ".").strip()
+            return self.sidecar.run_context_triggers(
+                workspace_path=ws_path,
+                trigger_name="explicit_refresh",
+                force=True,
+                all_workspaces=bool(body.get("all_workspaces", False)),
+            )
+        return {"status": "invalid_request", "reason": "workspace_action_invalid"}
+
+    def get_notifications(self, *, include_all: bool = False) -> dict[str, Any]:
+        base = self.sidecar.pending_collaboration_notifications()
+        if include_all:
+            base["all_items"] = self.sidecar.collaboration.store.list_notifications(pending_only=False)
+        return base
+
+    def notification_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        result = self.sidecar.handle_collaboration_popup_action(body)
+        self.events.publish("state_changed", {"scope": "notifications", "action": str(body.get("action") or "")})
+        return result
+
+    def local_cleanup(self, body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "preview").strip().lower()
+        if action == "preview":
+            return cleanup_plan(self.paths, "local")
+        if action == "apply":
+            return execute_cleanup(
+                self.paths,
+                "local",
+                expected_digest=str(body.get("plan_digest") or ""),
+                confirmed=body.get("confirmed") is True,
+            )
+        return {"status": "invalid_request", "reason": "cleanup_action_invalid"}
+
+    def get_logs(self, *, target: str = "sidecar", lines: int = 120) -> dict[str, Any]:
+        if target == "broker":
+            host_reg = _read_broker_host_registration()
+            if host_reg is None:
+                return {"status": "forbidden", "reason": "not_broker_host"}
+            log_path = Path(host_reg["home"]) / "logs" / "services" / "broker.log"
+        elif target == "sidecar":
+            log_path = self.paths.logs / "services" / "sidecar.log"
+        else:
+            return {"status": "invalid_request", "reason": "log_target_invalid"}
+        return {
+            "status": "ok",
+            "target": target,
+            "log_path": str(log_path),
+            "exists": log_path.is_file(),
+            "lines": _tail_file_lines(log_path, lines),
+        }
+
+    # ------------------------------------------------------------------
+    # Host-only Broker Control (runs registered python subprocess; zero central import)
+    # ------------------------------------------------------------------
+    def _run_host_cli(
+        self,
+        host_reg: dict[str, Any],
+        action: str,
+        *,
+        extra_args: list[str] | None = None,
+        stdin_payload: dict[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> dict[str, Any]:
+        env = os.environ.copy()
+        src_path = str(Path(host_reg["source_root"]) / "src")
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_path}{os.pathsep}{existing_pp}" if existing_pp else src_path
+        cmd = [
+            host_reg["python"],
+            "-m",
+            "shared_context.broker_host",
+            action,
+            "--registration",
+            host_reg["registration_path"],
+            *(extra_args or []),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=host_reg["source_root"],
+                input=json.dumps(stdin_payload, ensure_ascii=False) if stdin_payload is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            return {"status": "failed", "reason": "broker_host_timeout"}
+        except OSError as exc:
+            return {"status": "failed", "reason": f"broker_host_spawn_error:{exc}"}
+        raw_out = (proc.stdout or "").strip()
+        for line in reversed(raw_out.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except ValueError:
+                    pass
+        return {
+            "status": "failed",
+            "reason": "broker_host_invalid_output",
+            "returncode": proc.returncode,
+            "stderr": (proc.stderr or "")[:600],
+        }
+
+    def host_status(self, *, include_endpoints: bool = False) -> dict[str, Any]:
+        host_reg = _read_broker_host_registration()
+        if host_reg is None:
+            return {"status": "ok", "is_host": False}
+        result = self._run_host_cli(host_reg, "status", timeout=10.0)
+        response: dict[str, Any] = {
+            "status": "ok",
+            "is_host": True,
+            "broker": result,
+            "registration": {
+                "central_url": host_reg["central_url"],
+                "bind_host": host_reg["bind_host"],
+                "port": host_reg["port"],
+                "home": host_reg["home"],
+                "team_home": host_reg["team_home"],
+            },
+        }
+        if include_endpoints:
+            response["endpoints"] = self._run_host_cli(host_reg, "list-endpoints", timeout=10.0)
+        return response
+
+    def host_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        host_reg = _read_broker_host_registration()
+        if host_reg is None:
+            return {"status": "forbidden", "reason": "not_broker_host"}
+        action = str(body.get("action") or "").strip().lower()
+        if action == "restart":
+            stopped = self._run_host_cli(host_reg, "stop", timeout=20.0)
+            started = self._run_host_cli(host_reg, "start", timeout=25.0)
+            self.events.publish("state_changed", {"scope": "host_broker", "action": "restart"})
+            return {"status": started.get("status", "failed"), "stop": stopped, "start": started}
+        if action in {"status", "start", "stop", "list-endpoints", "cleanup-preview"}:
+            res = self._run_host_cli(host_reg, action, timeout=25.0)
+            if action in {"start", "stop"}:
+                self.events.publish("state_changed", {"scope": "host_broker", "action": action})
+            return res
+        if action == "revoke-endpoint":
+            endpoint_id = str(body.get("endpoint_id") or "").strip()
+            reason = str(body.get("reason") or "admin_revoked").strip()
+            if not endpoint_id:
+                return {"status": "invalid_request", "reason": "endpoint_id_required"}
+            res = self._run_host_cli(
+                host_reg,
+                "revoke-endpoint",
+                extra_args=["--endpoint-id", endpoint_id, "--reason", reason],
+                timeout=15.0,
+            )
+            self.events.publish("state_changed", {"scope": "host_endpoints"})
+            return res
+        if action == "cleanup":
+            return self._run_host_cli(
+                host_reg,
+                "cleanup",
+                stdin_payload={
+                    "plan_digest": str(body.get("plan_digest") or ""),
+                    "confirmed": body.get("confirmed") is True,
+                },
+                timeout=30.0,
+            )
+        return {"status": "invalid_request", "reason": "broker_host_action_invalid"}
+
+    # ------------------------------------------------------------------
+    # Team Proxy Helpers (via Sidecar's authenticated HttpTeamBrokerClient)
+    # ------------------------------------------------------------------
+    def _require_http_team(self) -> HttpTeamBrokerClient:
+        identity = self.sidecar.state.get_identity()
+        if identity is None:
+            raise ProjectionUnavailable("请先完成本机成员登记")
+        self.sidecar.refresh_identity_binding()
+        team = self.sidecar.team
+        if not isinstance(team, HttpTeamBrokerClient):
+            raise ProjectionUnavailable("尚未配置中央服地址")
+        if not team.endpoint_id or not team.endpoint_secret:
+            raise ProjectionUnavailable("本机设备凭据未就绪，请先检查身份登记")
+        return team
+
+    def _broker_caller(self) -> Any:
+        team = self._require_http_team()
+
+        def call(route: str, payload: dict[str, Any]) -> dict[str, Any]:
+            try:
+                return team.post_route(route, payload, timeout=12.0)
+            except BrokerHttpError as exc:
+                raise ProjectionUnavailable(exc.reason or f"中央服返回错误 ({exc.status_code})") from exc
+            except Exception as exc:
+                raise ProjectionUnavailable(f"无法连接中央服：{exc}") from exc
+
+        return call
+
+    def _viewer_user_id(self) -> str:
+        identity = self.sidecar.state.get_identity()
+        return identity.user_id if identity is not None else ""
+
+    def _resolve_cached_reference(self, project_id: str, item_id: str) -> tuple[str, Any, Any] | None:
+        with self._ref_lock:
+            return self._references.get((project_id, item_id))
+
+    def _resolve_resource_id(self, project_id: str, item_id: str, explicit_resource_id: str = "") -> str:
+        if explicit_resource_id.strip():
+            return explicit_resource_id.strip()
+        ref = self._resolve_cached_reference(project_id, item_id)
+        if not ref:
+            return ""
+        kind, selector, _ = ref
+        if kind == "method":
+            return str(selector.get("canonical_resource_id") or "")
+        return str(
+            selector.get("resource_id")
+            or selector.get("canonical_view_id")
+            or selector.get("canonical_resource_id")
+            or ""
+        )
+
+    def team_projects(self) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            projects = list_authorized_projects(call)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc), "projects": []}
+        return {
+            "status": "ok",
+            "viewer": self._viewer_user_id(),
+            "projects": [
+                {
+                    "id": pid,
+                    "project_id": str(rec.get("project_id") or ""),
+                    "name": str(rec.get("display_name") or ""),
+                    "governance": str(rec.get("governance_state") or "private"),
+                    "workspace_ids": list(rec.get("workspace_ids") or []),
+                }
+                for pid, rec in projects.items()
+            ],
+        }
+
+    def team_workspace(self, *, project_id: str = "", query: str = "") -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            projects = list_authorized_projects(call)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc), "projects": []}
+        project_list = [
+            {
+                "id": pid,
+                "project_id": str(rec.get("project_id") or ""),
+                "name": str(rec.get("display_name") or ""),
+                "governance": str(rec.get("governance_state") or "private"),
+            }
+            for pid, rec in projects.items()
+        ]
+        if not projects:
+            return {"status": "ok", "viewer": self._viewer_user_id(), "projects": [], "current": None}
+        selected_pid = project_id if project_id in projects else next(iter(projects))
+        data, refs = project_workspace_data(call, projects[selected_pid], self._viewer_user_id(), query)
+        with self._ref_lock:
+            if len(self._references) + len(refs) > 4000:
+                self._references.clear()
+            for identifier, ref in refs.items():
+                self._references[(selected_pid, identifier)] = ref
+        return {
+            "status": "ok",
+            "viewer": self._viewer_user_id(),
+            "projects": project_list,
+            "current": data,
+        }
+
+    def team_source(self, *, project_id: str, item_id: str) -> dict[str, Any]:
+        if not project_id or not item_id:
+            return {"status": "invalid_request", "error": "project_and_id_required"}
+        ref = self._resolve_cached_reference(project_id, item_id)
+        if not ref:
+            return {"status": "stale", "error": "资料版本已变化，请刷新列表后重试"}
+        try:
+            call = self._broker_caller()
+            content = fetch_source_content(call, ref)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+        response: dict[str, Any] = {"status": "ok", "format": "text", "content": content}
+        if ref[0] == "generated":
+            response["outline"] = parse_design_outline(content)
+        return response
+
+    def team_inbox(self) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            projects = list_authorized_projects(call)
+            projected = project_inbox(call, projects)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc), "items": [], "by_project": {}}
+        return {
+            "status": "ok",
+            "viewer": self._viewer_user_id(),
+            **projected,
+        }
+
+    def team_handoff_detail(self, *, handoff_id: str) -> dict[str, Any]:
+        clean_id = str(handoff_id or "").strip()
+        if not clean_id:
+            return {"status": "invalid_request", "error": "handoff_id_required"}
+        try:
+            call = self._broker_caller()
+            entry = call("/work-intents/read", {"handoff_id": clean_id})
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+        if entry.get("status") != "ok" or not isinstance(entry.get("intent"), dict):
+            return {"status": "not_found", "error": "交接记录不可用"}
+        intent = entry["intent"]
+        content = project_handoff_content(
+            intent,
+            lambda item: (
+                f"/desktop/team/handoff/media?handoff_id={quote(clean_id)}"
+                f"&media_id={quote(str(item.get('media_id') or ''))}"
+            ),
+        )
+        thread_id = str(intent.get("thread_id") or clean_id)
+        thread_messages: list[dict[str, Any]] = []
+        try:
+            thread_res = call("/work-intents/thread", {"thread_id": thread_id})
+            if thread_res.get("status") == "ok":
+                thread_messages = list(thread_res.get("replies") or [])
+        except ProjectionUnavailable:
+            pass
+        return {
+            "status": "ok",
+            "handoff_id": clean_id,
+            "workspace_id": str(entry.get("workspace_id") or ""),
+            "sender_user_id": str(entry.get("sender_user_id") or ""),
+            "sender_display_name": str(entry.get("sender_display_name") or ""),
+            "recipient_status": str(entry.get("recipient_status") or "pending"),
+            "recipient_note": str(entry.get("recipient_note") or ""),
+            "created_at": str(entry.get("created_at") or ""),
+            "thread_id": thread_id,
+            "thread_replies": thread_messages,
+            **content,
+        }
+
+    def team_handoff_bundle_preview(self, *, handoff_id: str) -> dict[str, Any]:
+        clean_id = str(handoff_id or "").strip()
+        if not clean_id:
+            return {"status": "invalid_request", "error": "handoff_id_required"}
+        try:
+            team = self._require_http_team()
+            call = self._broker_caller()
+            entry = call("/work-intents/read", {"handoff_id": clean_id})
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+        intent = entry.get("intent") if isinstance(entry, dict) else None
+        if entry.get("status") != "ok" or not isinstance(intent, dict):
+            return {"status": "not_found", "error": "交接记录不可用"}
+
+        bundle_media = next(
+            (m for m in (intent.get("media") or []) if isinstance(m, dict) and is_change_bundle_media(m)),
+            None,
+        )
+        if not bundle_media:
+            return {"status": "not_found", "reason": "no_change_bundle_attached", "error": "该交接单未附带变更包"}
+
+        media_id = str(bundle_media.get("media_id") or "")
+        bundle_root = self.paths.cache / "desktop-bundles" / f"{clean_id}-{media_id[:12]}"
+        zip_dir = bundle_root / "zip"
+        extract_dir = bundle_root / "extracted"
+        zip_path = zip_dir / f"{media_id}.zip"
+        if not (zip_path.is_file() and zip_path.stat().st_size == int(bundle_media.get("size_bytes") or 0)):
+            zip_dir.mkdir(parents=True, exist_ok=True)
+            dl = team.download_work_handoff_media(clean_id, bundle_media, zip_dir)
+            if dl.get("status") != "ok" or not dl.get("local_path"):
+                return {"status": "unavailable", "error": "变更包下载失败", "detail": dl}
+            zip_path = Path(str(dl["local_path"]))
+
+        try:
+            extracted = extract_change_bundle(zip_path, extract_dir)
+        except Exception as exc:
+            return {"status": "error", "reason": f"change_bundle_extract_failed:{exc}", "error": f"变更包解包失败：{exc}"}
+        if extracted.get("status") != "ok":
+            return extracted
+
+        summary_md = ""
+        summary_path = Path(extracted["summary_path"]) if extracted.get("summary_path") else None
+        if summary_path and summary_path.is_file():
+            summary_md = summary_path.read_text(encoding="utf-8", errors="replace")[:MAX_PREVIEW_TEXT_BYTES]
+
+        patches: list[dict[str, Any]] = []
+        for raw_p in extracted.get("patch_files") or []:
+            p = Path(raw_p)
+            rel = p.relative_to(extract_dir).as_posix()
+            raw_bytes = p.read_bytes()
+            truncated = len(raw_bytes) > MAX_PREVIEW_TEXT_BYTES
+            patches.append(
+                {
+                    "path": rel,
+                    "file_name": p.name,
+                    "repo_slug": p.stem,
+                    "size_bytes": len(raw_bytes),
+                    "truncated": truncated,
+                    "content": raw_bytes[:MAX_PREVIEW_TEXT_BYTES].decode("utf-8", errors="replace"),
+                }
+            )
+
+        excel_diffs: list[dict[str, Any]] = []
+        for raw_d in extracted.get("diff_files") or []:
+            p = Path(raw_d)
+            rel = p.relative_to(extract_dir).as_posix()
+            raw_bytes = p.read_bytes()
+            truncated = len(raw_bytes) > MAX_PREVIEW_TEXT_BYTES
+            md_text = raw_bytes[:MAX_PREVIEW_TEXT_BYTES].decode("utf-8", errors="replace")
+            excel_diffs.append(
+                {
+                    "path": rel,
+                    "file_name": p.name,
+                    "size_bytes": len(raw_bytes),
+                    "truncated": truncated,
+                    "markdown": md_text,
+                    "sheets": parse_excel_diff_markdown(md_text),
+                }
+            )
+
+        blobs: list[dict[str, Any]] = []
+        for raw_b in extracted.get("blob_files") or []:
+            p = Path(raw_b)
+            rel = p.relative_to(extract_dir).as_posix()
+            blobs.append(
+                {
+                    "path": rel,
+                    "file_name": p.name,
+                    "local_path": str(p),
+                    "size_bytes": p.stat().st_size if p.is_file() else 0,
+                }
+            )
+
+        return {
+            "status": "ok",
+            "handoff_id": clean_id,
+            "media_id": media_id,
+            "extracted_dir": str(extract_dir),
+            "manifest": extracted.get("manifest") or {},
+            "summary_md": summary_md,
+            "patches": patches,
+            "excel_diffs": excel_diffs,
+            "blobs": blobs,
+        }
+
+    def team_inbox_status(self, body: dict[str, Any]) -> dict[str, Any]:
+        handoff_id = str(body.get("handoff_id") or "").strip()
+        status = str(body.get("status") or "acknowledged").strip().lower()
+        note = str(body.get("note") or "").strip()
+        if not handoff_id or status not in {"pending", "acknowledged", "resolved"}:
+            return {"status": "invalid_request", "error": "无效的收件箱状态请求"}
+        try:
+            call = self._broker_caller()
+            result = call(
+                "/web/inbox/status",
+                {"handoff_id": handoff_id, "status": status, "note": note},
+            )
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+        if status in {"acknowledged", "resolved"}:
+            self.sidecar.collaboration.store.mark_handoff_notifications_handled(handoff_id, status=status)
+        self.events.publish("state_changed", {"scope": "inbox", "handoff_id": handoff_id, "status": status})
+        return result
+
+    def team_inbox_reply(self, body: dict[str, Any]) -> dict[str, Any]:
+        handoff_id = str(body.get("handoff_id") or "").strip()
+        summary = str(body.get("summary") or body.get("text") or "").strip()
+        details = str(body.get("details") or summary).strip()
+        status_hint = str(body.get("status_hint") or "replied").strip()
+        if not handoff_id or not summary:
+            return {"status": "invalid_request", "error": "回复内容和交接单编号不能为空"}
+        result = self.sidecar.reply_work_handoff(
+            handoff_id=handoff_id,
+            summary=summary[:1800],
+            details=details[:15000],
+            status_hint=status_hint,
+            execution_mode=str(body.get("execution_mode") or "human_message"),
+        )
+        if result.get("status") == "ok":
+            self.sidecar.collaboration.store.mark_handoff_notifications_handled(handoff_id, status="replied")
+            self.events.publish("state_changed", {"scope": "inbox", "handoff_id": handoff_id, "action": "reply"})
+        return result
+
+    def team_inbox_launch_cli(self, body: dict[str, Any]) -> dict[str, Any]:
+        identity = self.sidecar.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "error": "请先完成本机成员登记"}
+        handoff_id = str(body.get("handoff_id") or "").strip()
+        agent = str(body.get("agent") or "codex").strip().lower()
+        auto_reply = bool(body.get("auto_reply", False))
+        mode = str(body.get("mode") or "").strip().lower()
+        permission_mode = str(body.get("permission_mode") or "").strip().lower()
+        dry_run = bool(body.get("dry_run", False))
+        payload: dict[str, Any] = {
+            "actor_user_id": identity.user_id,
+            "handoff_id": handoff_id,
+            "agent": agent,
+            "auto_reply": auto_reply,
+            "source": "desktop_workbench",
+        }
+        if mode:
+            payload["mode"] = mode
+        if permission_mode:
+            payload["permission_mode"] = permission_mode
+        result = self.sidecar.collaboration.handle_owner_cli_launch(payload, dry_run=dry_run)
+        if result.get("status") in {"ok", "fallback_clipboard"}:
+            self.events.publish("state_changed", {"scope": "inbox", "handoff_id": handoff_id, "action": "launch_cli"})
+        return result
+
+    def team_changes(
+        self,
+        *,
+        project_id: str = "",
+        all_repos: bool = False,
+        user_filter: str = "",
+        repo_filter: str = "",
+        include_stale: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            projects = list_authorized_projects(call)
+            selected_pid = project_id if project_id in projects else next(iter(projects), "")
+            if not all_repos and (not projects or selected_pid not in projects):
+                return {"status": "ok", "files": [], "repos": [], "collisions": []}
+            real_project_id = "" if all_repos else str(projects[selected_pid]["project_id"])
+            return call(
+                "/web/conflicts/files",
+                {
+                    "project_id": real_project_id,
+                    "user_id": user_filter,
+                    "repo_key": repo_filter,
+                    "include_stale": include_stale,
+                },
+            )
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+
+    def team_changes_mutate(self, body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "").strip().lower()
+        if action not in {"remove_file", "add_file", "clear_repo", "restore_suppressed"}:
+            return {"status": "invalid_request", "error": "无效的改动文件操作"}
+        try:
+            call = self._broker_caller()
+            payload: dict[str, Any] = {"action": action}
+            if action == "add_file":
+                projects = list_authorized_projects(call)
+                pid = str(body.get("project_id") or "").strip()
+                if not pid or pid not in projects:
+                    return {"status": "not_found", "error": "项目已不可访问，请重新选择"}
+                record = projects[pid]
+                payload["project_id"] = record["project_id"]
+                ws_list = list(record.get("workspace_ids") or [])
+                payload["workspace_id"] = ws_list[0] if ws_list else record["project_id"]
+                for key in ("repo_key", "repo_name", "repo_root", "origin_url", "branch", "rel_path", "change_kind"):
+                    if key in body and body[key] is not None:
+                        payload[key] = str(body[key])
+                if isinstance(body.get("rel_paths"), list):
+                    payload["rel_paths"] = [str(item) for item in body["rel_paths"][:50]]
+            else:
+                for key in ("repo_key", "rel_path"):
+                    if key in body and body[key] is not None:
+                        payload[key] = str(body[key])
+            result = call("/web/conflicts/files/mutate", payload)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+        self.events.publish("state_changed", {"scope": "changes", "action": action})
+        return result
+
+    def team_feedback(self, body: dict[str, Any]) -> dict[str, Any]:
+        pid = str(body.get("project_id") or "").strip()
+        item_id = str(body.get("item_id") or "").strip()
+        resource_id = self._resolve_resource_id(pid, item_id, str(body.get("resource_id") or ""))
+        if not resource_id:
+            return {"status": "invalid_request", "error": "资源标识缺失或已过期，请刷新后重试"}
+        payload: dict[str, Any] = {"resource_id": resource_id}
+        for field in ("vote", "note", "archived", "pinned", "summary_override"):
+            if field in body and body[field] is not None:
+                payload[field] = body[field]
+        try:
+            return self._broker_caller()("/web/feedback", payload)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+
+    def team_design_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        pid = str(body.get("project_id") or "").strip()
+        item_id = str(body.get("item_id") or "").strip()
+        resource_id = self._resolve_resource_id(pid, item_id, str(body.get("resource_id") or ""))
+        action = str(body.get("action") or "").strip().lower()
+        if not resource_id or action not in {"archive", "unarchive", "pin", "unpin", "edit_summary"}:
+            return {"status": "invalid_request", "error": "无效的设计治理操作"}
+        payload: dict[str, Any] = {"resource_id": resource_id, "action": action}
+        if "summary" in body and body["summary"] is not None:
+            payload["summary"] = str(body["summary"])
+        try:
+            return self._broker_caller()("/web/design/action", payload)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+
+    def team_methods_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        pid = str(body.get("project_id") or "").strip()
+        item_id = str(body.get("item_id") or "").strip()
+        ref = self._resolve_cached_reference(pid, item_id)
+        if not ref or ref[0] != "method":
+            return {"status": "conflict", "error": "方法卡片已过期，请刷新列表"}
+        selector = ref[1]
+        if body.get("canonical_resource_id") and body["canonical_resource_id"] != selector["canonical_resource_id"]:
+            return {"status": "conflict", "error": "方法卡片已变更，请刷新列表"}
+        action = str(body.get("action") or "").strip().lower()
+        if action not in {"confirm", "revoke"}:
+            return {"status": "invalid_request", "error": "无效的个人方法操作"}
+        try:
+            return self._broker_caller()("/web/methods/action", {**selector, "action": action})
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+
+    def team_brief(self, *, project_id: str = "", module: str = "") -> dict[str, Any]:
+        ws = self.team_workspace(project_id=project_id, query=module)
+        if ws.get("status") != "ok" or not ws.get("current"):
+            return ws
+        return build_module_brief(ws["current"], topic=module)
+
+    def team_diagnostics(self) -> dict[str, Any]:
+        local_usage = usage_summary(self.paths.root, include_plugin=True, days=7)
+        try:
+            remote = self._broker_caller()("/web/diagnostics", {})
+            return {**remote, "local_llm_usage": local_usage}
+        except ProjectionUnavailable as exc:
+            return {
+                "status": "unavailable",
+                "error": str(exc),
+                "local_llm_usage": local_usage,
+            }

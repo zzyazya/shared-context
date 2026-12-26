@@ -18,6 +18,67 @@ from .agent_launcher import copy_text_to_clipboard
 
 
 DESKTOP_POPUP_ENV = "SHARED_CONTEXT_DESKTOP_POPUP"
+WORKBENCH_EXE_ENV = "SHARED_CONTEXT_WORKBENCH_EXE"
+
+
+def find_workbench_executable() -> Path | None:
+    """Locate shared-context-workbench.exe across env override, sibling distribution, dev dist, and LocalAppData."""
+    candidates: list[Path] = []
+    env_override = str(os.environ.get(WORKBENCH_EXE_ENV, "")).strip()
+    if env_override:
+        candidates.append(Path(env_override))
+    exe_path = Path(sys.executable).resolve()
+    # Frozen sidecar inside <runtime>/shared-context-client/shared-context-client.exe -> sibling shared-context-workbench/
+    for base in (exe_path.parent, exe_path.parent.parent):
+        candidates.append(base / "shared-context-workbench" / "shared-context-workbench.exe")
+        candidates.append(base / "shared-context-workbench.exe")
+    # Dev source tree: <repo>/shared-context/src/shared_context/plugin/desktop_notifier.py -> <repo>/shared-context/dist/
+    repo_dist = Path(__file__).resolve().parents[3] / "dist" / "shared-context-workbench" / "shared-context-workbench.exe"
+    candidates.append(repo_dist)
+    # Unity McpServices extracted runtime in LocalAppData
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        candidates.append(Path(local_app) / "qz-mcp" / "runtime" / "shared-context-workbench" / "shared-context-workbench.exe")
+        candidates.append(Path(local_app) / "shared-context" / "workbench" / "shared-context-workbench.exe")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def open_notification_in_workbench(notif: dict[str, Any]) -> bool:
+    """Launch or focus Shared Context Workbench directly on the target module & item."""
+    exe = find_workbench_executable()
+    if exe is None:
+        return False
+    event_type = str(notif.get("event_type") or "work_intent_handoff").strip()
+    if event_type in {"conflict_review_request", "conflict_review_result"}:
+        module_id = "changes"
+        selected_id = str(notif.get("review_id") or "").strip()
+    else:
+        module_id = "inbox"
+        selected_id = str(notif.get("handoff_id") or "").strip()
+    cmd = [str(exe), "--module", module_id]
+    if selected_id:
+        cmd.extend(["--selected", selected_id])
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    try:
+        subprocess.Popen(cmd, **popen_kwargs)
+        return True
+    except OSError:
+        return False
 
 
 def desktop_popup_enabled() -> bool:
@@ -124,8 +185,8 @@ def _apply_windows_card_style(hwnd: int) -> None:
             ctypes.byref(pref),
             ctypes.sizeof(pref),
         )
-        # DWMWA_BORDER_COLOR = 34 (COLORREF 0x00E4DFDC subtle Win11 border)
-        border = ctypes.c_uint(0x00E4DFDC)
+        # DWMWA_BORDER_COLOR = 34 (COLORREF 0x00634536 subtle dark slate Win11 border)
+        border = ctypes.c_uint(0x00634536)
         dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd),
             34,
@@ -391,15 +452,15 @@ def _run_tk_loop(
     preview_items: list[dict[str, Any]] | None,
     auto_close_ms: int,
 ) -> int:
-    card_bg = "#F7F8FA"
-    surface_bg = "#FFFFFF"
-    track_bg = "#ECEEF2"
-    border_col = "#DFE3EA"
-    text_primary = "#111827"
-    text_secondary = "#4B5563"
-    text_muted = "#7C8594"
-    accent_fill = "#18181B"
-    accent_hover = "#2E2E34"
+    card_bg = "#10141D"
+    surface_bg = "#151B26"
+    track_bg = "#1C2332"
+    border_col = "#364563"
+    text_primary = "#F1F5F9"
+    text_secondary = "#C2CDE0"
+    text_muted = "#8B9BB5"
+    accent_fill = "#6366F1"
+    accent_hover = "#818CF8"
 
     state: dict[str, Any] = {
         "cards": [],
@@ -587,8 +648,8 @@ def _run_tk_loop(
 
     # Tiny vector brand mark
     mark = tk.Canvas(header, width=16, height=16, bg=card_bg, highlightthickness=0, bd=0)
-    mark.create_oval(2, 2, 14, 14, outline="#18181B", width=1.6)
-    mark.create_oval(6, 6, 10, 10, fill="#18181B", outline="")
+    mark.create_oval(2, 2, 14, 14, outline="#6366F1", width=1.8)
+    mark.create_oval(6, 6, 10, 10, fill="#6366F1", outline="")
     mark.pack(side="left", padx=(0, 7))
     bind_drag(mark)
 
@@ -611,18 +672,18 @@ def _run_tk_loop(
         cursor="hand2",
     )
     close_lbl.pack(side="right")
-    close_lbl.bind("<Enter>", lambda _e: close_lbl.configure(fg=text_primary, bg="#E7EAF0"))
+    close_lbl.bind("<Enter>", lambda _e: close_lbl.configure(fg=text_primary, bg="#222B3D"))
     close_lbl.bind("<Leave>", lambda _e: close_lbl.configure(fg=text_muted, bg=card_bg))
     close_lbl.bind("<ButtonRelease-1>", lambda _e: on_dismiss_current())
 
     # Prominent high-contrast queue pager pill (only packed when >1 card)
-    pager_bg = "#EEF2FF"
-    pager_hover_bg = "#E0E7FF"
+    pager_bg = "#1C2332"
+    pager_hover_bg = "#252F44"
     pager_frame = tk.Frame(
         header,
         bg=pager_bg,
         highlightthickness=1,
-        highlightbackground="#A5B4FC",
+        highlightbackground="#4F46E5",
         padx=s(2),
         pady=s(1),
     )
@@ -630,7 +691,7 @@ def _run_tk_loop(
         pager_frame,
         text="‹",
         bg=pager_bg,
-        fg="#4338CA",
+        fg="#A5B4FC",
         font=("Segoe UI", 10, "bold"),
         padx=s(5),
         pady=0,
@@ -640,7 +701,7 @@ def _run_tk_loop(
         pager_frame,
         text="",
         bg=pager_bg,
-        fg="#1E1B4B",
+        fg="#E2E8F0",
         font=("Microsoft YaHei UI", 9, "bold"),
         padx=s(3),
         pady=0,
@@ -649,7 +710,7 @@ def _run_tk_loop(
         pager_frame,
         text="›",
         bg=pager_bg,
-        fg="#4338CA",
+        fg="#A5B4FC",
         font=("Segoe UI", 10, "bold"),
         padx=s(5),
         pady=0,
@@ -702,6 +763,7 @@ def _run_tk_loop(
         anchor="w",
         justify="left",
         wraplength=compact_width - 34,
+        cursor="hand2",
     )
     title_lbl.pack(fill="x", pady=(0, 4))
 
@@ -725,11 +787,12 @@ def _run_tk_loop(
         anchor="w",
         justify="left",
         wraplength=compact_width - 34,
+        cursor="hand2",
     )
     body_lbl.pack(fill="x", pady=(0, 8))
 
     # Scrollable read-only reading box shown ONLY for large human-readable cards
-    reading_border = tk.Frame(content, bg="#DFE3EA", padx=1, pady=1)
+    reading_border = tk.Frame(content, bg=border_col, padx=1, pady=1)
     reading_inner = tk.Frame(reading_border, bg=surface_bg)
     reading_inner.pack(fill="both", expand=True)
     reading_text = tk.Text(
@@ -737,7 +800,7 @@ def _run_tk_loop(
         height=9,
         wrap="word",
         bg=surface_bg,
-        fg="#1F2937",
+        fg=text_primary,
         font=font_reading,
         bd=0,
         highlightthickness=0,
@@ -746,8 +809,8 @@ def _run_tk_loop(
         spacing1=2,
         spacing2=3,
         spacing3=4,
-        selectbackground="#DBEAFE",
-        selectforeground="#111827",
+        selectbackground="#312E81",
+        selectforeground="#F8FAFC",
         cursor="xterm",
     )
     if use_ttk_scroll and ttk is not None:
@@ -789,7 +852,7 @@ def _run_tk_loop(
     reading_text.bind("<MouseWheel>", _reading_wheel)
 
     # Inline quick-reply bar (Fig. 1 inspired) shown ONLY for large reading cards
-    quick_reply_wrap = tk.Frame(content, bg="#D7DCE5", padx=1, pady=1)
+    quick_reply_wrap = tk.Frame(content, bg=border_col, padx=1, pady=1)
     quick_reply_inner = tk.Frame(quick_reply_wrap, bg=surface_bg, padx=10, pady=5)
     quick_reply_inner.pack(fill="both", expand=True)
     quick_reply_entry = tk.Entry(
@@ -819,10 +882,10 @@ def _run_tk_loop(
             )
         else:
             quick_reply_send_btn.set_style(
-                fill="#ECEEF2",
-                hover_fill="#E2E5EC",
+                fill=track_bg,
+                hover_fill="#252F44",
                 fg=text_muted,
-                outline="#DFE3EA",
+                outline=border_col,
             )
 
     def _reset_quick_reply_input(placeholder: str) -> None:
@@ -830,12 +893,12 @@ def _run_tk_loop(
         state["reply_has_placeholder"] = True
         quick_reply_entry.delete(0, "end")
         quick_reply_entry.insert(0, placeholder)
-        quick_reply_entry.configure(fg="#9CA3AF")
-        quick_reply_wrap.configure(bg="#D7DCE5")
+        quick_reply_entry.configure(fg=text_muted)
+        quick_reply_wrap.configure(bg=border_col)
         _sync_quick_reply_button()
 
     def _on_reply_focus_in(_event: Any) -> None:
-        quick_reply_wrap.configure(bg="#94A3B8")
+        quick_reply_wrap.configure(bg=accent_fill)
         if state["reply_has_placeholder"]:
             state["reply_has_placeholder"] = False
             quick_reply_entry.delete(0, "end")
@@ -843,7 +906,7 @@ def _run_tk_loop(
         _sync_quick_reply_button()
 
     def _on_reply_focus_out(_event: Any) -> None:
-        quick_reply_wrap.configure(bg="#D7DCE5")
+        quick_reply_wrap.configure(bg=border_col)
         if not quick_reply_entry.get().strip():
             _reset_quick_reply_input(state["reply_placeholder"])
         else:
@@ -909,10 +972,10 @@ def _run_tk_loop(
         text="回复",
         command=on_quick_reply,
         bg_parent=surface_bg,
-        fill="#ECEEF2",
-        hover_fill="#E2E5EC",
+        fill=track_bg,
+        hover_fill="#252F44",
         fg=text_muted,
-        outline="#DFE3EA",
+        outline=border_col,
         width=s(52),
         height=s(24),
         radius=s(6),
@@ -922,8 +985,8 @@ def _run_tk_loop(
     quick_reply_send_btn.pack(side="right")
 
     # Subtle expandable AI drawer (ONLY for large reading cards when user clicks 转给 AI)
-    ai_drawer = tk.Frame(content, bg="#EEF1F6", padx=s(10), pady=s(7))
-    drawer_seg_frame = tk.Frame(ai_drawer, bg="#E2E6EE", padx=2, pady=2)
+    ai_drawer = tk.Frame(content, bg=surface_bg, padx=s(10), pady=s(7))
+    drawer_seg_frame = tk.Frame(ai_drawer, bg=track_bg, padx=2, pady=2)
     drawer_seg_frame.pack(side="left")
 
     # Editable box shown ONLY for reply_preview card
@@ -986,7 +1049,7 @@ def _run_tk_loop(
             for child in parent_frame.winfo_children():
                 child.destroy()
         seg_buttons.clear()
-        for parent_frame, inactive_bg in ((seg_frame, track_bg), (drawer_seg_frame, "#E2E6EE")):
+        for parent_frame, inactive_bg in ((seg_frame, track_bg), (drawer_seg_frame, track_bg)):
             for entry in state["agents"]:
                 aid = str(entry.get("agent") or "")
                 label = str(entry.get("label") or aid)
@@ -1442,6 +1505,24 @@ def _run_tk_loop(
         else:
             set_notice(f"启动失败：{res.get('reason', 'error')}", "#DC2626")
 
+    def on_open_workbench(_event: Any = None) -> None:
+        item = current_card()
+        if item is None:
+            return
+        notif = item.get("notification") or {}
+        if open_notification_in_workbench(notif):
+            ek = str(item.get("event_key") or "").strip()
+            if ek:
+                state["dismissed_keys"].add(ek)
+                remove_card_by_key(ek)
+        else:
+            set_notice("未找到桌面工作台程序（shared-context-workbench.exe）", "#FBBF24")
+
+    title_lbl.bind("<Enter>", lambda _e: title_lbl.configure(fg="#818CF8"))
+    title_lbl.bind("<Leave>", lambda _e: title_lbl.configure(fg=text_primary))
+    title_lbl.bind("<ButtonRelease-1>", on_open_workbench)
+    body_lbl.bind("<ButtonRelease-1>", on_open_workbench)
+
     primary_btn = _PillButton(
         right_actions,
         tk=tk,
@@ -1459,6 +1540,24 @@ def _run_tk_loop(
     )
     primary_btn.pack(side="right")
 
+    workbench_btn = _PillButton(
+        right_actions,
+        tk=tk,
+        text="工作台",
+        command=on_open_workbench,
+        bg_parent=card_bg,
+        fill=surface_bg,
+        hover_fill="#222B3D",
+        fg=text_primary,
+        outline=border_col,
+        width=s(62),
+        height=s(28),
+        radius=s(7),
+        font=font_body,
+        min_pad_x=s(20),
+    )
+    workbench_btn.pack(side="right", padx=(0, s(6)))
+
     copy_btn = _PillButton(
         right_actions,
         tk=tk,
@@ -1466,7 +1565,7 @@ def _run_tk_loop(
         command=on_copy,
         bg_parent=card_bg,
         fill=surface_bg,
-        hover_fill="#EEF0F4",
+        hover_fill="#222B3D",
         fg=text_secondary,
         outline=border_col,
         width=s(54),

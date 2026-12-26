@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from shutil import copyfileobj
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from .auth import AuthManager
 from .utils import to_plain
@@ -44,13 +45,22 @@ class JsonHandler(BaseHTTPRequestHandler):
     server_version = "shared-context-json/1.0"
 
     def do_GET(self) -> None:  # noqa: N802
+        path_only = urlsplit(self.path).path
+        stream_get_routes = getattr(self.server, "stream_get_routes", {})
+        if path_only in stream_get_routes:
+            self._handle(
+                lambda payload: stream_get_routes[path_only](self, payload),
+                read_json=False,
+            )
+            return
         route_get = getattr(self.server, "route_get")
-        self._handle(lambda payload: route_get(self.path, payload))
+        self._handle(lambda payload: route_get(self.path, payload), read_json=False)
 
     def do_POST(self) -> None:  # noqa: N802
+        path_only = urlsplit(self.path).path
         stream_routes = getattr(self.server, "stream_post_routes", {})
-        if self.path in stream_routes:
-            self._handle(lambda payload: stream_routes[self.path](self, payload), read_json=False)
+        if path_only in stream_routes:
+            self._handle(lambda payload: stream_routes[path_only](self, payload), read_json=False)
             return
         route_post = getattr(self.server, "route_post")
         self._handle(lambda payload: route_post(self.path, payload))
@@ -58,15 +68,22 @@ class JsonHandler(BaseHTTPRequestHandler):
     def log_message(self, _format: str, *args: Any) -> None:
         return
 
+    def _is_local_only_path(self) -> bool:
+        path_only = urlsplit(self.path).path
+        if path_only in getattr(self.server, "local_only_paths", ()):
+            return True
+        prefixes = getattr(self.server, "local_only_prefixes", ())
+        return any(path_only == p or path_only.startswith(p) for p in prefixes)
+
     def _handle(
-        self, callback: Callable[[dict[str, Any]], dict[str, Any] | BinaryFileResponse],
+        self, callback: Callable[[dict[str, Any]], dict[str, Any] | BinaryFileResponse | None],
         *, read_json: bool = True,
     ) -> None:
         auth: AuthManager = getattr(self.server, "auth_manager")
         if not auth.verify_header(self.headers.get("Authorization", "")):
             self._send({"status": "unauthorized", "reason": "missing_or_invalid_bearer_token"}, HTTPStatus.UNAUTHORIZED)
             return
-        if self.path in getattr(self.server, "local_only_paths", ()) and not is_server_local_address(
+        if self._is_local_only_path() and not is_server_local_address(
             self.client_address[0], self.connection.getsockname()[0]
         ):
             self._send(
@@ -115,6 +132,8 @@ class JsonHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send({"status": "error", "error_type": type(exc).__name__, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         else:
+            if result is None:
+                return
             if isinstance(result, BinaryFileResponse):
                 self.connection.settimeout(30)
                 try:

@@ -1,0 +1,113 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f4f6fa;
+  --rail: #eaeff7;
+  --sidebar: #f8f9fc;
+  --surface: #ffffff;
+  --surface-subtle: #eff3f9;
+  --surface-hover: #e6ecf5;
+  --border: #dce3ef;
+  --border-strong: #c5d0e3;
+  --text: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #5c6c84;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-soft: rgba(79, 70, 229, 0.11);
+  --success: #059669;
+  --success-soft: rgba(5, 150, 105, 0.12);
+  --warning: #d97706;
+  --warning-soft: rgba(217, 119, 6, 0.13);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.12);
+  --diff-add-bg: rgba(16, 185, 129, 0.14);
+  --diff-add-text: #065f46;
+  --diff-del-bg: rgba(239, 68, 68, 0.13);
+  --diff-del-text: #991b1b;
+  --diff-hunk-bg: rgba(59, 130, 246, 0.1);
+  --diff-hunk-text: #1d4ed8;
+}
+
+.dark {
+  --bg: #0c0f15;
+  --rail: #090c11;
+  --sidebar: #10141d;
+  --surface: #151b26;
+  --surface-subtle: #1c2332;
+  --surface-hover: #222b3d;
+  --border: #252f44;
+  --border-strong: #364563;
+  --text: #f1f5f9;
+  --text-secondary: #c2cde0;
+  --text-muted: #8b9bb5;
+  --accent: #6366f1;
+  --accent-hover: #818cf8;
+  --accent-soft: rgba(99, 102, 241, 0.18);
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.15);
+  --warning: #fbbf24;
+  --warning-soft: rgba(251, 191, 36, 0.15);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.16);
+  --diff-add-bg: rgba(16, 185, 129, 0.16);
+  --diff-add-text: #6ee7b7;
+  --diff-del-bg: rgba(239, 68, 68, 0.16);
+  --diff-del-text: #fca5a5;
+  --diff-hunk-bg: rgba(56, 189, 248, 0.13);
+  --diff-hunk-text: #7dd3fc;
+}
+
+* {
+  border-color: var(--border);
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: "Inter", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+.selectable {
+  user-select: text;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

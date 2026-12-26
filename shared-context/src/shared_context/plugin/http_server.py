@@ -30,6 +30,7 @@ from ..contracts.utils import to_plain
 from ..contracts.work_intent import OWNER_LAUNCH_CLI_PATH, OWNER_NOTIFY_PATH
 from ..runtime_launch import distribution_root
 from ..service_manager import configure_service_token, service_auth_paths, service_owner_lock_path
+from .desktop_api import DesktopControlApi
 from .hook_runtime import PersistentHookIngress, host_adapter
 from .owner_endpoint import OwnerLocalSidecar
 from .sidecar import LocalSidecar
@@ -40,6 +41,7 @@ class SidecarHTTPServer(ThreadingHTTPServer):
         self.maintenance_stop_event = threading.Event()
         self.durable_work_wake_event = threading.Event()
         self.hook_ingress: PersistentHookIngress | None = None
+        self.desktop_api: DesktopControlApi | None = None
         self.process_owner_lock: ProcessFileLock | None = None
         self.owned_worker_threads: list[threading.Thread] = []
         super().__init__(*args, **kwargs)
@@ -47,6 +49,8 @@ class SidecarHTTPServer(ThreadingHTTPServer):
     def shutdown(self) -> None:
         self.maintenance_stop_event.set()
         self.durable_work_wake_event.set()
+        if self.desktop_api is not None:
+            self.desktop_api.events.close()
         if self.hook_ingress is not None:
             self.hook_ingress.close()
         super().shutdown()
@@ -54,6 +58,8 @@ class SidecarHTTPServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         self.maintenance_stop_event.set()
         self.durable_work_wake_event.set()
+        if self.desktop_api is not None:
+            self.desktop_api.events.close()
         ingress_stopped = True
         if self.hook_ingress is not None:
             ingress_stopped = self.hook_ingress.close()
@@ -146,6 +152,8 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     try:
         configure_service_token(auth_paths, "sidecar", token)
         sidecar = LocalSidecar(home, team_home)
+        desktop_api = DesktopControlApi(sidecar)
+        sidecar._desktop_event_hub = desktop_api.events  # type: ignore[attr-defined]
         hook_ingress = PersistentHookIngress(sidecar)
     except Exception:
         owner_lock.release()
@@ -334,6 +342,8 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 continue
 
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
+        if path == "/desktop" or path.startswith("/desktop/"):
+            return desktop_api.handle_get(path)
         if path == "/assist/status":
             return hook_ingress.status()
         if path == "/collaboration/pending":
@@ -416,6 +426,8 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
         return {"status": "not_found", "path": path}
 
     def route_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if path == "/desktop" or path.startswith("/desktop/"):
+            return desktop_api.handle_post(path, payload)
         if path == CONTROL_SHUTDOWN_PATH:
             service_pid = os.getpid()
             validate_shutdown_request(
@@ -644,9 +656,15 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             ).start()
         raise
     server.hook_ingress = hook_ingress
+    server.desktop_api = desktop_api
     server.process_owner_lock = owner_lock
     server.auth_manager = auth_manager  # type: ignore[attr-defined]
     sidecar._bound_local_port = int(server.server_port)  # type: ignore[attr-defined]
+    server.local_only_prefixes = ("/desktop/", "/desktop")  # type: ignore[attr-defined]
+    server.stream_get_routes = {  # type: ignore[attr-defined]
+        "/desktop/events": desktop_api.stream_events,
+        "/desktop/team/handoff/media": desktop_api.stream_handoff_media,
+    }
     server.local_only_paths = frozenset(
         {
             CONTROL_SHUTDOWN_PATH,
