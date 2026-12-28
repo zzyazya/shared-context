@@ -52,6 +52,116 @@ PLAYBOOK_SUBSCRIPTIONS = frozenset(
 )
 PLAYBOOK_LOOKBACK_DAYS = 30
 PLAYBOOK_MAX_SESSIONS_PER_PASS = 10
+MIN_BACKGROUND_BATCH_SESSIONS = 3
+
+
+def _union_ordered(existing: Any, incoming: Any, *, limit: int = 24) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for seq in (existing or [], incoming or []):
+        for item in seq:
+            cleaned = str(item or "").strip()
+            if not cleaned:
+                continue
+            key = cleaned.casefold()
+            if key not in seen:
+                seen.add(key)
+                out.append(cleaned)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def _extract_anchor_tokens(skills: list[str], tools: list[str]) -> list[str]:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw in [*skills, *tools]:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        p = Path(text.replace("\\", "/"))
+        name = p.name
+        cand = p.parent.name if name.casefold() == "skill.md" and p.parent.name else name
+        if len(cand) < 4:
+            continue
+        key = cand.casefold()
+        if key not in seen:
+            seen.add(key)
+            tokens.append(cand)
+    return tokens
+
+
+def _merge_update_preserving_existing(
+    payload: dict[str, Any],
+    existing_pb: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Deterministically merge an AI update into an existing Playbook without losing data.
+
+    Protects confirmed status, user visibility, existing skill/tool anchors, and
+    prevents destructive body overwrites when a new batch misses earlier habits.
+    """
+
+    merged = dict(payload)
+    ex_status = str(existing_pb.get("status") or "draft").strip().casefold()
+    if ex_status == "confirmed":
+        merged["status"] = "confirmed"
+        # Preserve human-confirmed title so background runs never rename it unexpectedly
+        ex_title = str(existing_pb.get("title") or "").strip()
+        if ex_title:
+            merged["title"] = ex_title
+    ex_vis = str(existing_pb.get("visibility") or "").strip().casefold()
+    if ex_vis in {"project", "team", "private"}:
+        merged["visibility"] = ex_vis
+
+    merged["skills_used"] = _union_ordered(
+        existing_pb.get("skills_used"), payload.get("skills_used"), limit=24
+    )
+    merged["tools_used"] = _union_ordered(
+        existing_pb.get("tools_used"), payload.get("tools_used"), limit=24
+    )
+    merged["touched_patterns"] = _union_ordered(
+        existing_pb.get("touched_patterns"), payload.get("touched_patterns"), limit=24
+    )
+    merged["triggers"] = _union_ordered(
+        existing_pb.get("triggers"), payload.get("triggers"), limit=16
+    )
+    merged["tags"] = _union_ordered(
+        existing_pb.get("tags"), payload.get("tags"), limit=16
+    )
+
+    ex_body = str(existing_pb.get("body") or "").strip()
+    new_body = str(payload.get("body") or "").strip()
+    if ex_body:
+        ex_body_lower = ex_body.casefold()
+        new_body_lower = new_body.casefold()
+        anchors_in_ex = [
+            tok
+            for tok in _extract_anchor_tokens(
+                list(existing_pb.get("skills_used") or []),
+                list(existing_pb.get("tools_used") or []),
+            )
+            if tok.casefold() in ex_body_lower
+        ]
+        lost_anchors = [tok for tok in anchors_in_ex if tok.casefold() not in new_body_lower]
+        shrank_heavily = len(new_body) < int(len(ex_body) * 0.8)
+        if lost_anchors or shrank_heavily:
+            # Circuit breaker: NEVER lose previously distilled rules/skills!
+            # Keep existing body intact and append only genuinely new non-duplicate lines.
+            ex_lines = {line.strip().casefold() for line in ex_body.splitlines() if line.strip()}
+            novel_lines = [
+                line
+                for line in new_body.splitlines()
+                if line.strip() and line.strip().casefold() not in ex_lines
+            ]
+            if novel_lines:
+                merged["body"] = (
+                    ex_body
+                    + "\n\n### 补充实战要点（跨会话增量合并）\n"
+                    + "\n".join(novel_lines[:30])
+                )
+            else:
+                merged["body"] = ex_body
+    return merged
 
 
 def passes_fast_filter(trace: SessionWorkflowTrace) -> tuple[bool, str]:
@@ -192,6 +302,7 @@ class PlaybooksRouteEngine:
                 res = self.central_client.list_playbooks(
                     project_id=project_id,
                     owner_user_id=identity.user_id,
+                    include_body=True,
                 )
                 if isinstance(res, dict) and res.get("status") == "ok":
                     return list(res.get("playbooks") or [])
@@ -279,6 +390,7 @@ class PlaybooksRouteEngine:
         *,
         dry_run: bool = False,
         max_sessions: int = PLAYBOOK_MAX_SESSIONS_PER_PASS,
+        min_sessions: int = 1,
         execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Scan recent workspace sessions, filter, distill, and push to central."""
@@ -311,7 +423,12 @@ class PlaybooksRouteEngine:
         llm_calls = 0
 
         existing = self._fetch_existing_playbooks(identity, project_id)
-        existing_ids = {str(item.get("id") or "") for item in existing if item.get("id")}
+        existing_by_id: dict[str, dict[str, Any]] = {
+            str(item.get("id") or ""): dict(item)
+            for item in existing
+            if item.get("id")
+        }
+        existing_ids = set(existing_by_id.keys())
         project_display = (
             getattr(workspace, "display_name", "") or workspace.workspace_id or project_id
         )
@@ -368,6 +485,15 @@ class PlaybooksRouteEngine:
 
             # Stage 1: Cross-session batch synthesis (default) vs single-trace custom callable (unit tests)
             use_batch = self.llm.callable is None and len(batch_entries) >= 1
+            if use_batch and existing_ids and len(batch_entries) < max(1, int(min_sessions)):
+                skipped.append(
+                    {
+                        "session": "batch",
+                        "reason": f"deferred_below_min_batch:{len(batch_entries)}<{int(min_sessions)}",
+                    }
+                )
+                use_batch = False
+                batch_entries = []
             if use_batch:
                 batch_traces = [entry[3] for entry in batch_entries]
                 llm_calls += 1
@@ -414,7 +540,14 @@ class PlaybooksRouteEngine:
                     if action == "skip" or payload is None:
                         skipped.append({"session": "batch", "reason": reason})
                         continue
-                    payload["source_session_count"] = len(batch_traces)
+                    if action == "update" and payload.get("id") in existing_by_id:
+                        prior = existing_by_id[str(payload["id"])]
+                        payload = _merge_update_preserving_existing(payload, prior)
+                        payload["source_session_count"] = int(
+                            prior.get("source_session_count", 0) or 0
+                        ) + len(batch_traces)
+                    else:
+                        payload["source_session_count"] = len(batch_traces)
                     normalized = normalize_playbook_payload(
                         payload,
                         owner_user_id=identity.user_id,
@@ -427,12 +560,13 @@ class PlaybooksRouteEngine:
                     pb_obj = {
                         **normalized["frontmatter"],
                         "id": pb_id,
-                        "source_session_count": len(batch_traces),
+                        "source_session_count": int(payload["source_session_count"]),
                         "body": normalized["body"],
                     }
                     if dry_run:
                         existing_ids.add(pb_id)
-                        existing.append(pb_obj)
+                        existing_by_id[pb_id] = pb_obj
+                        existing = list(existing_by_id.values())
                         (updated if action == "update" else created).append(pb_obj)
                         persisted_ids.append(pb_id)
                         continue
@@ -451,7 +585,8 @@ class PlaybooksRouteEngine:
                             errors.append(f"central_upsert_failed:{type(exc).__name__}:{exc}")
                     final_id = str(pushed_playbook.get("id") or pb_id)
                     existing_ids.add(final_id)
-                    existing.append(pushed_playbook)
+                    existing_by_id[final_id] = dict(pushed_playbook)
+                    existing = list(existing_by_id.values())
                     (updated if action == "update" else created).append(pushed_playbook)
                     persisted_ids.append(final_id)
 
@@ -495,6 +630,10 @@ class PlaybooksRouteEngine:
                             )
                         continue
 
+                    if action == "update" and payload.get("id") in existing_by_id:
+                        payload = _merge_update_preserving_existing(
+                            payload, existing_by_id[str(payload["id"])]
+                        )
                     normalized = normalize_playbook_payload(
                         payload,
                         owner_user_id=identity.user_id,
@@ -512,7 +651,8 @@ class PlaybooksRouteEngine:
 
                     if dry_run:
                         existing_ids.add(pb_id)
-                        existing.append(pb_obj)
+                        existing_by_id[pb_id] = pb_obj
+                        existing = list(existing_by_id.values())
                         (updated if action == "update" else created).append(pb_obj)
                         continue
 
@@ -568,6 +708,7 @@ class PlaybooksRouteEngine:
             identity,
             workspace,
             policies,
+            min_sessions=MIN_BACKGROUND_BATCH_SESSIONS,
             execution_guard=execution_guard,
         )
 

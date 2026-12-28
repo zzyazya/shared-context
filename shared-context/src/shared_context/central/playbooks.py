@@ -188,8 +188,9 @@ class CentralPlaybooksService:
             if existing is not None:
                 if str(existing.frontmatter.get("owner_user_id") or "") != principal.user_id:
                     raise PlaybookAuthorizationError("playbook_owner_required")
-                # Preserve confirmed status if updating content unless caller explicitly sets status
-                if "status" not in payload and existing.frontmatter.get("status") == "confirmed":
+                # Never let upsert silently downgrade a human-confirmed playbook back to draft
+                # (explicit lifecycle transitions go through apply_action archive/restore).
+                if existing.frontmatter.get("status") == "confirmed" and fm.get("status") == "draft":
                     fm["status"] = "confirmed"
                 fm["source_session_count"] = max(
                     int(existing.frontmatter.get("source_session_count", 1) or 1),

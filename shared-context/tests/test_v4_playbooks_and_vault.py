@@ -957,3 +957,86 @@ def test_playbook_local_availability_precheck_without_leaking_paths(tmp_path: Pa
     serialized = json.dumps(report, ensure_ascii=False)
     assert str(tmp_path) not in serialized
     assert str(fake_home) not in serialized
+
+
+def test_playbook_update_never_wipes_existing_rules_or_downgrades_confirmed(
+    tmp_path: Path,
+) -> None:
+    from shared_context.plugin.playbooks.engine import _merge_update_preserving_existing
+
+    existing = {
+        "id": "pb_994da4a0fe88",
+        "title": "Lua 改动自审、实机日志复现与分工验收",
+        "status": "confirmed",
+        "visibility": "team",
+        "skills_used": [
+            ".codemaker/skills/ai-code-review/references/rules-general.md",
+            ".agents/rules/lua-ui-low-gc.mdc",
+            ".codemaker/skills/game-log-search/SKILL.md",
+        ],
+        "tools_used": ["code/qz_server/reload/luac.exe", "code/qz_server/reload/lua.exe"],
+        "triggers": ["实现完按 rules-general.md 自审"],
+        "touched_patterns": ["code/qz_pub/core/*.lua"],
+        "body": (
+            "### 1. 实现后按指定规则自审\n"
+            "加载 ai-code-review 和 references/rules-general.md，UI 逻辑结合 lua-ui-low-gc.mdc。\n\n"
+            "### 2. 用项目 Lua 跑新旧路径\n"
+            "执行 code/qz_server/reload/luac.exe -p 和单测。"
+        ),
+    }
+    # Simulate an LLM update from a later batch that forgot rules-general.md and sent draft
+    destructive_update = {
+        "id": "pb_994da4a0fe88",
+        "title": "Lua 公共模块自审与联合复现",
+        "status": "draft",
+        "visibility": "project",
+        "skills_used": [
+            ".agents/skills/g119-project-diagnostics/SKILL.md",
+            ".codemaker/skills/modprint-log-editing/SKILL.md",
+        ],
+        "tools_used": ["python tools/logtool/main.py"],
+        "triggers": ["用户配合复现并让 AI 查日志"],
+        "touched_patterns": ["code/qz_pub/protocols/*.lua"],
+        "body": "### 先还原原有实现\n使用 g119-project-diagnostics 和 modprint-log-editing 加日志排查。",
+    }
+    merged = _merge_update_preserving_existing(destructive_update, existing)
+    assert merged["status"] == "confirmed"
+    assert merged["visibility"] == "team"
+    assert merged["title"] == "Lua 改动自审、实机日志复现与分工验收"
+    # Existing skills/tools MUST still be present alongside newly added ones
+    assert ".codemaker/skills/ai-code-review/references/rules-general.md" in merged["skills_used"]
+    assert ".agents/skills/g119-project-diagnostics/SKILL.md" in merged["skills_used"]
+    assert "code/qz_server/reload/luac.exe" in merged["tools_used"]
+    assert "python tools/logtool/main.py" in merged["tools_used"]
+    # Existing body MUST be preserved intact while appending novel points
+    assert "rules-general.md" in merged["body"]
+    assert "lua-ui-low-gc.mdc" in merged["body"]
+    assert "g119-project-diagnostics" in merged["body"]
+
+    # Central defense-in-depth: upsert must NEVER downgrade confirmed -> draft
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team-broker")
+    scopes = _FakeScopeDirectory({"gz1001": {"proj_game"}})
+    svc = CentralPlaybooksService(paths, scope_directory=scopes)
+    alice = AuthenticatedPrincipal(user_id="gz1001", team_id="team_qz", endpoint_id="ep_alice")
+    created = svc.upsert(
+        alice,
+        {
+            "id": "pb_confirm_guard",
+            "project_id": "proj_game",
+            "title": "已确认流程",
+            "status": "confirmed",
+            "body": "## 步骤\n保留我",
+        },
+    )
+    assert created["playbook"]["status"] == "confirmed"
+    updated = svc.upsert(
+        alice,
+        {
+            "id": "pb_confirm_guard",
+            "project_id": "proj_game",
+            "title": "已确认流程",
+            "status": "draft",
+            "body": "## 步骤\n保留我\n\n## 补充\n新增步骤",
+        },
+    )
+    assert updated["playbook"]["status"] == "confirmed"

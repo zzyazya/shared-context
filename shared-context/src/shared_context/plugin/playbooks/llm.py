@@ -159,6 +159,7 @@ PLAYBOOK_BATCH_SYSTEM_PROMPT = (
     "- 一批多条会话合并提炼，**总共只输出 1~3 张**最核心、跨任务可复用的 Playbook（绝不 1 条会话产 1 张卡！）。\n"
     "- 优先输出 `kind='workflow'`（按人机协作阶段串联的端到端套路）；如果有跨会话反复出现的独立避坑硬约束或评审标尺，可额外输出 1 张极短的 `guardrail` 或 `lens`。\n"
     "- 如果某条与 `existing_playbooks` 属于同一类可复用套路且补充了新 Skill/工具/要求，输出 `action='update'` 并填 `target_playbook_id`；否则输出 `action='create'`。\n"
+    "- **【增量合并铁律（严禁覆盖丢失）】**：当 `action='update'` 时，你必须以 `existing_playbooks` 中对应条目的完整 `body`、`skills_used`、`tools_used`、`triggers` 为底稿做**只增不删的融合增补**！严禁只根据本批新会话重写正文、严禁丢弃原卡片中已沉淀的 Skill/Rule/工具链/验收步骤（例如原卡片里的 code-review 规则或单测命令即使本批会话没出现也必须完整保留）。若本批会话没有补充真正有价值的新共性，直接跳过、不要输出冗余的 update；对 `status='confirmed'`（人工已确认）的卡片尤其保守，尽量保持原标题和既有骨架不变。\n"
     "- **跨机自包含要求**：流程永远在消费方（同事 B）自己的电脑上执行，同事可能未安装作者本机的全局 Skill/插件或本地版本略旧；凡引用非仓库内置的全局 Skill、工具或外部网页，必须把最关键的命令模板、调用顺序、稳定网址入口或核心避坑要点直接写进正文，绝不只甩一个文件路径。\n"
     "- 严禁包含本机绝对路径（C:\\、F:\\、/Users/）、本机临时下载文件路径、密钥/Token 或大段源码。\n"
     "- 正文用紧凑、直接、面向 AI 可执行的 Markdown（每张 400~1200 字为佳，按阶段分节，绝不凑废话）。只输出严格 JSON。"
@@ -266,12 +267,16 @@ class PlaybookDistillerLLM:
                 {
                     "id": str(item.get("id") or ""),
                     "kind": str(item.get("kind") or "workflow"),
+                    "status": str(item.get("status") or "draft"),
                     "title": str(item.get("title") or ""),
-                    "summary": str(item.get("summary") or "")[:200],
-                    "tools_used": list(item.get("tools_used") or [])[:8],
-                    "skills_used": list(item.get("skills_used") or [])[:8],
+                    "summary": str(item.get("summary") or "")[:300],
+                    "triggers": list(item.get("triggers") or [])[:12],
+                    "tools_used": list(item.get("tools_used") or [])[:16],
+                    "skills_used": list(item.get("skills_used") or [])[:16],
+                    "touched_patterns": list(item.get("touched_patterns") or [])[:12],
+                    "body": str(item.get("body") or "")[:4000],
                 }
-                for item in existing_playbooks[:24]
+                for item in existing_playbooks[:16]
             ],
             "trace": trace.as_prompt_dict(),
         }
@@ -320,12 +325,16 @@ class PlaybookDistillerLLM:
                 {
                     "id": str(item.get("id") or ""),
                     "kind": str(item.get("kind") or "workflow"),
+                    "status": str(item.get("status") or "draft"),
                     "title": str(item.get("title") or ""),
-                    "summary": str(item.get("summary") or "")[:200],
-                    "tools_used": list(item.get("tools_used") or [])[:8],
-                    "skills_used": list(item.get("skills_used") or [])[:8],
+                    "summary": str(item.get("summary") or "")[:300],
+                    "triggers": list(item.get("triggers") or [])[:12],
+                    "tools_used": list(item.get("tools_used") or [])[:16],
+                    "skills_used": list(item.get("skills_used") or [])[:16],
+                    "touched_patterns": list(item.get("touched_patterns") or [])[:12],
+                    "body": str(item.get("body") or "")[:4000],
                 }
-                for item in existing_playbooks[:24]
+                for item in existing_playbooks[:16]
             ],
             "sessions": compact_sessions,
         }
