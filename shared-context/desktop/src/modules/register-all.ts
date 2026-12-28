@@ -14,7 +14,6 @@ import { generalSettingsModule } from "./settings/general";
 import { modelsSettingsModule } from "./settings/models";
 import { permissionsSettingsModule } from "./settings/permissions";
 import { workspacesSettingsModule } from "./settings/workspaces";
-import { workModule } from "./work";
 
 let registered = false;
 
@@ -32,7 +31,6 @@ export function registerAllModules(): void {
   registerModule(overviewModule);
   registerModule(inboxModule);
   registerModule(changesModule);
-  registerModule(workModule);
   registerModule(designsModule);
 
   // Knowledge & Team

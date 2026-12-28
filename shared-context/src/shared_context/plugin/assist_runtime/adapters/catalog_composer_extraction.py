@@ -129,21 +129,7 @@ def work_fact_analysis_schema() -> dict[str, Any]:
 def _plugin_llm_work_fact_analysis(
     payload: Mapping[str, Any],
 ) -> Mapping[str, Any]:
-    # Reuse the existing strict Plugin LLM transport, quota, deadline and
-    # provider-slot enforcement.  This adapter adds a new closed task/schema;
-    # it does not create a second provider client or an unbudgeted LLM path.
-    from shared_context.plugin.public_project_work_progress.llm import (
-        request_progress_json,
-    )
-
-    return request_progress_json(
-        system=_WORK_FACT_SYSTEM,
-        task=_WORK_FACT_EXTRACTION_TASK,
-        schema=work_fact_analysis_schema(),
-        rules=_WORK_FACT_RULES,
-        payload=payload,
-        max_completion_tokens=8_000,
-    )
+    raise ComposerContractError("public_project_work_route_retired")
 
 
 def _analysis_content(value: Any) -> str:

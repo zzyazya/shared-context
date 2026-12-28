@@ -25,7 +25,7 @@ from .service_control import (
 
 SIDECAR_SERVICE_NAME = "shared-context-sidecar"
 SIDECAR_SERVICE_CONTRACT = "shared_context_sidecar_http.v1"
-SIDECAR_BUILD_CONTRACT = "shared_context_clean_cutover.v4"
+SIDECAR_BUILD_CONTRACT = "shared_context_v4_md_first.v1"
 
 # The health contract is deliberately explicit.  A listening TCP port or the
 # package version alone is not enough to prove that the running Sidecar can
@@ -34,6 +34,7 @@ SIDECAR_SCHEMA_VERSIONS: dict[str, str] = {
     "local_artifact_registry": "local_artifact_registry.v11",
     "conversation_governance": "conversation_governance.v8",
     "conversation_inbox": "conversation_inbox.v3",
+    "playbooks_local": "playbooks_local.v1",
     "user_distillation": "user_distillation.v17",
     "route_semantic_leases": "route_semantic_leases.v2",
     "user_handbook_read_selector": USER_HANDBOOK_READ_SELECTOR_VERSION,

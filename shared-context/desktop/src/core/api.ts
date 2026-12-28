@@ -198,6 +198,11 @@ export const api = {
   teamFeedback: (body: Record<string, unknown>) => sidecarPost("/desktop/team/feedback", body),
   teamDesignAction: (body: Record<string, unknown>) => sidecarPost("/desktop/team/design/action", body),
   teamMethodsAction: (body: Record<string, unknown>) => sidecarPost("/desktop/team/methods/action", body),
+  distillPlaybooksNow: (body: Record<string, unknown> = {}) => sidecarPost("/desktop/playbooks/distill", body),
+  teamPlanesStatus: () => sidecarGet("/desktop/team/planes/status"),
+  teamPlanesReindex: (plane = "all") => sidecarPost("/desktop/team/planes/reindex", { plane }),
+  teamPlanesReset: (body: { plane: string; project_id?: string; confirmed: boolean }) =>
+    sidecarPost("/desktop/team/planes/reset", body),
   teamBrief: (projectId: string, moduleTopic: string) =>
     sidecarGet<{ status: string; brief_markdown?: string; counts?: Record<string, number>; error?: string }>(
       `/desktop/team/brief?project=${encodeURIComponent(projectId)}&module=${encodeURIComponent(moduleTopic)}`,

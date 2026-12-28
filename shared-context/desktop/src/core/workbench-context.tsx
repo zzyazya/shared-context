@@ -108,7 +108,15 @@ function loadInitialTabs(): WorkbenchTabState[] {
     if (raw) {
       const parsed = JSON.parse(raw) as WorkbenchTabState[];
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.filter((t) => t && typeof t.moduleId === "string" && typeof t.tabId === "string");
+        const valid = parsed
+          .filter((t) => t && typeof t.moduleId === "string" && typeof t.tabId === "string")
+          .map((t) => {
+            const mod = moduleRegistry.get(t.moduleId);
+            if (!mod) return null;
+            return { ...t, title: mod.title };
+          })
+          .filter((t): t is WorkbenchTabState => t !== null);
+        if (valid.length > 0) return valid;
       }
     }
   } catch {

@@ -69,10 +69,6 @@ def test_host_start_stop_only_operates_broker_and_keeps_existing_credentials(tmp
     home, team, root = host_state(tmp_path)
     broker_host.register_host(home, team, root)
     calls = []
-    monkeypatch.setattr(
-        "shared_context.central.public_project_work.assert_public_project_work_control_schema",
-        lambda paths: calls.append(("schema", paths.root, paths.team_root)),
-    )
 
     def start(mode, **arguments):
         calls.append(("start", mode, arguments))
@@ -87,7 +83,7 @@ def test_host_start_stop_only_operates_broker_and_keeps_existing_credentials(tmp
     config_before = (home / "config.json").read_bytes()
     result = broker_host.control_host("start", registration(root))
     assert result["status"] == "already_running" and result["pid"] == 123
-    assert calls[1] == ("start", "broker", {
+    assert calls[0] == ("start", "broker", {
         "home": home, "team_home": team, "host": "0.0.0.0", "port": 8766,
         "token": "test-broker-token",
     })
@@ -98,31 +94,11 @@ def test_host_start_stop_only_operates_broker_and_keeps_existing_credentials(tmp
     assert not (home / "identity.json").exists()
 
 
-def test_host_does_not_stop_or_start_on_schema_incompatibility(tmp_path, monkeypatch):
-    home, team, root = host_state(tmp_path)
-    broker_host.register_host(home, team, root)
-
-    def incompatible(_paths):
-        raise RuntimeError("public_project_work_control_schema_reset_required")
-
-    monkeypatch.setattr(
-        "shared_context.central.public_project_work.assert_public_project_work_control_schema", incompatible,
-    )
-    monkeypatch.setattr(service_manager, "start_service", lambda *_args, **_kwargs: pytest.fail("must not start"))
-    monkeypatch.setattr(service_manager, "stop_service", lambda *_args, **_kwargs: pytest.fail("must not stop"))
-    with pytest.raises(RuntimeError, match="schema_reset_required"):
-        broker_host.control_host("start", registration(root))
-
-
 @pytest.mark.parametrize("stop_status", ["stopped", "unverified"])
 def test_restart_requires_compatible_schema_and_verified_stop(tmp_path, monkeypatch, stop_status):
     home, team, root = host_state(tmp_path)
     broker_host.register_host(home, team, root)
     events = []
-    monkeypatch.setattr(
-        "shared_context.central.public_project_work.assert_public_project_work_control_schema",
-        lambda _paths: events.append("schema"),
-    )
 
     def start(*_args, **_kwargs):
         repeated = "start" in events
@@ -136,7 +112,7 @@ def test_restart_requires_compatible_schema_and_verified_stop(tmp_path, monkeypa
     monkeypatch.setattr(service_manager, "start_service", start)
     monkeypatch.setattr(service_manager, "stop_service", stop)
     result = broker_host.control_host("start", registration(root))
-    assert events == ["schema", "start", "stop"] + (["start"] if stop_status == "stopped" else [])
+    assert events == ["start", "stop"] + (["start"] if stop_status == "stopped" else [])
     assert result["status"] == ("started" if stop_status == "stopped" else "unverified")
 
 

@@ -5,8 +5,8 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from .generated_assets import (
-    CentralGeneratedAssetRepository,
+from .designs_vault import (
+    CentralDesignVaultRepository as CentralGeneratedAssetRepository,
     GeneratedAssetValidationError,
     GeneratedRouteDecision,
 )

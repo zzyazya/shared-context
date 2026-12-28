@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from datetime import datetime
 import os
 import secrets
 import socket
@@ -261,7 +262,7 @@ def service_status(
     except (TypeError, ValueError):
         pid = 0
     pid_invalid = bool(record) and (pid <= 0 or isinstance(raw_pid, bool))
-    alive = process_alive(pid) if pid else False
+    alive = recorded_process_alive(pid, record) if pid else False
     result: dict[str, Any] = {
         "status": "stopped",
         "mode": mode,
@@ -547,9 +548,18 @@ def _start_service_owned(
             creationflags=creationflags,
             startupinfo=startupinfo,
         )
+    process_identity = windows_process_identity(process.pid) if os.name == "nt" else None
     record = {
         "mode": mode,
         "pid": process.pid,
+        **(
+            {
+                "pid_create_time_100ns": process_identity["create_time_100ns"],
+                "pid_image_name": process_identity["image_name"],
+            }
+            if process_identity
+            else {}
+        ),
         "service_instance_id": service_instance_id,
         "host": host,
         "port": selected_port,
@@ -852,7 +862,7 @@ def _stop_service_owned(
             "record_path": str(path),
             "record_retained": True,
         }
-    if not pid or not process_alive(pid):
+    if not pid or not recorded_process_alive(pid, record):
         if path.exists():
             path.unlink()
         return {"status": "stopped", "mode": mode, "reason": "not_running"}
@@ -1080,15 +1090,140 @@ def process_alive(pid: int) -> bool:
         return False
 
 
+def _windows_kernel32() -> Any:
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
 def windows_process_alive(pid: int) -> bool:
+    from ctypes import wintypes
+
     process_query_limited_information = 0x1000
-    handle = ctypes.windll.kernel32.OpenProcess(process_query_limited_information, False, pid)
+    kernel32 = _windows_kernel32()
+    handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
     if not handle:
         return False
     try:
-        exit_code = ctypes.c_ulong()
-        if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+        exit_code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
             return False
-        return exit_code.value == 259
+        return int(exit_code.value) == 259
     finally:
-        ctypes.windll.kernel32.CloseHandle(handle)
+        kernel32.CloseHandle(handle)
+
+
+def windows_process_identity(pid: int) -> dict[str, Any] | None:
+    """Return Windows creation time (100ns ticks) and executable basename for a live PID."""
+
+    if os.name != "nt" or int(pid or 0) <= 0:
+        return None
+    from ctypes import wintypes
+
+    process_query_limited_information = 0x1000
+    kernel32 = _windows_kernel32()
+    handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+    if not handle:
+        return None
+    try:
+        exit_code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or int(exit_code.value) != 259:
+            return None
+        creation = wintypes.FILETIME()
+        exit_ft = wintypes.FILETIME()
+        kernel_ft = wintypes.FILETIME()
+        user_ft = wintypes.FILETIME()
+        create_ticks = 0
+        if kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_ft),
+            ctypes.byref(kernel_ft),
+            ctypes.byref(user_ft),
+        ):
+            create_ticks = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+        size = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(size.value)
+        image_path = ""
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            image_path = buf.value
+        return {
+            "create_time_100ns": create_ticks,
+            "image_path": image_path,
+            "image_name": Path(image_path).name.lower() if image_path else "",
+        }
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _normalize_exe_stem(name: str) -> str:
+    base = Path(str(name or "").strip()).name.lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
+def recorded_process_alive(pid: int, record: Mapping[str, Any] | None) -> bool:
+    """Verify PID is alive and not an unrelated Windows process that reused a dead PID."""
+
+    if not process_alive(pid):
+        return False
+    if os.name != "nt" or not isinstance(record, Mapping):
+        return True
+    identity = windows_process_identity(pid)
+    if identity is None:
+        # Inconclusive (e.g. unit test monkeypatching process_alive or insufficient access):
+        # fall back conservatively to process_alive.
+        return True
+
+    recorded_ticks = record.get("pid_create_time_100ns")
+    live_ticks = int(identity.get("create_time_100ns") or 0)
+    if recorded_ticks and live_ticks:
+        try:
+            if int(recorded_ticks) != live_ticks:
+                return False
+        except (TypeError, ValueError):
+            pass
+
+    live_stem = _normalize_exe_stem(str(identity.get("image_name") or ""))
+    expected_name = str(record.get("pid_image_name") or "").strip()
+    if not expected_name:
+        command = record.get("command")
+        if isinstance(command, (list, tuple)) and command:
+            expected_name = str(command[0] or "").strip()
+    expected_stem = _normalize_exe_stem(expected_name)
+    if live_stem and expected_stem and live_stem != expected_stem:
+        return False
+
+    started_at = str(record.get("started_at") or "").strip()
+    if started_at and live_ticks and not recorded_ticks:
+        try:
+            started_unix = datetime.fromisoformat(started_at).timestamp()
+            live_unix = (live_ticks - 116444736000000000) / 10_000_000.0
+            if abs(live_unix - started_unix) > 120.0:
+                return False
+        except ValueError:
+            pass
+    return True

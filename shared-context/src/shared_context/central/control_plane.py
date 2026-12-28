@@ -1,12 +1,23 @@
+"""Central Governance Control Plane (v4 — MD-First, Plane-Isolated).
+
+Composition root for:
+- Route 1: ``CentralArtifactRegistry`` (derived manifest/grant index for local files)
+- Route 2: ``CentralDesignVaultRepository`` + ``DesignProposalEngine`` (MD-First designs)
+- Route 3: ``CentralPlaybooksService`` (MD-First personal workflow playbooks)
+- Admin: ``CentralPlaneManager`` (independent per-plane reindex/reset; identity protected)
+
+Legacy ``public_project_work`` and heavyweight 4-stage ``user_distillation``
+have been retired.
+"""
+
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import math
 import threading
-import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..contracts.governance import (
     AuthenticatedPrincipal,
@@ -15,6 +26,7 @@ from ..contracts.governance import (
     GovernedScopeDirectory,
     GovernedScopeProjector,
 )
+from ..contracts.llm_transport import int_env
 from ..contracts.models import ProjectRecord
 from ..contracts.paths import ContextPaths
 from .artifact_registry import (
@@ -25,29 +37,18 @@ from .artifact_registry import (
     artifact_command_scope_operations,
     artifact_steward_batching_enabled,
 )
-from .artifact_owner_control import CentralArtifactOwnerControl
 from .broker import TeamBroker
 from .design_canonical import CentralDesignCanonicalDecider
 from .design_member_resolver import CentralDesignMemberResolver
 from .design_strategy import DesignGeneratedRouteStrategy
-from .generated_assets import (
-    CentralGeneratedAssetRepository,
-    GeneratedDecisionStaleError,
+from .designs_vault import (
+    CentralDesignVaultRepository,
+    DesignProposalEngine,
     GeneratedAssetTextQualityError,
-    GeneratedProposalEngine,
+    GeneratedDecisionStaleError,
 )
-from .user_handbook import UserCollaborationHandbook
-from .user_control import UserKnowledgeControlPlane
-from .user_knowledge import (
-    CentralUserQuotaExceeded,
-    UserKnowledgeGeneratedStrategy,
-    central_user_budget_limits,
-)
-from .user_route_permissions import UserDistillationRoutePermissionStore
-from .method_component_resolver import CentralMethodComponentResolver
-from .public_project_work import PublicProjectWorkService
-from datetime import datetime, timezone
-from ..contracts.llm_transport import int_env
+from .plane_manager import CentralPlaneManager
+from .playbooks import CentralPlaybooksService
 from .registry import central_steward_batch_size
 from .steward_llm import (
     DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS,
@@ -56,33 +57,31 @@ from .steward_llm import (
     central_background_timeout,
     central_cli_concurrency,
     central_cli_queue_seconds,
-    central_handbook_rerank,
     central_llm_timeout_seconds,
     load_llm_config,
 )
+from .user_route_permissions import UserDistillationRoutePermissionStore
 
 
 CENTRAL_GENERATED_COMMIT_ALLOWANCE_SECONDS = 10
 
 
 def generated_proposal_lease_seconds(slot_count: int, *, cli_budget: int = 0) -> int:
-    """Cover worst-case serialized partition waits plus one commit allowance."""
-
     if cli_budget:
-        return max(300, (2 * cli_budget + CENTRAL_GENERATED_COMMIT_ALLOWANCE_SECONDS) * max(1, slot_count))
-    per_slot = (
-        math.ceil(
-            central_llm_timeout_seconds(
-                DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS
-            )
+        return max(
+            300,
+            (2 * cli_budget + CENTRAL_GENERATED_COMMIT_ALLOWANCE_SECONDS)
+            * max(1, slot_count),
         )
+    per_slot = (
+        math.ceil(central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS))
         + CENTRAL_GENERATED_COMMIT_ALLOWANCE_SECONDS
     )
     return max(300, per_slot * max(1, int(slot_count)))
 
 
 class CentralGovernanceControlPlane:
-    """Single composition root for final Generated, Artifact and User control paths."""
+    """Single composition root for Artifacts, MD-First Designs, and MD-First Playbooks."""
 
     def __init__(
         self,
@@ -91,12 +90,15 @@ class CentralGovernanceControlPlane:
         endpoint_credentials: EndpointCredentialRegistry | None = None,
         project_records: Iterable[ProjectRecord] = (),
         broker: TeamBroker | None = None,
+        member_profile_getter: Callable[[str, str], Mapping[str, Any]] | None = None,
     ) -> None:
         self.paths = paths if isinstance(paths, ContextPaths) else ContextPaths(Path(paths))
         self.broker = broker
         self._cli_source_offset = 0
         supplied_projects = tuple(project_records)
-        self.endpoint_credentials = endpoint_credentials or EndpointCredentialRegistry(self.paths)
+        self.endpoint_credentials = endpoint_credentials or EndpointCredentialRegistry(
+            self.paths
+        )
         if broker is not None:
             self.scope_directory = broker.scope_directory
             self.scope_projector = broker.project_service.scope_projector
@@ -105,62 +107,33 @@ class CentralGovernanceControlPlane:
             self.scope_directory = GovernedScopeDirectory(self.paths)
             self.scope_projector = GovernedScopeProjector(self.scope_directory)
             self.project_service = None
-            self.scope_projector.rebuild_projects(supplied_projects)
+            if supplied_projects:
+                self.scope_projector.rebuild_projects(supplied_projects)
+
         self.artifact_registry = CentralArtifactRegistry(
             self.paths.team_root / "artifact-registry"
         )
-        self.generated_repository = CentralGeneratedAssetRepository(
+        self.generated_repository = CentralDesignVaultRepository(
             self.paths,
             scope_directory=self.scope_directory,
         )
-        standalone_projects = {
-            item.project_id: item for item in supplied_projects
-        }
-        self.public_project_work = PublicProjectWorkService(
+        self.designs = self.generated_repository
+        self.user_route_permissions = UserDistillationRoutePermissionStore(self.paths)
+        self.playbooks = CentralPlaybooksService(
             self.paths,
             scope_directory=self.scope_directory,
-            project_provider=(
-                self.project_service.registry.find_project
-                if self.project_service is not None
-                else standalone_projects.get
-            ),
-            generated_repository=self.generated_repository,
+            route_permissions=self.user_route_permissions,
+            member_profile_getter=member_profile_getter,
         )
-        self.user_route_permissions = UserDistillationRoutePermissionStore(
-            self.paths
-        )
-        self.proposal_engine = GeneratedProposalEngine(self.generated_repository)
+        self.proposal_engine = DesignProposalEngine(self.generated_repository)
         self.design_canonical_decider = CentralDesignCanonicalDecider(
             self.generated_repository
         )
         self.proposal_engine.register_strategy(
             DesignGeneratedRouteStrategy(
                 self.design_canonical_decider,
-                artifact_member_resolver=(
-                    self._resolve_design_artifact_members
-                ),
+                artifact_member_resolver=self._resolve_design_artifact_members,
             )
-        )
-        self.user_knowledge_strategy = UserKnowledgeGeneratedStrategy(
-            self.generated_repository,
-            scope_directory=self.scope_directory,
-            route_permissions=self.user_route_permissions,
-        )
-        self.proposal_engine.register_strategy(self.user_knowledge_strategy)
-        self.artifact_owner_control = CentralArtifactOwnerControl(
-            artifacts=self.artifact_registry,
-            generated=self.generated_repository,
-            scopes=self.scope_directory,
-            artifact_principal=self.artifact_principal,
-        )
-        self.component_resolver = (
-            CentralMethodComponentResolver(
-                self.artifact_registry,
-                broker,
-                self.artifact_principal,
-            )
-            if broker is not None
-            else None
         )
         self.design_member_resolver = (
             CentralDesignMemberResolver(
@@ -172,22 +145,18 @@ class CentralGovernanceControlPlane:
             if broker is not None
             else None
         )
-        self.user_control = UserKnowledgeControlPlane(
+        self.plane_manager = CentralPlaneManager(
             self.paths,
-            generated_repository=self.generated_repository,
-            scope_directory=self.scope_directory,
-            endpoint_credentials=self.endpoint_credentials,
-            artifact_control=self.artifact_owner_control,
-            budget=self.user_knowledge_strategy.budget,
+            playbooks_getter=lambda: self.playbooks,
+            designs_getter=lambda: self.designs,
+            artifacts_resetter=self._reset_artifacts_plane,
         )
-        self.user_handbook = UserCollaborationHandbook(
-            self.paths,
-            generated_repository=self.generated_repository,
-            scope_directory=self.scope_directory,
-            reranker=central_handbook_rerank,
-            component_resolver=self.component_resolver,
-            route_permissions=self.user_route_permissions,
-        )
+
+    def _reset_artifacts_plane(self) -> dict[str, Any]:
+        target = self.paths.team_root / "artifact-registry"
+        outcome = self.plane_manager._wipe_dir(target, "artifacts")
+        self.artifact_registry = CentralArtifactRegistry(target)
+        return outcome
 
     def _resolve_design_artifact_members(
         self,
@@ -196,32 +165,20 @@ class CentralGovernanceControlPlane:
     ) -> list[dict[str, Any]]:
         route_payload = dict(proposal.get("route_payload", {}))
         manifest = dict(route_payload.get("manifest", {}))
-        governed_scope_ref = str(
-            manifest.get("governed_scope_ref", "")
-        )
+        governed_scope_ref = str(manifest.get("governed_scope_ref", ""))
         artifact_principal = self.artifact_principal(principal)
         resolved: list[dict[str, Any]] = []
         for member in manifest.get("artifact_members", []):
             artifact_ref = dict(member.get("artifact_ref", {}))
             if str(member.get("governed_scope_ref", "")) != governed_scope_ref:
-                raise ValueError(
-                    "design_artifact_member_governed_scope_mismatch"
-                )
+                raise ValueError("design_artifact_member_governed_scope_mismatch")
             resolved.append(
                 self.artifact_registry.resolve_generated_design_member(
                     artifact_principal,
-                    origin_endpoint_id=str(
-                        proposal.get("origin_endpoint_id", "")
-                    ),
-                    local_artifact_id=str(
-                        artifact_ref.get("artifact_id", "")
-                    ),
-                    artifact_view_id=str(
-                        artifact_ref.get("artifact_view_id", "")
-                    ),
-                    full_version_digest=str(
-                        member.get("full_version_digest", "")
-                    ),
+                    origin_endpoint_id=str(proposal.get("origin_endpoint_id", "")),
+                    local_artifact_id=str(artifact_ref.get("artifact_id", "")),
+                    artifact_view_id=str(artifact_ref.get("artifact_view_id", "")),
+                    full_version_digest=str(member.get("full_version_digest", "")),
                     governed_scope_ref=governed_scope_ref,
                 )
             )
@@ -240,10 +197,7 @@ class CentralGovernanceControlPlane:
         if not operations or any(not item for item in operations):
             raise ValueError("artifact_scope_operation_required")
         snapshots = [
-            self.scope_directory.collect_authorized_governed_scopes(
-                principal,
-                item,
-            )
+            self.scope_directory.collect_authorized_governed_scopes(principal, item)
             for item in operations
         ]
         scopes_by_ref = [
@@ -257,10 +211,7 @@ class CentralGovernanceControlPlane:
         authorized_refs = set(scopes_by_ref[0])
         for values in scopes_by_ref[1:]:
             authorized_refs.intersection_update(values)
-        scope_items = [
-            scopes_by_ref[0][scope_ref]
-            for scope_ref in sorted(authorized_refs)
-        ]
+        scope_items = [scopes_by_ref[0][scope_ref] for scope_ref in sorted(authorized_refs)]
         scope_refs = frozenset(
             str(item.get("scope_ref", ""))
             for item in scope_items
@@ -277,12 +228,9 @@ class CentralGovernanceControlPlane:
             if item.get("scope_ref") and int(item.get("acl_version", 0) or 0) > 0
         }
         scope_lifecycle_epochs = {
-            str(item.get("scope_ref", "")): int(
-                item.get("lifecycle_epoch", 0) or 0
-            )
+            str(item.get("scope_ref", "")): int(item.get("lifecycle_epoch", 0) or 0)
             for item in scope_items
-            if item.get("scope_ref")
-            and int(item.get("lifecycle_epoch", 0) or 0) > 0
+            if item.get("scope_ref") and int(item.get("lifecycle_epoch", 0) or 0) > 0
         }
         return AuthenticatedArtifactPrincipal(
             user_id=principal.user_id,
@@ -308,9 +256,7 @@ class CentralGovernanceControlPlane:
         self,
         command_id: str,
     ) -> tuple[dict[str, str], AuthenticatedArtifactPrincipal]:
-        descriptor = self.artifact_registry.command_execution_descriptor(
-            command_id
-        )
+        descriptor = self.artifact_registry.command_execution_descriptor(command_id)
         try:
             endpoint_principal = (
                 self.endpoint_credentials.principal_for_registered_endpoint(
@@ -351,10 +297,7 @@ class CentralGovernanceControlPlane:
         limit: int = 100,
     ) -> dict[str, Any]:
         projections = {
-            operation: self.artifact_command_principal(
-                principal,
-                operation,
-            )
+            operation: self.artifact_command_principal(principal, operation)
             for operation in COMMAND_OPERATIONS
         }
         return self.artifact_registry.list_reviews(
@@ -370,18 +313,11 @@ class CentralGovernanceControlPlane:
         decision: str,
         expected_status_cursor: int,
     ) -> dict[str, Any]:
-        descriptor = self.artifact_registry.command_execution_descriptor(
-            command_id
-        )
-        reviewer = self.artifact_command_principal(
-            principal,
-            descriptor["operation"],
-        )
+        descriptor = self.artifact_registry.command_execution_descriptor(command_id)
+        reviewer = self.artifact_command_principal(principal, descriptor["operation"])
         current_submitter = None
         if decision == "accept":
-            _, current_submitter = self._current_artifact_command_submitter(
-                command_id
-            )
+            _, current_submitter = self._current_artifact_command_submitter(command_id)
         return self.artifact_registry.resolve_review(
             command_id,
             decision,
@@ -396,16 +332,11 @@ class CentralGovernanceControlPlane:
         command_id: str,
         expected_status_cursor: int,
     ) -> dict[str, Any]:
-        descriptor = self.artifact_registry.command_execution_descriptor(
-            command_id
-        )
+        descriptor = self.artifact_registry.command_execution_descriptor(command_id)
         return self.artifact_registry.withdraw_command(
             command_id,
             expected_status_cursor,
-            self.artifact_command_principal(
-                principal,
-                descriptor["operation"],
-            ),
+            self.artifact_command_principal(principal, descriptor["operation"]),
         )
 
     def cancel_artifact_command(
@@ -414,45 +345,32 @@ class CentralGovernanceControlPlane:
         command_id: str,
         expected_status_cursor: int,
     ) -> dict[str, Any]:
-        descriptor = self.artifact_registry.command_execution_descriptor(
-            command_id
-        )
+        descriptor = self.artifact_registry.command_execution_descriptor(command_id)
         return self.artifact_registry.cancel_command(
             command_id,
             expected_status_cursor,
-            self.artifact_command_principal(
-                principal,
-                descriptor["operation"],
-            ),
+            self.artifact_command_principal(principal, descriptor["operation"]),
         )
 
     def process_fast_once(self, *, limit: int = 100) -> dict[str, Any]:
-        """Drain non-LLM Artifact commands without waiting for governance.
-
-        Durable command application, canonical view creation, terminal
-        receipts, initial deterministic search documents, and Steward job
-        enqueueing all belong to this latency-sensitive plane.  No Central
-        Steward request is made here.
-        """
+        """Drain non-LLM Artifact commands and keep MarkdownVault indexes fresh."""
 
         worker_id = f"central_{uuid.uuid4().hex}"
         artifact = self._process_artifact_commands(
             worker_id,
             limit=max(1, min(int(limit), 100)),
         )
-        progress = self.public_project_work.process_pending(
-            limit=max(1, min(int(limit), 100))
-        )
+        # Keep MD-First vault indexes fresh (picks up manual disk edits/deletes)
+        playbooks_sync = self.playbooks.vault.sync_index()
+        designs_sync = self.designs.vault.sync_index()
         partial_reasons: list[str] = []
         if int(artifact.get("retryable", 0) or 0) > 0:
             partial_reasons.append("artifact_retryable")
-        if progress.get("status") == "partial":
-            partial_reasons.append("public_project_work_retryable")
         return {
             "status": "partial" if partial_reasons else "ok",
             "partial_reasons": partial_reasons,
             "artifact": artifact,
-            "public_project_work": progress,
+            "vault_sync": {"playbooks": playbooks_sync, "designs": designs_sync},
         }
 
     def process_llm_once(
@@ -461,13 +379,7 @@ class CentralGovernanceControlPlane:
         limit_per_route: int = 20,
         max_concurrency: int = 8,
     ) -> dict[str, Any]:
-        """Run all Central LLM governance in one bounded concurrency pool.
-
-        Generic Steward, Generated Proposal, and Artifact Steward work are
-        independent. They can run at the same time, but the pool is the global
-        concurrency limit for this worker pass. Generated and Artifact leases
-        are claimed only when an executor slot can start them immediately.
-        """
+        """Run Central LLM governance (Generic Steward, Design Proposals, Artifact Steward)."""
 
         worker_id = f"central_llm_{uuid.uuid4().hex}"
         limit = max(1, min(int(limit_per_route), 100))
@@ -477,67 +389,58 @@ class CentralGovernanceControlPlane:
         batch_size = central_steward_batch_size()
         if config.api_protocol == "codex_cli":
             concurrency = min(concurrency, central_cli_concurrency())
-            cli_budget = math.ceil(central_background_timeout(config, DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)) + central_cli_queue_seconds()
-            batch_size = min(batch_size, int_env(
-                "SHARED_CONTEXT_CENTRAL_CLI_BATCH_SIZE", default=3, minimum=1, maximum=8,
-            ))
-        replay_retention = (
-            self.user_knowledge_strategy.budget.prune_replay_results()
-        )
+            cli_budget = (
+                math.ceil(
+                    central_background_timeout(
+                        config, DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS
+                    )
+                )
+                + central_cli_queue_seconds()
+            )
+            batch_size = min(
+                batch_size,
+                int_env(
+                    "SHARED_CONTEXT_CENTRAL_CLI_BATCH_SIZE",
+                    default=3,
+                    minimum=1,
+                    maximum=8,
+                ),
+            )
+
         route_scopes = sorted(self.proposal_engine.strategies)
         generated_claimed: dict[str, list[Mapping[str, Any]]] = {
-            route_scope: [] for route_scope in route_scopes
+            rs: [] for rs in route_scopes
         }
-        generated: dict[str, Any] = {}
-        for route_scope in route_scopes:
-            quota_released = 0
-            if (
-                route_scope == "user_distillation"
-                and not bool(
-                    central_user_budget_limits(self.paths)[
-                        "budget_enabled"
-                    ]
-                )
-            ):
-                quota_released = (
-                    self.proposal_engine.release_quota_deferred(route_scope)
-                )
-            generated[route_scope] = {
+        generated: dict[str, Any] = {
+            rs: {
                 "claimed": 0,
                 "completed": 0,
                 "quota_deferred": 0,
-                "quota_released": quota_released,
                 "retryable": 0,
                 "failed": 0,
             }
-
-        generic = {
+            for rs in route_scopes
+        }
+        generic: dict[str, Any] = {
             "status": "not_configured",
             "processed": [],
             "remaining_retryable": 0,
         }
         steward_claimed: list[Mapping[str, Any]] = []
-        generated_futures: dict[str, list[Any]] = {
-            route_scope: [] for route_scope in route_scopes
-        }
-        generated_partition_locks: dict[
-            tuple[str, str], threading.Lock
-        ] = {}
+        generated_futures: dict[str, list[Any]] = {rs: [] for rs in route_scopes}
+        generated_partition_locks: dict[tuple[str, str], threading.Lock] = {}
         steward_futures: list[Any] = []
+
         with ThreadPoolExecutor(
             max_workers=concurrency,
             thread_name_prefix="central-llm",
         ) as executor:
             generic_future = None
             if self.broker is not None:
-                # Process one configured Generic Steward batch per pass. This
-                # prevents a long Generic backlog from serially blocking the
-                # Generated and Artifact planes.
                 generic_future = executor.submit(
                     self._process_generic_maintenance,
                     min(limit, batch_size),
                 )
-
             immediately_available = concurrency - (
                 1 if generic_future is not None else 0
             )
@@ -551,19 +454,17 @@ class CentralGovernanceControlPlane:
 
             remaining_slots = min(limit, immediately_available)
             generated_lease_seconds = generated_proposal_lease_seconds(
-                remaining_slots, cli_budget=cli_budget,
+                remaining_slots, cli_budget=cli_budget
             )
             source_order = [
-                *(
-                    ("generated", route_scope)
-                    for route_scope in route_scopes
-                ),
+                *(("generated", rs) for rs in route_scopes),
                 ("artifact", "artifact_steward"),
             ]
-            if cli_budget:
+            if cli_budget and source_order:
                 offset = self._cli_source_offset % len(source_order)
                 source_order = source_order[offset:] + source_order[:offset]
                 self._cli_source_offset = (offset + 1) % len(source_order)
+
             while remaining_slots > 0:
                 claimed_in_round = 0
                 for source_kind, source_name in source_order:
@@ -580,10 +481,7 @@ class CentralGovernanceControlPlane:
                             continue
                         item = claimed[0]
                         generated_claimed[source_name].append(item)
-                        partition_key = self._generated_partition_key(
-                            source_name,
-                            item,
-                        )
+                        partition_key = self._generated_partition_key(source_name, item)
                         partition_lock = generated_partition_locks.setdefault(
                             (source_name, partition_key),
                             threading.Lock(),
@@ -598,11 +496,7 @@ class CentralGovernanceControlPlane:
                         )
                     else:
                         use_batch = artifact_steward_batching_enabled()
-                        steward_batch_limit = (
-                            min(limit, batch_size)
-                            if use_batch
-                            else 1
-                        )
+                        steward_batch_limit = min(limit, batch_size) if use_batch else 1
                         claimed = self.artifact_registry.claim_steward_jobs(
                             worker_id,
                             limit=steward_batch_limit,
@@ -639,14 +533,14 @@ class CentralGovernanceControlPlane:
                     generic_future,
                     failure_reason="generic_maintenance_exception",
                 )
-            for route_scope in route_scopes:
+            for rs in route_scopes:
                 outcomes = [
                     self._future_string_result(future)
-                    for future in generated_futures[route_scope]
+                    for future in generated_futures[rs]
                 ]
-                generated[route_scope].update(
+                generated[rs].update(
                     {
-                        "claimed": len(generated_claimed[route_scope]),
+                        "claimed": len(generated_claimed[rs]),
                         "completed": outcomes.count("completed"),
                         "quota_deferred": outcomes.count("quota_deferred"),
                         "retryable": outcomes.count("retryable"),
@@ -664,15 +558,6 @@ class CentralGovernanceControlPlane:
                 else:
                     steward_outcomes.append(str(batch_outcomes))
 
-        try:
-            handbook_index = self.user_handbook.maintenance_rebuild_if_needed()
-        except Exception as exc:
-            handbook_index = {
-                "status": "error",
-                "error_type": type(exc).__name__,
-                "reason": str(exc),
-            }
-
         steward = {
             "claimed": len(steward_claimed),
             "completed": steward_outcomes.count("completed"),
@@ -685,27 +570,18 @@ class CentralGovernanceControlPlane:
         ) > 0:
             partial_reasons.append("generic_retryable")
         if any(
-            int(item.get("quota_deferred", 0) or 0) > 0
-            or int(item.get("retryable", 0) or 0) > 0
-            for item in generated.values()
+            int(item.get("retryable", 0) or 0) > 0 for item in generated.values()
         ):
             partial_reasons.append("generated_retryable")
-        if any(
-            int(item.get("failed", 0) or 0) > 0
-            for item in generated.values()
-        ):
+        if any(int(item.get("failed", 0) or 0) > 0 for item in generated.values()):
             partial_reasons.append("generated_failed")
         if int(steward.get("retryable", 0) or 0) > 0:
             partial_reasons.append("artifact_steward_retryable")
-        if handbook_index.get("status") == "error":
-            partial_reasons.append("user_handbook_index_retryable")
         return {
             "status": "partial" if partial_reasons else "ok",
             "partial_reasons": partial_reasons,
             "generic": generic,
             "generated": generated,
-            "user_handbook_index": handbook_index,
-            "replay_retention": replay_retention,
             "artifact_steward": steward,
             "max_concurrency": concurrency,
         }
@@ -716,8 +592,6 @@ class CentralGovernanceControlPlane:
         limit_per_route: int = 8,
         max_concurrency: int = 8,
     ) -> dict[str, Any]:
-        """One explicit full maintenance pass used by tests and CLI flows."""
-
         fast = self.process_fast_once(limit=limit_per_route)
         llm = self.process_llm_once(
             limit_per_route=limit_per_route,
@@ -725,10 +599,7 @@ class CentralGovernanceControlPlane:
         )
         partial_reasons = list(
             dict.fromkeys(
-                [
-                    *fast.get("partial_reasons", []),
-                    *llm.get("partial_reasons", []),
-                ]
+                [*fast.get("partial_reasons", []), *llm.get("partial_reasons", [])]
             )
         )
         return {
@@ -736,13 +607,11 @@ class CentralGovernanceControlPlane:
             "partial_reasons": partial_reasons,
             "generic": llm["generic"],
             "generated": llm["generated"],
-            "user_handbook_index": llm["user_handbook_index"],
-            "replay_retention": llm["replay_retention"],
             "artifact": {
                 **dict(fast["artifact"]),
                 "steward": dict(llm["artifact_steward"]),
             },
-            "public_project_work": dict(fast["public_project_work"]),
+            "vault_sync": fast["vault_sync"],
             "max_concurrency": llm["max_concurrency"],
         }
 
@@ -752,10 +621,7 @@ class CentralGovernanceControlPlane:
         *,
         limit: int,
     ) -> dict[str, Any]:
-        artifact_claimed = self.artifact_registry.claim_commands(
-            worker_id,
-            limit=limit,
-        )
+        artifact_claimed = self.artifact_registry.claim_commands(worker_id, limit=limit)
         artifact_completed = 0
         for command in artifact_claimed:
             command_id = str(command["command_id"])
@@ -765,9 +631,7 @@ class CentralGovernanceControlPlane:
                         str(command["principal_endpoint_id"])
                     )
                 )
-                if endpoint_principal.user_id != str(
-                    command["principal_user_id"]
-                ):
+                if endpoint_principal.user_id != str(command["principal_user_id"]):
                     raise EndpointCredentialError(
                         "artifact_command_endpoint_owner_changed"
                     )
@@ -782,9 +646,6 @@ class CentralGovernanceControlPlane:
                 )
                 artifact_completed += 1
             except (EndpointCredentialError, CentralArtifactPermissionDenied) as exc:
-                # Authentication/scope denial is not retryable: the durable
-                # submit-time snapshot is never a capability to outlive the
-                # current endpoint or GovernedScope authority.
                 self.artifact_registry.reject_claimed_command(
                     command_id,
                     worker_id,
@@ -864,126 +725,34 @@ class CentralGovernanceControlPlane:
         route_scope: str,
         item: Mapping[str, Any],
     ) -> str:
+        del route_scope
         proposal = dict(item["proposal"])
-        status = dict(item["status"])
         proposal_id = str(proposal["proposal_id"])
-        lease_token = str(status.get("lease_token", ""))
-        coalesce_seconds = int_env(
-            "SHARED_CONTEXT_CENTRAL_PROPOSAL_COALESCE_SECONDS",
-            default=0,
-            minimum=0,
-            maximum=1800,
-        )
-        if coalesce_seconds > 0 and int(status.get("attempts", 0) or 0) <= 1:
-            submitted_raw = str(proposal.get("submitted_at", "")).strip()
-            if submitted_raw:
-                try:
-                    submitted_dt = datetime.fromisoformat(
-                        submitted_raw.replace("Z", "+00:00")
-                    )
-                    if submitted_dt.tzinfo is None:
-                        submitted_dt = submitted_dt.replace(tzinfo=timezone.utc)
-                    ready_epoch = int(submitted_dt.timestamp()) + coalesce_seconds
-                    if ready_epoch > int(time.time()):
-                        self.proposal_engine.mark_retryable(
-                            route_scope,
-                            proposal_id,
-                            lease_token=lease_token,
-                            error="proposal_coalesce_window",
-                            retry_after_epoch=ready_epoch,
-                        )
-                        return "retryable"
-                except ValueError:
-                    pass
+        attempts = max(1, int(item.get("attempts", 1) or 1))
         try:
-            principal = (
-                self.endpoint_credentials.principal_for_registered_endpoint(
-                    str(proposal.get("origin_endpoint_id", ""))
-                )
-            )
-            if principal.user_id != proposal.get("owner_user_id"):
-                raise PermissionError("proposal_owner_endpoint_mismatch")
-            self.proposal_engine.process(
-                principal,
-                proposal_id,
-                route_scope=route_scope,
-                lease_token=lease_token,
-            )
+            self.proposal_engine.process(item)
             return "completed"
-        except CentralUserQuotaExceeded as exc:
+        except (
+            CentralStewardLLMUnavailable,
+            CentralStewardLLMInvalidResponse,
+            GeneratedDecisionStaleError,
+            TimeoutError,
+            OSError,
+            GeneratedAssetTextQualityError,
+        ) as exc:
+            delay = min(3600, 30 * (2 ** min(5, attempts - 1)))
             self.proposal_engine.mark_retryable(
-                route_scope,
                 proposal_id,
-                lease_token=lease_token,
-                error=f"quota_deferred:{exc}",
-                retry_after_epoch=int(time.time()) + 3600,
+                f"{type(exc).__name__}:{exc}",
+                delay_seconds=delay,
             )
-            return "quota_deferred"
-        except CentralStewardLLMUnavailable as exc:
-            return self._retry_generated_transient(
-                route_scope,
-                proposal_id,
-                lease_token=lease_token,
-                error=exc,
-                status=status,
-            )
-        except CentralStewardLLMInvalidResponse as exc:
-            return self._retry_generated_transient(
-                route_scope,
-                proposal_id,
-                lease_token=lease_token,
-                error=exc,
-                status=status,
-            )
-        except GeneratedDecisionStaleError as exc:
-            return self._retry_generated_transient(
-                route_scope,
-                proposal_id,
-                lease_token=lease_token,
-                error=exc,
-                status=status,
-            )
-        except (TimeoutError, OSError, GeneratedAssetTextQualityError) as exc:
-            return self._retry_generated_transient(
-                route_scope,
-                proposal_id,
-                lease_token=lease_token,
-                error=exc,
-                status=status,
-            )
+            return "retryable"
         except Exception as exc:
             self.proposal_engine.mark_failed(
-                route_scope,
                 proposal_id,
-                lease_token=lease_token,
-                error=f"{type(exc).__name__}:{exc}",
+                f"{type(exc).__name__}:{exc}",
             )
             return "failed"
-
-    @staticmethod
-    def _generated_retry_after_epoch(status: Mapping[str, Any]) -> int:
-        attempts = max(1, int(status.get("attempts", 1) or 1))
-        delay = min(3600, 60 * (2 ** min(6, attempts - 1)))
-        return int(time.time()) + delay
-
-    def _retry_generated_transient(
-        self,
-        route_scope: str,
-        proposal_id: str,
-        *,
-        lease_token: str,
-        error: BaseException,
-        status: Mapping[str, Any],
-    ) -> str:
-        error_text = f"{type(error).__name__}:{error}"
-        self.proposal_engine.mark_retryable(
-            route_scope,
-            proposal_id,
-            lease_token=lease_token,
-            error=error_text,
-            retry_after_epoch=self._generated_retry_after_epoch(status),
-        )
-        return "retryable"
 
     def _generated_partition_key(
         self,
@@ -993,24 +762,16 @@ class CentralGovernanceControlPlane:
         proposal = dict(item.get("proposal", {}))
         proposal_id = str(proposal.get("proposal_id", ""))
         try:
-            principal = (
-                self.endpoint_credentials.principal_for_registered_endpoint(
-                    str(proposal.get("origin_endpoint_id", ""))
-                )
+            pinfo = dict(item.get("principal") or {})
+            principal = AuthenticatedPrincipal(
+                user_id=str(pinfo.get("user_id") or ""),
+                endpoint_id=str(pinfo.get("endpoint_id") or ""),
+                team_id=str(pinfo.get("team_id") or "default"),
+                roles=tuple(pinfo.get("roles") or ()),
             )
-            if principal.user_id != proposal.get("owner_user_id"):
-                raise PermissionError("proposal_owner_endpoint_mismatch")
             strategy = self.proposal_engine.strategies[route_scope]
-            partition_key = str(
-                strategy.partition_key(proposal, principal)
-            )
-            if not partition_key:
-                raise ValueError("generated_strategy_partition_key_required")
-            return partition_key
+            return str(strategy.partition_key(proposal, principal)) or f"p:{proposal_id}"
         except Exception:
-            # Invalid proposals still need the normal processor to persist a
-            # retryable error. Isolating them by proposal id prevents an
-            # invalid partition hint from blocking unrelated valid work.
             return f"invalid:{proposal_id}"
 
     def _process_generated_proposal_in_partition(

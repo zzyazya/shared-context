@@ -291,8 +291,8 @@ def test_runtime_contract_rejects_missing_final_demo_schema(
 @pytest.mark.parametrize(
     ("mode", "build_contract"),
     [
-        ("broker", "shared_context_clean_cutover.v5"),
-        ("sidecar", "shared_context_clean_cutover.v4"),
+        ("broker", "shared_context_v4_md_first.v1"),
+        ("sidecar", "shared_context_v4_md_first.v1"),
     ],
 )
 def test_runtime_contract_requires_exact_schema_map_and_service_build(
@@ -1391,3 +1391,46 @@ def test_failed_start_record_cleanup_is_pid_and_instance_cas(
 
     assert removed is False
     assert JsonStore(paths).read_json(record_path, {})["pid"] == 7002
+
+
+def test_stale_reused_pid_is_treated_as_stopped_and_cleaned_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows PID reuse detection test")
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    record_path = service_record_path(paths, "broker")
+    JsonStore(paths).write_json(
+        record_path,
+        {
+            "mode": "broker",
+            "pid": 53768,
+            "pid_create_time_100ns": 133000000000000000,
+            "pid_image_name": "python.exe",
+            "host": "0.0.0.0",
+            "port": 8766,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+            "launch_contract": expected_service_contract("broker"),
+        },
+    )
+    monkeypatch.setattr(service_manager, "process_alive", lambda _pid: True)
+    monkeypatch.setattr(
+        service_manager,
+        "windows_process_identity",
+        lambda _pid: {
+            "create_time_100ns": 134000000000000000,
+            "image_path": r"C:\Windows\System32\conhost.exe",
+            "image_name": "conhost.exe",
+        },
+    )
+
+    status = service_status("broker", paths.root, paths.team_root)
+    assert status["status"] == "stopped"
+
+    stopped = stop_service("broker", paths.root, paths.team_root)
+    assert stopped["status"] == "stopped"
+    assert stopped["reason"] == "not_running"
+    assert not record_path.exists()

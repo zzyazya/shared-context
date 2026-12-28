@@ -1,12 +1,33 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Activity, RefreshCw, Server, ShieldOff, Trash2 } from "lucide-react";
+import { Activity, Database, FolderOpen, RefreshCw, Server, Shield, ShieldOff, Trash2 } from "lucide-react";
 import { Badge, Button, Card, Spinner } from "@/components/ui/primitives";
 import { ConfirmDangerDialog } from "@/components/workbench/ConfirmDangerDialog";
 import { SettingPage, SettingRow, SettingSection } from "@/components/workbench/SettingSection";
-import { api, runHostBrokerAction } from "@/core/api";
+import { api, openLocalPath, runHostBrokerAction } from "@/core/api";
 import type { WorkbenchModule } from "@/core/module-types";
 import { useWorkbench } from "@/core/workbench-context";
 import { formatNumber, shortTime } from "@/lib/utils";
+
+interface PlaneInfo {
+  plane: string;
+  storage_kind: string;
+  protected: boolean;
+  resettable: boolean;
+  reindexable?: boolean;
+  root?: string;
+  doc_count?: number;
+  file_count?: number;
+}
+
+const PLANE_LABELS: Record<string, { title: string; desc: string }> = {
+  identity: { title: "身份与权限底座 (identity)", desc: "成员设备凭据、项目与 ACL；永受保护，业务重置绝不触碰" },
+  playbooks: { title: "实战操作流 (playbooks · MD Vault)", desc: "磁盘 .md 文件即真相，支持直接手改/删文件与 1 秒重建索引" },
+  designs: { title: "设计演进 (designs · MD Vault)", desc: "磁盘 .md 文件即真相，支持直接手改/删文件与 1 秒重建索引" },
+  artifacts: { title: "项目知识索引 (artifacts)", desc: "成员本地 Skill/Rule 安全 Manifest 派生注册表，清空后在线端自动重扫" },
+  handoffs: { title: "协作交接单 (handoffs)", desc: "收件箱交接记录、回复线程与 14 天临时变更包附件" },
+  conflicts: { title: "冲突雷达缓存 (conflicts)", desc: "72 小时软状态 Git WIP 快照，随时可清" },
+  feedback: { title: "质量反馈统计 (feedback)", desc: "有用 / 过时投票记录" },
+};
 
 interface EndpointItem {
   endpoint_id: string;
@@ -23,18 +44,21 @@ function HostBrokerView() {
   const { services, openTab, refreshAll, notify } = useWorkbench();
   const [endpoints, setEndpoints] = useState<EndpointItem[]>([]);
   const [diagnostics, setDiagnostics] = useState<Record<string, unknown> | null>(null);
+  const [planes, setPlanes] = useState<Record<string, PlaneInfo>>({});
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState("");
   const [cleanupPlan, setCleanupPlan] = useState<{ plan_digest: string; targets: string[] } | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<EndpointItem | null>(null);
+  const [planeResetTarget, setPlaneResetTarget] = useState<string | null>(null);
   const [epFilter, setEpFilter] = useState<"active" | "online" | "all" | "revoked">("active");
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [epRes, diagRes] = await Promise.allSettled([
+      const [epRes, diagRes, planesRes] = await Promise.allSettled([
         runHostBrokerAction("list-endpoints"),
         api.teamDiagnostics(),
+        api.teamPlanesStatus(),
       ]);
       if (epRes.status === "fulfilled" && Array.isArray((epRes.value as { endpoints?: unknown }).endpoints)) {
         setEndpoints((epRes.value as { endpoints: EndpointItem[] }).endpoints);
@@ -42,10 +66,46 @@ function HostBrokerView() {
       if (diagRes.status === "fulfilled") {
         setDiagnostics(diagRes.value as Record<string, unknown>);
       }
+      if (planesRes.status === "fulfilled" && (planesRes.value as { planes?: Record<string, PlaneInfo> }).planes) {
+        setPlanes((planesRes.value as { planes: Record<string, PlaneInfo> }).planes);
+      }
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const handlePlaneReindex = async (plane: string) => {
+    setBusy(`reindex:${plane}`);
+    try {
+      const res = await api.teamPlanesReindex(plane);
+      if (res.status === "ok") {
+        notify(`已从磁盘 .md 重建 ${plane} 派生索引`, "success");
+        await load();
+      } else {
+        notify(`重建索引失败：${String(res.error || res.reason || "")}`, "danger");
+      }
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handlePlaneResetConfirm = async () => {
+    if (!planeResetTarget) return;
+    setBusy(`reset:${planeResetTarget}`);
+    try {
+      const res = await api.teamPlanesReset({ plane: planeResetTarget, confirmed: true });
+      if (res.status === "ok") {
+        notify(`已独立清空数据面「${planeResetTarget}」，成员身份与设备凭据保持不变`, "success");
+        setPlaneResetTarget(null);
+        await load();
+        await refreshAll();
+      } else {
+        notify(`清空失败：${String(res.error || res.reason || "")}`, "danger");
+      }
+    } finally {
+      setBusy("");
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -235,6 +295,81 @@ function HostBrokerView() {
         })()}
       </SettingSection>
 
+      {/* v4 Plane-Isolated Storage Controls */}
+      {Object.keys(planes).length > 0 && (
+        <SettingSection
+          title="中央服数据面独立管理（v4 MD-First）"
+          description="可单独重建 .md 派生索引或独立清空任意业务数据面，绝不连坐成员身份、设备凭据与项目注册。"
+          actions={
+            <Button size="xs" variant="secondary" loading={busy === "reindex:all"} onClick={() => void handlePlaneReindex("all")}>
+              <Database className="w-3.5 h-3.5" /> 全部 MD 重建索引
+            </Button>
+          }
+        >
+          {Object.entries(planes).map(([key, info]) => {
+            const meta = PLANE_LABELS[key] || { title: key, desc: info.storage_kind };
+            const countText =
+              typeof info.doc_count === "number"
+                ? `${info.doc_count} 份 .md`
+                : typeof info.file_count === "number"
+                  ? `${info.file_count} 个文件`
+                  : "受保护底座";
+            return (
+              <SettingRow
+                key={key}
+                label={
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium">{meta.title}</span>
+                    <Badge tone={info.protected ? "success" : info.storage_kind === "markdown_vault" ? "accent" : "neutral"}>
+                      {info.protected ? (
+                        <span className="inline-flex items-center gap-1"><Shield className="w-3 h-3" /> 受保护</span>
+                      ) : (
+                        countText
+                      )}
+                    </Badge>
+                  </div>
+                }
+                description={
+                  <div className="space-y-0.5">
+                    <div>{meta.desc}</div>
+                    {info.root && <div className="font-mono text-[11px] opacity-75 selectable">{info.root}</div>}
+                  </div>
+                }
+                control={
+                  <div className="flex items-center gap-1.5">
+                    {info.root && (
+                      <Button size="xs" variant="ghost" onClick={() => void openLocalPath(info.root!)} title="在文件管理器中打开目录">
+                        <FolderOpen className="w-3.5 h-3.5" />
+                      </Button>
+                    )}
+                    {info.reindexable && (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        loading={busy === `reindex:${key}`}
+                        onClick={() => void handlePlaneReindex(key)}
+                      >
+                        重建索引
+                      </Button>
+                    )}
+                    {info.resettable && !info.protected && (
+                      <Button
+                        size="xs"
+                        variant="danger"
+                        loading={busy === `reset:${key}`}
+                        onClick={() => setPlaneResetTarget(key)}
+                      >
+                        独立清空
+                      </Button>
+                    )}
+                  </div>
+                }
+              />
+            );
+          })}
+        </SettingSection>
+      )}
+
       {/* Central Cleanup */}
       <SettingSection
         title="危险操作：清空中央服全部团队数据"
@@ -259,6 +394,16 @@ function HostBrokerView() {
         busy={busy === "revoke"}
         onConfirm={() => void handleRevoke()}
         onCancel={() => setRevokeTarget(null)}
+      />
+
+      <ConfirmDangerDialog
+        open={Boolean(planeResetTarget)}
+        title={`独立清空数据面「${planeResetTarget || ""}」？`}
+        description="仅清除该业务数据面内的文件/记录，所有同事的设备凭据、项目与工作区注册均完整保留，无需同事重新登记。"
+        confirmLabel="确认独立清空"
+        busy={Boolean(planeResetTarget && busy === `reset:${planeResetTarget}`)}
+        onConfirm={() => void handlePlaneResetConfirm()}
+        onCancel={() => setPlaneResetTarget(null)}
       />
 
       <ConfirmDangerDialog

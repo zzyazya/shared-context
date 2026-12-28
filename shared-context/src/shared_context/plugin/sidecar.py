@@ -20,9 +20,6 @@ from ..contracts.broker_runtime import (
     BROKER_SERVICE_CONTRACT,
     broker_contract_mismatches,
 )
-from ..contracts.assist_public_work import (
-    ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA,
-)
 from ..contracts.config import (
     broker_token,
     broker_url,
@@ -50,7 +47,6 @@ from ..contracts.design_subject_resolution import (
 from ..contracts.generated_read import (
     validate_canonical_generated_exact_read_response,
 )
-from ..contracts.handbook import validate_user_handbook_read_selector
 from ..contracts.identity import USER_ID_BODY, USER_ID_FORMAT, USER_ID_PATTERN, normalize_user_id
 from ..contracts.work_intent import (
     normalize_cli_permission_mode,
@@ -67,22 +63,7 @@ from ..contracts.query import (
     bounded_search_query_terms,
     validate_search_query,
 )
-from ..contracts.public_project_work import (
-    PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA,
-    PUBLIC_PROJECT_WORK_CONTRIBUTION_COMMAND_SCHEMA,
-    PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
-    PUBLIC_PROJECT_WORK_PARTICIPATION_PREVIEW_SELECTOR_VERSION,
-    PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA,
-    public_project_work_payload_hash,
-    validate_public_project_work_catalog_transaction,
-    validate_public_project_work_contribution_command,
-    validate_public_project_work_filters,
-    validate_public_project_work_query_cursor,
-    validate_public_project_work_participation_command,
-    validate_public_project_work_selector,
-    validate_public_project_work_target_selector,
-    validate_public_project_work_verification_command,
-)
+from ..contracts.playbooks import PLAYBOOK_ROUTE_SCOPE
 from ..contracts.models import (
     ContentStrategy,
     ContextEvent,
@@ -150,30 +131,10 @@ from .artifact_registry import (
 from .conversation_runtime import (
     ConversationGovernanceRuntime,
     DESIGN_OWNER_DIALOGUE_PROFILE,
-    PUBLIC_PROJECT_WORK_PROGRESS_PROFILE,
-    USER_WORK_ANCHOR_PROFILE,
-)
-from .public_project_work_progress import (
-    PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
-    TeamClientPublicProjectWorkBackgroundPort,
 )
 from .generated_assets import GeneratedProposalOutbox, LocalGeneratedAssetRepository
 from .design_thinking.artifacts import DesignArtifactInboxObserver
 from .governance_sync import GovernanceSyncService
-from .user_distillation import (
-    UserArtifactBindingReconciler,
-    UserDistillationStore,
-    UserGeneratedReceiptProjector,
-    UserKnowledgeCommandService,
-)
-from .user_distillation.adapters import UserArtifactRegistryAdapter
-from .user_handbook import (
-    HANDBOOK_CONSUMPTION_INTENTS,
-    HANDBOOK_INTENT_CARD_TYPES,
-    LocalUserHandbookIndex,
-    build_handbook_interpretation,
-    handbook_consumption_clarifications,
-)
 from .work_intent import WorkIntentService
 from .lease_heartbeat import LeaseLostError, lease_heartbeat
 from .llm_budget import (
@@ -384,40 +345,18 @@ class LocalSidecar:
             store=self.state.store,
         )
         self.generated_outboxes = {
-            route_scope: GeneratedProposalOutbox(
+            "design_thinking": GeneratedProposalOutbox(
                 self.paths,
-                route_scope,
+                "design_thinking",
                 store=self.state.store,
                 repository=self.local_generated_assets,
             )
-            for route_scope in ("design_thinking", "user_distillation")
         }
         self.scope_directory = GovernedScopeDirectory(
             self.paths,
             storage_plane="local_replica",
         )
-        self.user_distillation_store = UserDistillationStore(self.paths)
         self.work_intents = WorkIntentService(self.paths)
-        self.local_user_handbook = LocalUserHandbookIndex(
-            self.paths,
-            cards=self.user_distillation_store,
-            generated=self.local_generated_assets,
-        )
-        self.user_knowledge_commands = UserKnowledgeCommandService(
-            self.paths,
-            repository=self.local_generated_assets,
-            proposal_outbox=self.generated_outboxes["user_distillation"],
-            artifact_registry=self.local_artifact_registry,
-            scope_directory=self.scope_directory,
-            policy_provider=self.state.get_policies,
-            central_port=self.team if isinstance(self.team, HttpTeamBrokerClient) else None,
-            store=self.user_distillation_store,
-        )
-        user_artifacts = UserArtifactRegistryAdapter(
-            self.local_artifact_registry,
-            self.state,
-            self.scope_directory,
-        )
         design_artifacts = DesignArtifactInboxObserver(
             self.state,
             self.artifact_inbox,
@@ -426,14 +365,9 @@ class LocalSidecar:
             self.state,
             projection_profiles={
                 "design_thinking": DESIGN_OWNER_DIALOGUE_PROFILE,
-                PUBLIC_PROJECT_WORK_ROUTE_SCOPE: (
-                    PUBLIC_PROJECT_WORK_PROGRESS_PROFILE
-                ),
-                "user_distillation": USER_WORK_ANCHOR_PROFILE,
             },
             artifact_observers={
                 "design_thinking": design_artifacts.observe_document_changes,
-                "user_distillation": user_artifacts.observe_referenced_components
             },
         )
         self.governance_sync = GovernanceSyncService(
@@ -442,50 +376,22 @@ class LocalSidecar:
             artifact_registry=self.local_artifact_registry,
             scope_directory=self.scope_directory,
             policy_provider=self.state.get_policies,
-            generated_receipt_projectors={
-                "user_distillation": UserGeneratedReceiptProjector(
-                    self.user_distillation_store,
-                    self.local_generated_assets,
-                )
-            },
-            artifact_binding_reconcilers={
-                "user_distillation": UserArtifactBindingReconciler(
-                    store=self.user_distillation_store,
-                    repository=self.local_generated_assets,
-                    proposal_outbox=self.generated_outboxes[
-                        "user_distillation"
-                    ],
-                    artifacts=user_artifacts,
-                    scope_directory=self.scope_directory,
-                )
-            },
-            post_sync_maintenance=(
-                lambda current_identity, _result: (
-                    self.local_user_handbook.maintenance_rebuild_if_needed(
-                        current_identity.user_id
-                    )
-                )
-            ),
-        )
-        self.public_project_work_background = (
-            TeamClientPublicProjectWorkBackgroundPort(self.team)
         )
         route_services = RouteRuntimeServices(
             conversation_runtime=self.conversation_runtime,
-            public_project_work_background=(
-                self.public_project_work_background
-            ),
             generated_repository=self.local_generated_assets,
             generated_outboxes=self.generated_outboxes,
             artifact_registry=self.local_artifact_registry,
             artifact_inbox=self.artifact_inbox,
             scope_directory=self.scope_directory,
+            central_client=self.team,
+            project_resolver=self._resolve_project_id_for_workspace,
         )
         self.route_registry = build_default_route_registry(self.state, route_services)
-        self.public_project_work_progress_route = next(
+        self.playbooks_route = next(
             route
             for route in self.route_registry.all_routes()
-            if route.route_scope == PUBLIC_PROJECT_WORK_ROUTE_SCOPE
+            if route.route_scope == PLAYBOOK_ROUTE_SCOPE
         )
         self.event_dispatcher = ContextEventDispatcher(
             self.route_registry,
@@ -754,16 +660,246 @@ class LocalSidecar:
         self,
         owner_user_id: str,
     ) -> dict[str, Any]:
+        del owner_user_id
+        return {"status": "ok", "mode": "v4_md_playbooks"}
+
+    # ------------------------------------------------------------------
+    # v4 MD-First Playbooks & Admin Plane helpers
+    # ------------------------------------------------------------------
+    def _resolve_project_id_for_workspace(self, workspace: WorkspaceRecord) -> str:
+        identity = self.state.get_identity()
+        if identity is not None:
+            try:
+                principal = AuthenticatedPrincipal.from_identity(identity)
+                auth = self.scope_directory.collect_authorized_governed_scopes(
+                    principal, "read"
+                )
+                for s in auth.get("items", []) if isinstance(auth, Mapping) else ():
+                    if isinstance(s, Mapping) and s.get("scope_type") == "project":
+                        subj = str(s.get("subject_id") or "")
+                        if subj and workspace.workspace_id == subj:
+                            return subj
+            except Exception:
+                pass
+            if isinstance(self.team, HttpTeamBrokerClient):
+                try:
+                    projects = self.team.list_projects()
+                    for p in projects:
+                        if (
+                            workspace.workspace_id == p.project_id
+                            or workspace.workspace_id in set(p.workspace_ids or ())
+                            or workspace.workspace_id in set(p.aliases or ())
+                        ):
+                            return str(p.project_id)
+                except Exception:
+                    pass
+        return str(workspace.workspace_id or "")
+
+    def search_playbooks(
+        self,
+        *,
+        workspace_path: str = ".",
+        query: str = "",
+        member_id: str = "",
+        kind: str = "",
+        include_draft: bool = True,
+        limit: int = 6,
+        include_body: bool = False,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "results": [], "count": 0}
+        self.refresh_identity_binding()
+        project_id = ""
+        ws = self.state.find_workspace(workspace_path=Path(workspace_path))
+        if ws is not None:
+            project_id = self._resolve_project_id_for_workspace(ws)
         try:
-            return self.local_user_handbook.maintenance_rebuild_if_needed(
-                owner_user_id
+            return self.team.search_playbooks(
+                query=query,
+                project_id=project_id,
+                owner_user_id=member_id,
+                kind=kind,
+                include_draft=include_draft,
+                limit=limit,
+                include_body=include_body,
             )
         except Exception as exc:
             return {
-                "status": "error",
+                "status": "broker_unavailable",
                 "reason": f"{type(exc).__name__}:{exc}",
-                "retry_required": True,
+                "results": [],
+                "count": 0,
             }
+
+    def list_playbooks(
+        self,
+        *,
+        workspace_path: str = ".",
+        project_id: str = "",
+        owner_only: bool = False,
+        kind: str = "",
+        include_archived: bool = False,
+        include_body: bool = False,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "playbooks": [], "count": 0}
+        self.refresh_identity_binding()
+        pid = project_id
+        if not pid and workspace_path:
+            ws = self.state.find_workspace(workspace_path=Path(workspace_path))
+            if ws is not None:
+                pid = self._resolve_project_id_for_workspace(ws)
+        try:
+            return self.team.list_playbooks(
+                project_id=pid,
+                owner_user_id=(identity.user_id if owner_only else ""),
+                kind=kind,
+                include_archived=include_archived,
+                include_body=include_body,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "playbooks": [],
+                "count": 0,
+            }
+
+    def read_playbook(self, playbook_id: str) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        self.refresh_identity_binding()
+        try:
+            return self.team.read_playbook(playbook_id)
+        except Exception as exc:
+            return {"status": "error", "reason": f"{type(exc).__name__}:{exc}"}
+
+    def manage_playbook(
+        self,
+        action: str,
+        *,
+        workspace_path: str = ".",
+        playbook_id: str = "",
+        title: str = "",
+        summary: str = "",
+        body: str = "",
+        kind: str = "workflow",
+        visibility: str = "project",
+        triggers: list[str] | None = None,
+        tools_used: list[str] | None = None,
+        skills_used: list[str] | None = None,
+        touched_patterns: list[str] | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "reason": "shared_context_identity_required"}
+        self.refresh_identity_binding()
+        op = str(action or "").strip().casefold()
+        if op in {"list", "status"}:
+            return self.list_playbooks(
+                workspace_path=workspace_path,
+                owner_only=True,
+                include_archived=True,
+                include_body=(op == "status"),
+            )
+        if op in {"create", "teach", "draft"}:
+            ws = self.state.find_workspace(workspace_path=Path(workspace_path))
+            project_id = self._resolve_project_id_for_workspace(ws) if ws is not None else ""
+            payload: dict[str, Any] = {
+                "project_id": project_id,
+                "kind": kind or "workflow",
+                "status": "confirmed",
+                "visibility": visibility or ("project" if project_id else "private"),
+                "title": title,
+                "summary": summary,
+                "body": body,
+                "triggers": list(triggers or []),
+                "tools_used": list(tools_used or []),
+                "skills_used": list(skills_used or []),
+                "touched_patterns": list(touched_patterns or []),
+            }
+            if playbook_id:
+                payload["id"] = playbook_id
+            return self.team.upsert_playbook(payload)
+        if op in {"confirm", "archive", "revoke", "restore", "delete", "set_visibility", "edit", "correct"}:
+            if not playbook_id:
+                return {"status": "invalid_request", "reason": "playbook_id_required"}
+            mapped_op = "edit" if op == "correct" else op
+            updates: dict[str, Any] = {}
+            if title:
+                updates["title"] = title
+            if summary:
+                updates["summary"] = summary
+            if body:
+                updates["body"] = body
+            if kind:
+                updates["kind"] = kind
+            if visibility:
+                updates["visibility"] = visibility
+            if triggers is not None:
+                updates["triggers"] = list(triggers)
+            if tools_used is not None:
+                updates["tools_used"] = list(tools_used)
+            if skills_used is not None:
+                updates["skills_used"] = list(skills_used)
+            if touched_patterns is not None:
+                updates["touched_patterns"] = list(touched_patterns)
+            return self.team.playbook_action(
+                playbook_id,
+                mapped_op,
+                updates=updates or None,
+                expected_revision=expected_revision,
+            )
+        return {"status": "invalid_request", "reason": f"unknown_playbook_action:{op}"}
+
+    def distill_playbooks_now(
+        self,
+        *,
+        workspace_path: str = ".",
+        dry_run: bool = False,
+        max_sessions: int = 6,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        ws = self.state.find_workspace(workspace_path=Path(workspace_path))
+        if ws is None:
+            return {"status": "workspace_not_found", "workspace_path": workspace_path}
+        policies = self.state.get_policies()
+        return self.playbooks_route.distill_workspace(
+            identity,
+            ws,
+            policies,
+            dry_run=dry_run,
+            max_sessions=max_sessions,
+        )
+
+    def admin_planes_status(self) -> dict[str, Any]:
+        self.refresh_identity_binding()
+        return self.team.admin_planes_status()
+
+    def admin_planes_reindex(self, plane: str = "all") -> dict[str, Any]:
+        self.refresh_identity_binding()
+        return self.team.admin_planes_reindex(plane)
+
+    def admin_planes_reset(
+        self,
+        plane: str,
+        *,
+        project_id: str = "",
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        self.refresh_identity_binding()
+        try:
+            return self.team.admin_planes_reset(
+                plane, project_id=project_id, confirmed=confirmed
+            )
+        except Exception as exc:
+            return {"status": "error", "reason": f"{type(exc).__name__}:{exc}"}
 
     def _design_extraction_health(self) -> dict[str, Any]:
         try:
@@ -801,9 +937,10 @@ class LocalSidecar:
                 "url": central_url,
                 "transport": "http_broker" if central_url else "not_configured",
             },
-            "public_project_work_progress": (
-                self.public_project_work_progress_route.store.health()
-            ),
+            "playbooks": {
+                "route_scope": self.playbooks_route.route_scope,
+                "cursor_file": str(self.playbooks_route.cursors.path),
+            },
         }
 
     def inspect_background_recovery(
@@ -3002,59 +3139,27 @@ class LocalSidecar:
         }
         if draft_card is not None:
             intent["draft_card"] = dict(draft_card)
-        principal = AuthenticatedPrincipal.from_identity(identity)
-        try:
-            result = self.user_knowledge_commands.submit(principal, intent)
-            result["local_handbook_index"] = (
-                self._maintain_local_user_handbook(identity.user_id)
-            )
-            return result
-        except PermissionError as exc:
-            return {"status": "forbidden", "reason": str(exc), "command_id": command_id}
-        except (TypeError, ValueError) as exc:
-            return {"status": "invalid_request", "reason": str(exc), "command_id": command_id}
+        return {
+            "status": "retired",
+            "reason": "user_knowledge_commands_retired_use_manage_playbook",
+            "command_id": command_id,
+        }
 
     def retry_user_knowledge_command(self, command_id: str) -> dict[str, Any]:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required", "reason": "shared_context_identity_required"}
-        try:
-            result = self.user_knowledge_commands.retry(
-                AuthenticatedPrincipal.from_identity(identity),
-                command_id,
-            )
-            result["local_handbook_index"] = (
-                self._maintain_local_user_handbook(identity.user_id)
-            )
-            return result
-        except FileNotFoundError as exc:
-            return {"status": "not_found", "reason": str(exc), "command_id": command_id}
-        except PermissionError as exc:
-            return {"status": "forbidden", "reason": str(exc), "command_id": command_id}
-        except ValueError as exc:
-            return {"status": "invalid_request", "reason": str(exc), "command_id": command_id}
+        return {
+            "status": "retired",
+            "reason": "user_knowledge_commands_retired_use_manage_playbook",
+            "command_id": command_id,
+        }
 
     def get_user_knowledge_command_status(self, command_id: str) -> dict[str, Any]:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required", "reason": "shared_context_identity_required"}
-        current = self.user_distillation_store.get_owner_command(command_id)
-        if current is None or current.get("owner_user_id") != identity.user_id:
-            return {"status": "not_found", "command_id": command_id}
-        result = {
-            "status": "ok",
-            "command_id": command_id,
-            "operation": current.get("operation", ""),
-            "phase": current.get("phase", ""),
-            "status_cursor": int(current.get("status_cursor", 0) or 0),
-            "reason": current.get("reason", ""),
-            "updated_at": current.get("updated_at", ""),
-            "receipt": current.get("receipt"),
-        }
-        deletion = self.user_distillation_store.deletion_status(command_id)
-        if deletion is not None:
-            result["deletion_status"] = deletion
-        return result
+        return {"status": "not_found", "reason": "user_knowledge_commands_retired", "command_id": command_id}
 
     def _artifact_control_call(
         self,
@@ -3234,12 +3339,7 @@ class LocalSidecar:
                     "governance_sync",
                     lambda: self.governance_sync.sync_once(identity),
                 )
-                owner_controls = run_stage(
-                    "owner_controls",
-                    lambda: self.user_knowledge_commands.reconcile_pending(
-                        AuthenticatedPrincipal.from_identity(identity)
-                    ),
-                )
+                owner_controls = {"status": "ok", "mode": "v4_md_playbooks"}
             else:
                 owner_purge = {
                     "status": "authenticated_endpoint_required",
@@ -3367,12 +3467,7 @@ class LocalSidecar:
                     "retry_required": True,
                 }
             )
-        local_handbook_index = run_stage(
-            "local_handbook_index",
-            lambda: self.local_user_handbook.maintenance_rebuild_if_needed(
-                identity.user_id
-            ),
-        )
+        local_handbook_index = {"status": "ok", "mode": "v4_md_playbooks"}
         return {
             "status": "partial" if stage_failures else "ok",
             "durable_route_work": durable_work,
@@ -4002,9 +4097,6 @@ class LocalSidecar:
             "queued_projections": (
                 self.conversation_runtime.prune_expired_projection_payloads()
             ),
-            "user_distillation_replay": (
-                self.user_distillation_store.prune_replay_payloads()
-            ),
         }
 
     def _cover_service_reconcile_with_silence(
@@ -4060,165 +4152,8 @@ class LocalSidecar:
         return covered
 
     def _process_owner_purge_directives(self, identity: Identity) -> dict[str, Any]:
-        principal = AuthenticatedPrincipal.from_identity(identity)
-        try:
-            response = self.team.pending_owner_purge_directives()
-        except HTTPError as exc:
-            status = "authorization_failed" if exc.code in {401, 403} else "central_unavailable"
-            return {
-                "status": status,
-                "reason": f"HTTPError:{exc.code}:{exc.reason}",
-                "items": [],
-            }
-        except PermissionError as exc:
-            return {
-                "status": "authorization_failed",
-                "reason": f"{type(exc).__name__}:{exc}",
-                "items": [],
-            }
-        except Exception as exc:
-            return {
-                "status": "central_unavailable",
-                "reason": f"{type(exc).__name__}:{exc}",
-                "items": [],
-            }
-        if not isinstance(response, dict) or not isinstance(response.get("items"), list):
-            response_status = str(response.get("status", "")) if isinstance(response, dict) else ""
-            return {
-                "status": (
-                    "authorization_failed"
-                    if response_status in {"forbidden", "unauthorized"}
-                    else "central_unavailable"
-                    if response_status in {"broker_unavailable", "central_unavailable"}
-                    else "invalid_central_response"
-                ),
-                "reason": "owner_purge_directives_array_required",
-                "items": [],
-            }
-        results: list[dict[str, Any]] = []
-        for directive in response["items"]:
-            command_id = str(directive.get("command_id", "")) if isinstance(directive, dict) else ""
-            try:
-                if not isinstance(directive, dict):
-                    raise ValueError("owner_purge_directive_object_required")
-                acknowledgement = self.user_knowledge_commands.execute_purge_directive(
-                    principal,
-                    directive,
-                )
-            except Exception as exc:
-                results.append(
-                    {
-                        "command_id": command_id,
-                        "status": "retryable",
-                        "stage": "local_purge",
-                        "reason": f"{type(exc).__name__}:{exc}",
-                    }
-                )
-                continue
-            try:
-                acknowledgement_proof = {
-                    key: str(acknowledgement[key])
-                    for key in (
-                        "command_id",
-                        "endpoint_id",
-                        "endpoint_subject_hash",
-                        "directive_digest",
-                        "effect_digest",
-                        "acknowledgement_digest",
-                    )
-                }
-                central_ack = self.team.acknowledge_owner_purge(acknowledgement_proof)
-                if not isinstance(central_ack, dict):
-                    raise ConnectionError("owner_purge_ack_response_invalid")
-                if central_ack.get("command_id") != command_id:
-                    raise ConnectionError("owner_purge_ack_command_mismatch")
-                if central_ack.get("status") in {
-                    "broker_unavailable",
-                    "central_not_configured",
-                    "error",
-                    "invalid_request",
-                    "unauthorized",
-                }:
-                    raise ConnectionError(
-                        str(central_ack.get("reason") or central_ack.get("error") or central_ack["status"])
-                    )
-            except Exception as exc:
-                authorization_failure = isinstance(exc, PermissionError) or (
-                    isinstance(exc, HTTPError) and exc.code in {401, 403}
-                )
-                results.append(
-                    {
-                        "command_id": command_id,
-                        "status": "authorization_failed" if authorization_failure else "retryable",
-                        "stage": "central_ack",
-                        "reason": f"{type(exc).__name__}:{exc}",
-                    }
-                )
-                continue
-            local_completion: dict[str, Any] | None = None
-            current = self.user_distillation_store.get_owner_command(command_id)
-            if (
-                current
-                and current.get("owner_user_id") == principal.user_id
-                and current.get("payload", {}).get("endpoint_id")
-                == principal.endpoint_id
-                and not current.get("receipt")
-            ):
-                try:
-                    local_completion = self.user_knowledge_commands.retry(
-                        principal,
-                        command_id,
-                    )
-                except Exception as exc:
-                    results.append(
-                        {
-                            "command_id": command_id,
-                            "status": "retryable",
-                            "stage": "local_command_completion",
-                            "reason": f"{type(exc).__name__}:{exc}",
-                            "acknowledgement_digest": acknowledgement[
-                                "acknowledgement_digest"
-                            ],
-                            "central_receipt": central_ack,
-                        }
-                    )
-                    continue
-                if not local_completion.get("outcome"):
-                    results.append(
-                        {
-                            "command_id": command_id,
-                            "status": "retryable",
-                            "stage": "local_command_completion",
-                            "reason": str(
-                                local_completion.get("reason")
-                                or "local_owner_command_still_nonterminal"
-                            ),
-                            "acknowledgement_digest": acknowledgement[
-                                "acknowledgement_digest"
-                            ],
-                            "central_receipt": central_ack,
-                            "local_command": local_completion,
-                        }
-                    )
-                    continue
-            results.append(
-                {
-                    "command_id": command_id,
-                    "status": "completed",
-                    "acknowledgement_digest": acknowledgement["acknowledgement_digest"],
-                    "central_receipt": central_ack,
-                    "local_command": local_completion,
-                }
-            )
-        completed_count = len([item for item in results if item["status"] == "completed"])
-        retryable_count = len(results) - completed_count
-        return {
-            "status": "ok" if retryable_count == 0 else "partial",
-            "directive_count": len(response["items"]),
-            "completed_count": completed_count,
-            "retryable_count": retryable_count,
-            "items": results,
-        }
+        del identity
+        return {"status": "ok", "items": [], "mode": "v4_md_playbooks"}
 
     def _emit_long_silence_events(self, identity: Identity) -> list[dict[str, Any]]:
         threshold = background_silence_threshold_seconds()
@@ -6680,30 +6615,18 @@ class LocalSidecar:
                 default=["clean"],
             ),
         }
-        if owner_user_id == identity.user_id and not _central_shared_only:
-            self._maintain_local_user_handbook(identity.user_id)
-            local_result = self.local_user_handbook.search(
-                identity.user_id,
-                query_payload,
-                limit=limit,
-            )
-        else:
-            local_result = {
-                "status": "not_applicable",
-                "reason": (
-                    "assist_shared_handbook_requires_central_grant"
-                    if _central_shared_only
-                    else "non_owner_local_handbook_not_applicable"
-                ),
-                "retryable": False,
-                "results": [],
-                "count": 0,
-                "candidate_scan_budget": 0,
-                "candidate_scanned": 0,
-                "truncated": False,
-                "index_kind": "",
-                "catalog_version": "",
-            }
+        local_result = {
+            "status": "not_applicable",
+            "reason": "local_user_handbook_retired_use_playbooks",
+            "retryable": False,
+            "results": [],
+            "count": 0,
+            "candidate_scan_budget": 0,
+            "candidate_scanned": 0,
+            "truncated": False,
+            "index_kind": "",
+            "catalog_version": "",
+        }
         if not policies.team_broker_enabled:
             central_result: dict[str, Any] = {
                 "status": "disabled",
@@ -7548,16 +7471,11 @@ class LocalSidecar:
         if identity is None:
             return identity_required_for_central_usage(query=query)
         if selected["source"] == "local":
-            result = self.local_user_handbook.read_exact(
-                identity.user_id,
-                selected,
-                operation=operation,
-                query=query,
-                start_line=start_line,
-                line_count=line_count,
-            )
-            target_id = str(selected["local_resource_id"])
-            exact_value = int(selected["local_revision"])
+            return {
+                "status": "not_found",
+                "reason": "local_user_handbook_retired_use_read_playbook",
+                "handbook_read_selector": selected,
+            }
         elif not self.state.get_policies().team_broker_enabled:
             return {
                 "status": "owner_offline",
@@ -7795,50 +7713,11 @@ class LocalSidecar:
         line_count: int,
         max_results: int,
     ) -> dict[str, Any]:
-        snapshot = self.local_user_handbook.exact_revision_manifest(
-            identity.user_id,
-            selector,
-        )
-        if snapshot.get("status") != "ok":
-            return {
-                **snapshot,
-                "components": [],
-                "component_count": 0,
-            }
-        if snapshot.get("resource_type") != "user_method_playbook":
-            raise ValueError("handbook_components_require_method_playbook")
-        manifest = dict(snapshot.get("manifest", {}))
-        components = [
-            dict(item)
-            for item in manifest.get("method_components", [])
-            if isinstance(item, Mapping)
-            and str(item.get("step_key", "")) == step_key
-        ][:50]
-        resolved = [
-            self._resolve_local_user_handbook_component(
-                identity,
-                item,
-                operation=operation,
-                query=query,
-                start_line=start_line,
-                line_count=line_count,
-                max_results=max_results,
-            )
-            for item in components
-        ]
         return {
-            "status": "ok",
-            "source": "local",
-            "local_resource_id": selector["local_resource_id"],
-            "local_revision": selector["local_revision"],
-            "local_content_hash": selector["local_content_hash"],
-            "step_key": step_key,
-            "operation": operation,
-            "components": resolved,
-            "component_count": len(resolved),
-            "lazy_step_only": True,
-            "handbook_read_selector": dict(selector),
-            "raw_evidence_read": False,
+            "status": "not_found",
+            "reason": "local_user_handbook_retired_use_playbooks",
+            "components": [],
+            "component_count": 0,
         }
 
     def _resolve_local_user_handbook_component(

@@ -11,7 +11,7 @@ MCP_SURFACE_LEGACY = "legacy"
 MCP_SURFACE_ALL = "all"
 McpSurface = Literal["consumer", "legacy", "all"]
 
-# v2 ultra-lean cross-Host consumer surface (11 flat tools, <12k chars total).
+# v2 ultra-lean cross-Host consumer surface (9 flat tools, <10k chars total).
 V2_CONSUMER_MCP_TOOL_NAMES = (
     "shared_context_setup",
     "consult_context",
@@ -20,8 +20,6 @@ V2_CONSUMER_MCP_TOOL_NAMES = (
     "handoff_work_intent",
     "inbox_work_intents",
     "manage_my_methods",
-    "query_project_progress",
-    "update_project_progress",
     "get_module_brief",
     "review_conflicts",
 )

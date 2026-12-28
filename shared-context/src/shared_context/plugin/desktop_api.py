@@ -340,6 +340,8 @@ class DesktopControlApi:
             return self.team_brief(project_id=q("project"), module=q("module")[:120])
         if path == "/desktop/team/diagnostics":
             return self.team_diagnostics()
+        if path == "/desktop/team/planes/status":
+            return self.team_planes_status()
         return {"status": "not_found", "path": path}
 
     def handle_post(self, raw_path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -420,6 +422,12 @@ class DesktopControlApi:
             return self.team_design_action(body)
         if path == "/desktop/team/methods/action":
             return self.team_methods_action(body)
+        if path == "/desktop/playbooks/distill":
+            return self.distill_playbooks(body)
+        if path == "/desktop/team/planes/reindex":
+            return self.team_planes_reindex(body)
+        if path == "/desktop/team/planes/reset":
+            return self.team_planes_reset(body)
         return {"status": "not_found", "path": path}
 
     # ------------------------------------------------------------------
@@ -1695,19 +1703,91 @@ class DesktopControlApi:
             return {"status": "unavailable", "error": str(exc)}
 
     def team_methods_action(self, body: dict[str, Any]) -> dict[str, Any]:
-        pid = str(body.get("project_id") or "").strip()
-        item_id = str(body.get("item_id") or "").strip()
-        ref = self._resolve_cached_reference(pid, item_id)
-        if not ref or ref[0] != "method":
-            return {"status": "conflict", "error": "方法卡片已过期，请刷新列表"}
-        selector = ref[1]
-        if body.get("canonical_resource_id") and body["canonical_resource_id"] != selector["canonical_resource_id"]:
-            return {"status": "conflict", "error": "方法卡片已变更，请刷新列表"}
         action = str(body.get("action") or "").strip().lower()
-        if action not in {"confirm", "revoke"}:
-            return {"status": "invalid_request", "error": "无效的个人方法操作"}
+        if action == "create":
+            payload = dict(body.get("playbook") or body)
+            try:
+                res = self._broker_caller()("/playbooks/upsert", {"playbook": payload})
+                if res.get("status") == "ok":
+                    self.events.publish("state_changed", {"scope": "methods", "action": "create"})
+                return res
+            except ProjectionUnavailable as exc:
+                return {"status": "unavailable", "error": str(exc)}
+
+        playbook_id = str(
+            body.get("playbook_id")
+            or body.get("canonical_resource_id")
+            or ""
+        ).strip()
+        if not playbook_id:
+            pid = str(body.get("project_id") or "").strip()
+            item_id = str(body.get("item_id") or "").strip()
+            ref = self._resolve_cached_reference(pid, item_id)
+            if ref and ref[0] in {"playbook", "method"}:
+                playbook_id = str(
+                    ref[1].get("playbook_id") or ref[1].get("canonical_resource_id") or ""
+                )
+        if not playbook_id:
+            return {"status": "conflict", "error": "流程卡片已过期，请刷新列表"}
+        if action not in {"confirm", "revoke", "archive", "restore", "edit", "set_visibility", "delete"}:
+            return {"status": "invalid_request", "error": "无效的实战流程操作"}
+        updates = {
+            k: v
+            for k, v in body.items()
+            if k not in {"project_id", "item_id", "playbook_id", "canonical_resource_id", "action", "expected_revision"}
+        }
+        req_body: dict[str, Any] = {"playbook_id": playbook_id, "action": action}
+        if updates:
+            req_body["updates"] = updates
+        if body.get("expected_revision") is not None:
+            req_body["expected_revision"] = int(body["expected_revision"])
         try:
-            return self._broker_caller()("/web/methods/action", {**selector, "action": action})
+            res = self._broker_caller()("/playbooks/action", req_body)
+            if res.get("status") == "ok":
+                self.events.publish("state_changed", {"scope": "methods", "action": action, "playbook_id": playbook_id})
+            return res
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+
+    def distill_playbooks(self, body: dict[str, Any]) -> dict[str, Any]:
+        ws_path = str(body.get("workspace_path") or "").strip()
+        if not ws_path:
+            enabled = [w for w in self.sidecar.state.list_workspaces() if w.enabled and w.root_path]
+            ws_path = enabled[0].root_path if enabled else "."
+        result = self.sidecar.distill_playbooks_now(
+            workspace_path=ws_path,
+            dry_run=bool(body.get("dry_run", False)),
+            max_sessions=int(body.get("max_sessions", 6) or 6),
+        )
+        if result.get("created") or result.get("updated"):
+            self.events.publish("state_changed", {"scope": "methods", "action": "distill"})
+        return result
+
+    def team_planes_status(self) -> dict[str, Any]:
+        try:
+            return self._broker_caller()("/admin/planes/status", {})
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+
+    def team_planes_reindex(self, body: dict[str, Any]) -> dict[str, Any]:
+        plane = str(body.get("plane") or "all").strip()
+        try:
+            return self._broker_caller()("/admin/planes/reindex", {"plane": plane})
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+
+    def team_planes_reset(self, body: dict[str, Any]) -> dict[str, Any]:
+        plane = str(body.get("plane") or "").strip()
+        project_id = str(body.get("project_id") or "").strip()
+        confirmed = bool(body.get("confirmed", False))
+        try:
+            res = self._broker_caller()(
+                "/admin/planes/reset",
+                {"plane": plane, "project_id": project_id, "confirmed": confirmed},
+            )
+            if res.get("status") == "ok":
+                self.events.publish("state_changed", {"scope": "planes", "plane": plane})
+            return res
         except ProjectionUnavailable as exc:
             return {"status": "unavailable", "error": str(exc)}
 

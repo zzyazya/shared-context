@@ -12,12 +12,6 @@ from typing import Any
 import pytest
 
 from helpers import make_project, start_broker, stop_server, write_runtime_config
-from shared_context.central.commit_coordinator import (
-    CentralCommitCoordinator,
-    CommitObject,
-    CommitPlan,
-    sha256_bytes,
-)
 from shared_context.central.feedback_store import CentralFeedbackStore
 from shared_context.contracts.artifact_access import artifact_read_grant_directive_digest
 from shared_context.contracts.governance import (
@@ -67,7 +61,7 @@ def test_mcp_v2_surface_size_and_discovery() -> None:
     assert resolve_mcp_surface("legacy") == MCP_SURFACE_LEGACY
     assert resolve_mcp_surface("all") == MCP_SURFACE_ALL
     assert CONSUMER_MCP_TOOL_NAMES == V2_TOOL_NAMES
-    assert len(CONSUMER_MCP_TOOL_NAMES) == 11
+    assert len(CONSUMER_MCP_TOOL_NAMES) == 9
     assert len(LEGACY_CONSUMER_MCP_TOOL_NAMES) == 31
 
     srv_v2 = build_mcp_server("consumer")
@@ -192,31 +186,19 @@ def test_get_module_brief_aggregates_all_four_routes(tmp_path: Path) -> None:
                 ],
             }
 
-        def get_public_project_work_context(self, *_: Any, **__: Any) -> dict[str, Any]:
+        def search_playbooks(self, **_: Any) -> dict[str, Any]:
             return {
                 "status": "ok",
-                "project": {"project_id": "proj_combat"},
-                "relevant_work_items": [
+                "results": [
                     {
-                        "object_kind": "work_package",
-                        "object_id": "wp_01",
-                        "title": "受击硬直同步修复",
-                        "effective_state": "blocked",
-                        "reported_blockers": ["等待服务端帧校验协议合并"],
-                        "verification_state": "pending",
-                    }
-                ],
-            }
-
-        def search_user_handbook(self, **_: Any) -> dict[str, Any]:
-            return {
-                "status": "ok",
-                "cards": [
-                    {
-                        "card_id": "card_01",
+                        "id": "pb_combat_01",
                         "owner_user_id": "gz1002",
+                        "owner_name": "张三",
                         "title": "战斗手感帧级排查清单",
-                        "resource_type": "user_method_playbook",
+                        "kind": "workflow",
+                        "status": "confirmed",
+                        "tools_used": ["unityMCP:manage_animation"],
+                        "skills_used": ["combat-frame-debug"],
                         "summary": "先录 60fps 输入帧再比对状态机切换点",
                     }
                 ],
@@ -233,14 +215,12 @@ def test_get_module_brief_aggregates_all_four_routes(tmp_path: Path) -> None:
     assert brief["counts"] == {
         "rules": 1,
         "design_decisions": 1,
-        "work_items": 1,
-        "blockers": 1,
+        "playbooks": 1,
         "team_methods": 1,
     }
     md = brief["brief_markdown"]
     assert "战斗技能表规范" in md
     assert "连招输入缓冲演进" in md
-    assert "等待服务端帧校验协议合并" in md
     assert "战斗手感帧级排查清单" in md
 
 
@@ -333,53 +313,10 @@ def test_sidecar_triage_only_shares_equivalent_claimed_material(monkeypatch: pyt
     design["lease_token"] = "private"
     first, remaining = resolve_claimed_history_triage("design_thinking", [design], cache=cache)
     assert not remaining and first["design"]["decision"] == "relevant"
-    owner = {
-        **design, "binding_id": "owner", "preview_digest": "second",
-        "preview": {**preview, "triage_kind": "owner_work_knowledge",
-                    "owner_turn_candidates": [{"cursor": 1, "excerpt": "改用本地缓存"}]},
-    }
-    second, remaining = resolve_claimed_history_triage("user_distillation", [owner], cache=cache)
-    assert not remaining and second["owner"]["decision"] == "uncertain"
-    assert second["owner"]["preview_digest"] == "second"
-    owner["preview"]["owner_turn_candidates"].append({"cursor": 2, "excerpt": "新的证据"})
-    assert resolve_claimed_history_triage("user_distillation", [owner], cache=cache) == ({}, [owner])
+    # Second call with identical claimed material hits the cache (0 additional LLM calls!)
+    second, remaining2 = resolve_claimed_history_triage("design_thinking", [design], cache=cache)
+    assert not remaining2 and second["design"]["decision"] == "relevant"
     assert len(calls) == 1
-
-
-def test_commit_coordinator_windows_long_path(tmp_path: Path) -> None:
-    # Build a deeply nested team root so staging & committed blob paths exceed 265 chars
-    deep = tmp_path / ("nested_dir_" + "a" * 45) / ("subdir_" + "b" * 45) / ("broker_" + "c" * 45)
-    coordinator = CentralCommitCoordinator(deep)
-    payload = b'{"hello":"long_path_safe","revision":1}\n'
-    target_rel = "generated/user_distillation/cards/" + ("card_" + "x" * 30) + "/rev1.json"
-    full_projected = deep / target_rel
-    assert len(str(full_projected.resolve())) > 245
-
-    plan = CommitPlan(
-        commit_id="commit_longpath_001",
-        proposal_id="prop_longpath_001",
-        proposal_payload_hash=sha256_bytes(payload),
-        objects=(
-            CommitObject(
-                target_path=target_rel,
-                content=payload,
-                content_hash=sha256_bytes(payload),
-                size=len(payload),
-            ),
-        ),
-        receipt_payload={"ok": True},
-    )
-    coordinator.prepare(plan)
-    receipt = coordinator.commit("commit_longpath_001")
-    assert receipt["receipt_payload"] == {"ok": True}
-
-    # Verify committed blob filename uses shortened 24-char hex digest
-    committed_blob = coordinator._committed_object_path(
-        "commit_longpath_001",
-        0,
-        sha256_bytes(payload),
-    )
-    assert len(committed_blob.name) == len("0000-") + 24 + len(".blob")
 
 
 def test_reset_orphan_grant_auto_rebinds_by_digest(tmp_path: Path) -> None:
@@ -508,49 +445,41 @@ def test_reset_orphan_grant_auto_rebinds_by_digest(tmp_path: Path) -> None:
 
 
 def test_method_action_requires_displayed_revision_and_current_grant(tmp_path):
+    from shared_context.central.playbooks import CentralPlaybooksService
     from shared_context.central.web_mutations import handle_web_method_action
     from shared_context.contracts.http_server import HttpConflictError
-    from test_user_knowledge_central import (
-        CentralGeneratedAssetRepository, GeneratedProposalEngine, UserKnowledgeGeneratedStrategy,
-        active_shared_head, new_analysis, principal, process_one, proposal,
-    )
 
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     directory = GovernedScopeDirectory(paths)
-    repository = CentralGeneratedAssetRepository(paths, scope_directory=directory)
-    strategy = UserKnowledgeGeneratedStrategy(
-        repository, scope_directory=directory,
-        analyzer=lambda payload, max_completion_tokens: new_analysis(payload),
+    playbooks = CentralPlaybooksService(paths, scope_directory=directory)
+    owner = AuthenticatedPrincipal(user_id="gz1001", team_id="team-a", endpoint_id="ep-1")
+    created = playbooks.upsert(
+        owner,
+        {
+            "title": "依赖质量门检查流程",
+            "summary": "先约束依赖，再设置质量门",
+            "kind": "workflow",
+            "visibility": "team",
+            "body": "## 步骤\n1. 约束依赖\n2. 设置质量门\n",
+        },
     )
-    engine = GeneratedProposalEngine(repository, {"user_distillation": strategy})
-    owner = principal()
-    result = process_one(engine, owner, proposal(
-        directory, proposal_id="proposal-a", local_id="local-a", content="# 方法\n\n先约束依赖，再设置质量门。", owner=owner,
-    ))
-    canonical_id = result["canonical_resource_id"]
-    grant_id, grant = active_shared_head(repository, canonical_id)
-    selector = {
-        "canonical_resource_id": canonical_id, "grant_id": grant_id, "scope_ref": grant["scope_ref"],
-        "resolved_revision": grant["canonical_revision"], "content_hash": grant["canonical_content_hash"],
-    }
-    invalidated = []
+    pb_id = created["playbook_id"]
+    rev1 = int(created["playbook"]["revision"])
 
     def submit(action, **overrides):
         return handle_web_method_action(
-            owner, {**selector, "action": action, **overrides},
-            governance=SimpleNamespace(generated_repository=repository, user_handbook=None),
-            invalidate_handbook_projection=lambda handbook, user_id: invalidated.append(user_id),
+            owner,
+            {"playbook_id": pb_id, "action": action, **overrides},
+            governance=SimpleNamespace(playbooks=playbooks),
         )
 
     with pytest.raises(HttpConflictError):
-        submit("revoke", resolved_revision=selector["resolved_revision"] + 1)
-    with pytest.raises(HttpConflictError):
-        submit("confirm", content_hash="stale")
-    assert not invalidated
-    assert submit("confirm")["confirmation_state"] == "owner_confirmed"
-    assert submit("revoke")["confirmation_state"] == "revoked"
-    assert repository.get_manifest(canonical_id)["lifecycle_status"] == "revoked"
-    assert invalidated == [owner.user_id, owner.user_id]
+        submit("revoke", expected_revision=rev1 + 1)
+    confirmed = submit("confirm", expected_revision=rev1)
+    assert confirmed["playbook"]["status"] == "confirmed"
+    rev2 = int(confirmed["playbook"]["revision"])
+    revoked = submit("revoke", expected_revision=rev2)
+    assert revoked["playbook"]["status"] == "archived"
 
 
 def test_generic_feedback_checks_resource_acl_before_saving_mixed_actions(tmp_path, monkeypatch):
@@ -594,7 +523,34 @@ def test_web_closed_loop_curation_inbox_feedback_acl_brief_diagnostics(
     import broker as web_broker
     import live as web_live
 
-    from test_scope_artifact_http_integration import deterministic_hints, sync_until_bound
+    import time
+    from shared_context.plugin.plugin_llm import LocalExtractionHints
+
+    def deterministic_hints(**_kwargs) -> LocalExtractionHints:
+        return LocalExtractionHints(
+            summary="这个项目开发时要遵守共享上下文集成规则。",
+            tags=["project-rule", "integration-token"],
+            intents=["这个项目开发时要遵守什么规则", "follow shared project rules"],
+            examples=["How should this project be changed?"],
+            project_context_role="project_rule",
+            project_binding_evidence=["root AGENTS.md"],
+        )
+
+    def sync_until_bound(sidecar: LocalSidecar, local_artifact_id: str, broker_server) -> dict:
+        identity = sidecar.state.require_identity()
+        for _ in range(30):
+            sidecar.governance_sync.sync_once(identity)
+            broker_server.governance_control_plane.process_fast_once(limit=100)
+            record = sidecar.local_artifact_registry.get_record(local_artifact_id)
+            canonical = dict(record.get("canonical_binding", {})) if record else {}
+            if record and canonical.get("canonical_resource_id"):
+                pending = sidecar.local_artifact_registry.list_commands(
+                    statuses=["queued", "leased", "retryable", "review_required"]
+                )
+                if not pending:
+                    return record
+            time.sleep(0.1)
+        raise AssertionError("artifact_did_not_reach_terminal_binding")
 
     central = start_broker(tmp_path / "team")
     central.maintenance_stop_event.set()

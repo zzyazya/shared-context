@@ -316,3 +316,23 @@ def atomic_replace(tmp: Path, target: Path) -> None:
             tmp.unlink()
         except FileNotFoundError:
             pass
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write ``data`` to a sibling temp file and atomically replace ``target``."""
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(
+        f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+        atomic_replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise

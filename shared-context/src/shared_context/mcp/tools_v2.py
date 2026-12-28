@@ -18,10 +18,10 @@ from .session_state import DEFAULT_ASSIST_SESSION_STORE, AssistSessionStore
 
 
 MCP_SERVER_INSTRUCTIONS_V2 = (
-    "shared-context MCP v2 (11 lean tools).\n"
-    "1. Call consult_context ONLY when shared rules, design history, work state, or a teammate's method may help. Skip purely local tasks.\n"
+    "shared-context MCP v2 (9 lean tools).\n"
+    "1. Call consult_context ONLY when shared project rules, design history, or teammates' proven workflows/playbooks and pitfalls may help (no teammate name required!). Skip purely local trivial tasks.\n"
     "2. Advisory only, never an approval gate: on empty/error/not-enabled, continue authorized local work; disclose only required shared-fact gaps.\n"
-    "3. Assist tickets are server-managed per (workspace, session_key): use mode='consult' to read/plan and mode='verify' with completion_claims before claiming completion.\n"
+    "3. When consult_context returns team_playbooks (with tools_used/skills_used), evaluate whether they fit the task and call read_context(resource_id='pb_...', operation='full_text') for step-by-step details.\n"
     "4. Use get_module_brief for one-shot module onboarding; use review_conflicts (check/review/status) before large edits or commits.\n"
     "5. For handoff_work_intent: clarify unclear recipient action once if needed; set include_local_changes='auto'/'paths' (with change_paths) when handing off local code/config/asset edits for review.\n"
     "6. Reply in plain human language; never expose internal ids, selectors, nonces, or tool narration."
@@ -35,8 +35,6 @@ V2_TOOL_NAMES: tuple[str, ...] = (
     "handoff_work_intent",
     "inbox_work_intents",
     "manage_my_methods",
-    "query_project_progress",
-    "update_project_progress",
     "get_module_brief",
     "review_conflicts",
 )
@@ -325,29 +323,82 @@ def build_v2_tools(
         resolved_domains = [
             str(d).strip()
             for d in (domains or [])
-            if str(d).strip() in {"project_rules", "design_history", "work_state", "team_methods"}
+            if str(d).strip() in {"project_rules", "design_history", "team_methods"}
         ]
         if not resolved_domains:
             if cleaned_member:
                 resolved_domains = ["team_methods"]
             elif explicit_subjects:
                 resolved_domains = ["design_history"]
-            elif mode == "verify" or claims:
-                resolved_domains = ["work_state"]
             else:
-                resolved_domains = ["project_rules", "design_history"]
+                resolved_domains = ["project_rules", "design_history", "team_methods"]
 
         if cleaned_member and "team_methods" not in resolved_domains:
             resolved_domains.append("team_methods")
+
+        # v4 MD-First Playbooks: scenario-based cross-member recall (member_id is optional!)
+        playbook_hits: list[dict[str, Any]] = []
+        playbook_scope = ""
+        if "team_methods" in resolved_domains and hasattr(sc, "search_playbooks"):
+            pb_query = " ".join(
+                part
+                for part in (
+                    cleaned_focus,
+                    cleaned_goal,
+                    " ".join(modules or []),
+                    " ".join(features or []),
+                )
+                if part
+            ).strip()[:300]
+            pb_res = sc.search_playbooks(
+                workspace_path=workspace_path,
+                query=pb_query,
+                member_id=cleaned_member,
+                limit=4,
+                include_draft=True,
+                include_body=False,
+            )
+            playbook_scope = str(pb_res.get("search_scope") or "")
+            for item in pb_res.get("results") or []:
+                if not isinstance(item, dict):
+                    continue
+                pb_id = str(item.get("id") or "")
+                playbook_hits.append(
+                    {
+                        "playbook_id": pb_id,
+                        "kind": str(item.get("kind") or "workflow"),
+                        "status": str(item.get("status") or "draft"),
+                        "author": str(item.get("owner_name") or item.get("owner_user_id") or ""),
+                        "author_id": str(item.get("owner_user_id") or ""),
+                        "author_role": str(item.get("owner_role") or ""),
+                        "title": str(item.get("title") or ""),
+                        "summary": str(item.get("summary") or ""),
+                        "skills_used": list(item.get("skills_used") or [])[:8],
+                        "tools_used": list(item.get("tools_used") or [])[:10],
+                        "touched_patterns": list(item.get("touched_patterns") or [])[:8],
+                        "read_hint": f"Call read_context(resource_id='{pb_id}', operation='full_text') for full steps.",
+                    }
+                )
+
+        assist_domains = [d for d in resolved_domains if d != "team_methods"]
+        if not assist_domains:
+            return {
+                "status": "ok" if playbook_hits else "empty",
+                "search_scope": playbook_scope or ("owner" if cleaned_member else "authorized_team"),
+                "team_playbooks": playbook_hits,
+                "count": len(playbook_hits),
+                "v2_session_key": session_key,
+                "v2_mode": "playbooks_recall",
+            }
 
         if fresh:
             sessions.reset(workspace_path, session_key)
 
         effective_goal = cleaned_goal
         # Design subject classification
-        if "design_history" in resolved_domains:
+        if "design_history" in assist_domains:
             subjects = list(explicit_subjects)
-            if not subjects and cleaned_focus and "team_methods" not in resolved_domains:
+            if not subjects and cleaned_focus:
                 subjects = [cleaned_focus]
             if subjects:
                 for subj in subjects:
@@ -370,57 +421,15 @@ def build_v2_tools(
             subject_mode = "none"
             required_subjects = []
 
-        # Team methods focus & Professional Lens
         mode_commands: list[dict[str, Any]] = []
         users: list[str] = []
-        if "team_methods" in resolved_domains:
-            if not cleaned_member or not USER_ID_PATTERN.fullmatch(cleaned_member):
-                return {
-                    "status": "invalid_request",
-                    "reason": "team_methods_requires_valid_member_id",
-                    "hint": "Provide a concrete member_id in gz#### format when querying team_methods.",
-                }
-            users = [cleaned_member]
-            if activate_lens or (exact_method_title and cleaned_focus):
-                if not cleaned_focus:
-                    return {
-                        "status": "invalid_request",
-                        "reason": "named_method_focus_required",
-                    }
-                if cleaned_focus not in effective_goal:
-                    effective_goal = f"{effective_goal} [{cleaned_focus}]"
-                team_method_focus = {
-                    "schema": TEAM_METHOD_FOCUS_SCHEMA,
-                    "focus_mode": "named",
-                    "identity_value": cleaned_focus,
-                    "retrieval_query": "",
-                }
-            else:
-                retrieval = (cleaned_focus or cleaned_goal)[:180].strip()
-                team_method_focus = {
-                    "schema": TEAM_METHOD_FOCUS_SCHEMA,
-                    "focus_mode": "broad",
-                    "identity_value": "",
-                    "retrieval_query": retrieval,
-                }
-            if activate_lens:
-                mode_commands = [
-                    {
-                        "operation": "activate",
-                        "mode_kind": "professional_lens",
-                        "subject_user_id": cleaned_member,
-                        "allowed_uses": sorted(PROFESSIONAL_LENS_ALLOWED_USES),
-                        "activation_source": "explicit_user_request",
-                        "activation_evidence_ref": f"v2-turn:{uuid4().hex[:10]}",
-                    }
-                ]
-        else:
-            team_method_focus = {
-                "schema": TEAM_METHOD_FOCUS_SCHEMA,
-                "focus_mode": "none",
-                "identity_value": "",
-                "retrieval_query": "",
-            }
+        team_method_focus = {
+            "schema": TEAM_METHOD_FOCUS_SCHEMA,
+            "focus_mode": "none",
+            "identity_value": "",
+            "retrieval_query": "",
+        }
+        resolved_domains = assist_domains
 
         effective_output_use = output_use if output_use in ASSIST_OUTPUT_USES else "explanation"
         is_verify = mode == "verify" or bool(claims)
@@ -557,12 +566,14 @@ def build_v2_tools(
                 "source": "central_fallback_workspace_not_enabled",
                 "workspace_enabled": False,
                 "recommendations": rec.get("recommendations") or rec.get("items") or [],
+                **({"team_playbooks": playbook_hits} if playbook_hits else {}),
                 "assist_reason": "assist_workspace_not_enabled",
                 "v2_session_key": session_key,
             }
 
         return {
             **res,
+            **({"team_playbooks": playbook_hits} if playbook_hits else {}),
             "v2_session_key": session_key,
             "v2_mode": checkpoint_type,
         }
@@ -584,6 +595,18 @@ def build_v2_tools(
         task: str = "当前任务",
     ) -> dict[str, Any]:
         sc = sidecar_getter()
+        # Direct v4 Playbook read
+        if str(resource_id or "").strip().startswith("pb_"):
+            pb_res = sc.read_playbook(str(resource_id).strip())
+            if isinstance(pb_res, dict) and isinstance(pb_res.get("playbook"), dict):
+                pb = pb_res["playbook"]
+                return {
+                    **pb_res,
+                    "resource_id": str(pb.get("id") or resource_id),
+                    "title": str(pb.get("title") or ""),
+                    "content": str(pb.get("body") or ""),
+                }
+            return pb_res
         if operation == "pack":
             ids = list(resource_ids or ([resource_id] if resource_id else []))
             return sc.get_context_pack(
@@ -913,153 +936,55 @@ def build_v2_tools(
 
     def manage_my_methods(
         action: str,
+        workspace_path: str = ".",
+        playbook_id: str = "",
+        title: str = "",
+        summary: str = "",
         text: str = "",
-        card_type: str = "",
-        local_resource_id: str = "",
+        kind: str = "workflow",
+        visibility: str = "project",
+        triggers: list[str] | None = None,
+        tools_used: list[str] | None = None,
+        skills_used: list[str] | None = None,
+        touched_patterns: list[str] | None = None,
         canonical_resource_id: str = "",
-        command_id: str = "",
         expected_revision: int = 0,
-        expected_content_hash: str = "",
-        draft_card: dict[str, Any] | None = None,
         owner_user_id: str = "",
+        dry_run: bool = False,
         limit: int = 8,
     ) -> dict[str, Any]:
         sc = sidecar_getter()
-        if action == "search":
-            return sc.search_user_handbook(
-                owner_user_id=owner_user_id,
-                text=text,
+        op = str(action or "").strip().casefold()
+        target_id = str(playbook_id or canonical_resource_id or "").strip()
+        if op == "search":
+            return sc.search_playbooks(
+                workspace_path=workspace_path,
+                query=text or title,
+                member_id=owner_user_id,
+                kind=(kind if kind in {"workflow", "guardrail", "lens"} else ""),
                 limit=limit,
+                include_draft=True,
             )
-        if action == "status":
-            if not command_id:
-                return {"status": "invalid_request", "reason": "command_id_required"}
-            return sc.get_user_knowledge_command_status(command_id)
-        if action == "retry":
-            if not command_id:
-                return {"status": "invalid_request", "reason": "command_id_required"}
-            return sc.retry_user_knowledge_command(command_id)
-
-        op_map = {
-            "draft": "teach",
-            "teach": "teach",
-            "edit": "correct",
-            "correct": "correct",
-            "review": "review",
-            "confirm": "confirm",
-            "revoke": "revoke",
-            "delete": "delete",
-        }
-        operation = op_map.get(action)
-        if operation is None:
-            return {"status": "invalid_request", "reason": f"unknown_method_action:{action}"}
-
-        target_kind = ""
-        if canonical_resource_id:
-            target_kind = "canonical_generated_asset"
-        elif local_resource_id:
-            target_kind = "local_generated_asset"
-
-        return sc.manage_user_knowledge(
-            command_id.strip() or f"uk-{uuid4().hex[:12]}",
-            operation,
-            target_identity_kind=target_kind,
-            local_resource_id=local_resource_id,
-            canonical_resource_id=canonical_resource_id,
-            requested_resource_type=card_type,
-            expected_revision=expected_revision,
-            expected_content_hash=expected_content_hash,
-            structured_patch_or_owner_text=text,
-            draft_card=draft_card,
-        )
-
-    def query_project_progress(
-        workspace_path: str = ".",
-        query: str = "",
-        limit: int = 12,
-        selector: dict[str, Any] | None = None,
-        operation: str = "summary",
-        filters: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        sc = sidecar_getter()
-        if selector:
-            return sc.read_public_project_work_item(
-                selector,
-                workspace_path,
-                operation=operation,
-                query=query or None,
-            )
-        return sc.get_public_project_work_context(
-            workspace_path,
-            query=query or None,
-            limit=limit,
-            filters=filters,
-        )
-
-    def update_project_progress(
-        action: str,
-        workspace_path: str = ".",
-        target_selector: dict[str, Any] | None = None,
-        observed_stage: str = "",
-        progress_delta: str = "",
-        blockers: list[str] | None = None,
-        next_actions: list[str] | None = None,
-        completion_claim: bool = False,
-        expected_revision: int = 0,
-        verification_action: str = "submit",
-        check_results: list[dict[str, Any]] | None = None,
-        participation_mode: str = "",
-        confirmed_by_user: bool = False,
-        dry_run: bool = False,
-        catalog_changes: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        sc = sidecar_getter()
-        if action == "contribute":
-            if not target_selector:
-                return {"status": "invalid_request", "reason": "target_selector_required"}
-            return sc.submit_public_project_work_contribution(
-                submission_target_selector=target_selector,
-                workspace_path=workspace_path,
-                observed_stage=observed_stage,
-                progress_delta=progress_delta,
-                blockers=blockers,
-                next_actions=next_actions,
-                completion_claim=completion_claim,
-            )
-        if action == "verify":
-            if not target_selector:
-                return {"status": "invalid_request", "reason": "target_selector_required"}
-            return sc.submit_public_project_work_verification(
-                action=verification_action,
-                submission_target_selector=target_selector,
-                expected_verification_revision=expected_revision,
-                workspace_path=workspace_path,
-                check_results=check_results,
-            )
-        if action == "participate":
-            return sc.set_public_project_work_participation(
-                target_mode=participation_mode or "active",
+        if op == "distill":
+            return sc.distill_playbooks_now(
                 workspace_path=workspace_path,
                 dry_run=dry_run,
-                confirmed_by_user=confirmed_by_user,
             )
-        if action == "apply_catalog":
-            changes = dict(catalog_changes or {})
-            return sc.apply_public_project_work_catalog(
-                workspace_path=workspace_path,
-                expected_catalog_revision=expected_revision,
-                confirmed_by_user=confirmed_by_user,
-                dry_run=dry_run,
-                workstream_creates=changes.get("workstream_creates"),
-                workstream_updates=changes.get("workstream_updates"),
-                feature_creates=changes.get("feature_creates"),
-                feature_updates=changes.get("feature_updates"),
-                work_package_creates=changes.get("work_package_creates"),
-                work_package_updates=changes.get("work_package_updates"),
-                proposal_acceptances=changes.get("proposal_acceptances"),
-                proposal_rejections=changes.get("proposal_rejections"),
-            )
-        return {"status": "invalid_request", "reason": f"unknown_progress_action:{action}"}
+        return sc.manage_playbook(
+            op,
+            workspace_path=workspace_path,
+            playbook_id=target_id,
+            title=title,
+            summary=summary,
+            body=text,
+            kind=kind,
+            visibility=visibility,
+            triggers=triggers,
+            tools_used=tools_used,
+            skills_used=skills_used,
+            touched_patterns=touched_patterns,
+            expected_revision=(expected_revision if expected_revision > 0 else None),
+        )
 
     def get_module_brief(
         workspace_path: str = ".",
@@ -1123,23 +1048,19 @@ def build_v2_tools(
         "handoff_work_intent": handoff_work_intent,
         "inbox_work_intents": inbox_work_intents,
         "manage_my_methods": manage_my_methods,
-        "query_project_progress": query_project_progress,
-        "update_project_progress": update_project_progress,
         "get_module_brief": get_module_brief,
         "review_conflicts": review_conflicts,
     }
 
     descriptions: dict[str, str] = {
-        "shared_context_setup": "Check readiness, setup identity (gz####), enable workspace, set permissions, promote public project, or route @shared-context commands.",
-        "consult_context": "Unified context consultation and completion check across project_rules, design_history, work_state, and team_methods. Session tickets auto-managed.",
-        "read_context": "Read authorized resource by summary, search, line_range, full_text, pack, or design member.",
-        "manage_context_access": "Request read access, mute/unmute notices, or pause/close an active Professional Lens.",
+        "shared_context_setup": "Check readiness, setup identity (gz####), enable workspace, set permissions, or route @shared-context commands.",
+        "consult_context": "Unified context consultation across project_rules, design_history, and team_methods (teammates' workflow playbooks — no member_id required!).",
+        "read_context": "Read authorized resource or playbook (pb_*) by summary, search, line_range, full_text, pack, or design member.",
+        "manage_context_access": "Request read access to a restricted resource, mute/unmute advisory notices, or pause/close an active shared-context focus.",
         "handoff_work_intent": "Deliver/broadcast a task, review change bundle, or message. Set collaboration_mode='notify' for human FYI; include_local_changes='auto'/'paths' to attach real diffs.",
-        "inbox_work_intents": "List/read/reply/acknowledge/resolve handoffs and threads (auto-extracts change bundles on read).",
-        "manage_my_methods": "Search shared methods or manage your own method cards (draft/edit/review/confirm/revoke/delete/status/retry).",
-        "query_project_progress": "Query public project workstreams, features, work packages, blockers, and verification state.",
-        "update_project_progress": "Submit progress, verification, participation, or confirmed catalog updates.",
-        "get_module_brief": "Build a Module Onboarding Brief aggregating rules, design evolution, blockers, and shared methods.",
+        "inbox_work_intents": "List, read, reply to, acknowledge, or resolve incoming/outgoing work handoffs and threads (automatically extracts attached change bundles on read).",
+        "manage_my_methods": "Search team playbooks, trigger distillation, or manage your own workflow playbooks (list/create/edit/confirm/archive/restore/delete/set_visibility).",
+        "get_module_brief": "Build a Module Onboarding Brief aggregating rules, design evolution, and teammates' proven workflow playbooks.",
         "review_conflicts": "Check teammate Git WIP overlaps (check), run bundled patch/AI pre-review (review), or poll results (status).",
     }
 
@@ -1168,10 +1089,10 @@ def build_v2_tools(
             {
                 "goal": _str("Current task goal or governed question."),
                 "workspace_path": _str("Project absolute path.", default="."),
-                "domains": _str_list("Target domains.", enum=["project_rules", "design_history", "work_state", "team_methods"]),
+                "domains": _str_list("Target domains (defaults to all 3).", enum=["project_rules", "design_history", "team_methods"]),
                 "mode": _str("Consultation mode.", default="consult", enum=["consult", "plan", "replan", "verify"]),
-                "member_id": _str("Teammate gz#### for team_methods.", default=""),
-                "focus": _str("Named Design object or method title/topic.", default=""),
+                "member_id": _str("Optional teammate gz#### filter for team_methods.", default=""),
+                "focus": _str("Named Design object or workflow topic.", default=""),
                 "design_subjects": _str_list("Explicit governed Design names."),
                 "output_use": _str("Intended output use.", default="explanation", enum=sorted(ASSIST_OUTPUT_USES)),
                 "completion_claims": _str_list("Claims to verify when mode='verify'."),
@@ -1180,8 +1101,8 @@ def build_v2_tools(
                 "features": _str_list("Relevant feature names."),
                 "session_key": _str("Session ticket key.", default="default"),
                 "fresh": _bool("Reset cached session ticket.", default=False),
-                "activate_lens": _bool("Activate persistent Professional Lens.", default=False),
-                "exact_method_title": _bool("Treat focus as exact method title.", default=False),
+                "activate_lens": _bool("Legacy compatibility flag.", default=False),
+                "exact_method_title": _bool("Treat focus as exact title.", default=False),
                 "exhaustive": _bool("Request exhaustive enumeration.", default=False),
             },
             ["goal"],
@@ -1263,47 +1184,26 @@ def build_v2_tools(
         ),
         "manage_my_methods": _schema(
             {
-                "action": _str("Method action.", enum=["search", "draft", "edit", "review", "confirm", "revoke", "delete", "status", "retry"]),
-                "text": _str("Search query or owner text.", default=""),
-                "card_type": _str("Method card type.", default="", enum=["", "user_lexicon_entry", "user_judgment_lens", "user_method_playbook", "user_collaboration_protocol"]),
-                "local_resource_id": _str("Local card ID.", default=""),
-                "canonical_resource_id": _str("Canonical card ID.", default=""),
-                "command_id": _str("Command ID for status/retry.", default=""),
+                "action": _str(
+                    "Playbook action.",
+                    enum=["search", "list", "create", "edit", "confirm", "archive", "restore", "delete", "set_visibility", "distill", "draft", "revoke"],
+                ),
+                "workspace_path": _str("Project absolute path.", default="."),
+                "playbook_id": _str("Playbook ID (pb_*).", default=""),
+                "title": _str("Playbook title.", default=""),
+                "summary": _str("Short summary.", default=""),
+                "text": _str("Search query or Markdown body.", default=""),
+                "kind": _str("Playbook kind.", default="workflow", enum=["workflow", "guardrail", "lens"]),
+                "visibility": _str("Visibility scope.", default="project", enum=["project", "team", "private"]),
+                "triggers": _str_list("Trigger scenarios."),
+                "tools_used": _str_list("Tools/Unity menus/MCP tools used."),
+                "skills_used": _str_list("Project Skills/Rules read."),
+                "touched_patterns": _str_list("Modified directory/file patterns."),
+                "canonical_resource_id": _str("Alias for playbook_id.", default=""),
                 "expected_revision": _int("Expected revision.", default=0, minimum=0),
-                "expected_content_hash": _str("Expected content hash.", default=""),
-                "draft_card": _obj("Structured card payload."),
-                "owner_user_id": _str("Target member gz#### for search.", default=""),
+                "owner_user_id": _str("Optional member gz#### filter for search.", default=""),
+                "dry_run": _bool("Preview distill without writing.", default=False),
                 "limit": _int("Max search hits.", default=8, minimum=1, maximum=30),
-            },
-            ["action"],
-        ),
-        "query_project_progress": _schema(
-            {
-                "workspace_path": _str("Project absolute path.", default="."),
-                "query": _str("Search or focus query.", default=""),
-                "limit": _int("Max items.", default=12, minimum=1, maximum=50),
-                "selector": _obj("Exact work-item selector to read."),
-                "operation": _str("Item read op.", default="summary", enum=["summary", "search", "line_range", "full_text"]),
-                "filters": _obj("Optional status/kind filters."),
-            }
-        ),
-        "update_project_progress": _schema(
-            {
-                "action": _str("Progress write action.", enum=["contribute", "verify", "participate", "apply_catalog"]),
-                "workspace_path": _str("Project absolute path.", default="."),
-                "target_selector": _obj("Submission target selector."),
-                "observed_stage": _str("Observed stage.", default=""),
-                "progress_delta": _str("Progress summary.", default=""),
-                "blockers": _str_list("Reported blockers."),
-                "next_actions": _str_list("Next actions."),
-                "completion_claim": _bool("Claim completion.", default=False),
-                "expected_revision": _int("Expected verification/catalog revision.", default=0, minimum=0),
-                "verification_action": _str("Verification action.", default="submit"),
-                "check_results": {"type": "array", "items": _obj(), "default": []},
-                "participation_mode": _str("Participation mode.", default=""),
-                "confirmed_by_user": _bool("Explicit user confirmation.", default=False),
-                "dry_run": _bool("Preview without writing.", default=False),
-                "catalog_changes": _obj("Catalog create/update batches."),
             },
             ["action"],
         ),
@@ -1340,8 +1240,6 @@ def build_v2_tools(
         "handoff_work_intent": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         "inbox_work_intents": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         "manage_my_methods": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
-        "query_project_progress": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
-        "update_project_progress": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         "get_module_brief": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "review_conflicts": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     }

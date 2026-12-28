@@ -1332,6 +1332,151 @@ class HttpTeamBrokerClient:
             request_payload,
         )
 
+    # ------------------------------------------------------------------
+    # v4 MD-First Playbooks, Designs & Admin Planes API
+    # ------------------------------------------------------------------
+    def upsert_playbook(self, playbook: Mapping[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/playbooks/upsert",
+            {"playbook": dict(playbook)},
+        )
+
+    def list_playbooks(
+        self,
+        *,
+        project_id: str = "",
+        owner_user_id: str = "",
+        kind: str = "",
+        status: str = "",
+        include_archived: bool = False,
+        include_body: bool = False,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/playbooks/list",
+            {
+                "project_id": project_id,
+                "owner_user_id": owner_user_id,
+                "kind": kind,
+                "status": status,
+                "include_archived": include_archived,
+                "include_body": include_body,
+            },
+        )
+
+    def search_playbooks(
+        self,
+        *,
+        query: str = "",
+        project_id: str = "",
+        owner_user_id: str = "",
+        kind: str = "",
+        include_draft: bool = True,
+        limit: int = 6,
+        include_body: bool = False,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/playbooks/search",
+            {
+                "query": query,
+                "project_id": project_id,
+                "owner_user_id": owner_user_id,
+                "kind": kind,
+                "include_draft": include_draft,
+                "limit": int(limit),
+                "include_body": include_body,
+            },
+        )
+
+    def read_playbook(self, playbook_id: str) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/playbooks/read",
+            {"playbook_id": str(playbook_id)},
+        )
+
+    def playbook_action(
+        self,
+        playbook_id: str,
+        action: str,
+        *,
+        updates: Mapping[str, Any] | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "playbook_id": str(playbook_id),
+            "action": str(action),
+        }
+        if updates:
+            body["updates"] = dict(updates)
+        if expected_revision is not None:
+            body["expected_revision"] = int(expected_revision)
+        return self._authenticated_post(self.base_url + "/playbooks/action", body)
+
+    def delete_playbook(self, playbook_id: str) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/playbooks/delete",
+            {"playbook_id": str(playbook_id)},
+        )
+
+    def list_designs_v4(
+        self,
+        *,
+        project_id: str = "",
+        domain: str = "",
+        include_archived: bool = False,
+        include_body: bool = False,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/designs/list",
+            {
+                "project_id": project_id,
+                "domain": domain,
+                "include_archived": include_archived,
+                "include_body": include_body,
+            },
+        )
+
+    def upsert_design(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/designs/upsert",
+            dict(payload),
+        )
+
+    def design_action_v4(
+        self,
+        design_id: str,
+        action: str,
+        *,
+        updates: Mapping[str, Any] | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"design_id": str(design_id), "action": str(action)}
+        if updates:
+            body["updates"] = dict(updates)
+        if expected_revision is not None:
+            body["expected_revision"] = int(expected_revision)
+        return self._authenticated_post(self.base_url + "/designs/action", body)
+
+    def admin_planes_status(self) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/admin/planes/status", {})
+
+    def admin_planes_reindex(self, plane: str = "all") -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/admin/planes/reindex",
+            {"plane": plane},
+        )
+
+    def admin_planes_reset(
+        self,
+        plane: str,
+        *,
+        project_id: str = "",
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/admin/planes/reset",
+            {"plane": plane, "project_id": project_id, "confirmed": bool(confirmed)},
+        )
+
 
 
 class DisabledTeamClient:
@@ -1561,6 +1706,18 @@ class DisabledTeamClient:
     list_pending_conflict_reviews = submit_generated_proposal
     respond_conflict_review = submit_generated_proposal
     get_conflict_review_status = submit_generated_proposal
+    upsert_playbook = submit_generated_proposal
+    list_playbooks = submit_generated_proposal
+    search_playbooks = submit_generated_proposal
+    read_playbook = submit_generated_proposal
+    playbook_action = submit_generated_proposal
+    delete_playbook = submit_generated_proposal
+    list_designs_v4 = submit_generated_proposal
+    upsert_design = submit_generated_proposal
+    design_action_v4 = submit_generated_proposal
+    admin_planes_status = submit_generated_proposal
+    admin_planes_reindex = submit_generated_proposal
+    admin_planes_reset = submit_generated_proposal
 
 
 def http_error_details(exc: HTTPError) -> dict[str, str]:

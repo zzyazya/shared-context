@@ -61,10 +61,19 @@ function ServicesView() {
     const key = `${target}:${action}`;
     setBusyKey(key);
     try {
-      await controlService(target, action);
+      const res = await controlService(target, action);
       const label = target === "sidecar" ? "本机 Sidecar" : "中央服 Broker";
       const actLabel = action === "start" ? "启动" : action === "stop" ? "停止" : "重启";
-      notify(`${label} 已执行${actLabel}`, "success");
+      const ctrl = (res?.control || {}) as Record<string, unknown>;
+      const ctrlStatus = String(ctrl.status || "");
+      const okStatuses = new Set(["ok", "started", "already_running", "running", "stopped"]);
+      const nested = (ctrl.start || ctrl.result || {}) as Record<string, unknown>;
+      const reason = String(nested.reason || ctrl.reason || "");
+      if (ctrlStatus && !okStatuses.has(ctrlStatus)) {
+        notify(`${label}${actLabel}未完成（${ctrlStatus}${reason ? `: ${reason}` : ""}）`, "danger");
+      } else {
+        notify(`${label} 已执行${actLabel}`, "success");
+      }
       await refreshAll();
       await loadLogs(logTarget);
     } catch (err) {

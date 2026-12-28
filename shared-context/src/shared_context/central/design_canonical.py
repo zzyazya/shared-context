@@ -6,8 +6,8 @@ from typing import Any
 
 from ..contracts.governance import AuthenticatedPrincipal
 from ..contracts.llm_transport import int_env, is_truthy_env
-from .generated_assets import (
-    CentralGeneratedAssetRepository,
+from .designs_vault import (
+    CentralDesignVaultRepository as CentralGeneratedAssetRepository,
     GeneratedAssetAuthorizationError,
     GeneratedAssetValidationError,
     GeneratedRouteDecision,

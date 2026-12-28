@@ -11,12 +11,13 @@ from .state import LocalState
 @dataclass(frozen=True)
 class RouteRuntimeServices:
     conversation_runtime: Any
-    public_project_work_background: Any
     generated_repository: Any
     generated_outboxes: dict[str, Any]
     artifact_registry: Any
     artifact_inbox: Any
     scope_directory: Any
+    central_client: Any = None
+    project_resolver: Any = None
 
 
 class ContextRoute(Protocol):

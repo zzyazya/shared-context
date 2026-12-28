@@ -9,9 +9,9 @@ import {
   Inbox,
   LayoutDashboard,
   Lightbulb,
-  ListTodo,
   RefreshCw,
   ScrollText,
+  Sparkles,
   Users,
 } from "lucide-react";
 import { Badge, Button, Card, EmptyState, Spinner } from "@/components/ui/primitives";
@@ -30,11 +30,10 @@ function OverviewView() {
   } = useWorkbench();
 
   const items = workspaceData?.items || [];
-  const workItems = items.filter((i) => i.kind === "work");
-  const blockedCount = workItems.filter((i) => i.status === "已阻塞" || i.blocker).length;
   const designCount = items.filter((i) => i.kind === "designs" && !i.feedback?.archived).length;
   const docCount = items.filter((i) => i.kind === "docs" && !i.feedback?.archived).length;
-  const methodCount = items.filter((i) => i.kind === "methods").length;
+  const methodItems = items.filter((i) => i.kind === "methods");
+  const confirmedMethods = methodItems.filter((i) => !i.inferred).length;
   const pendingInbox = inboxItems.filter((i) => i.recipient_status === "pending");
 
   const stats = [
@@ -47,17 +46,17 @@ function OverviewView() {
       onClick: () => openTab("inbox"),
     },
     {
-      label: "工作进度项",
-      value: workItems.length,
-      sub: blockedCount > 0 ? `${blockedCount} 项阻塞` : "无阻塞项",
-      icon: ListTodo,
-      tone: blockedCount > 0 ? "text-[var(--warning)]" : "text-[var(--success)]",
-      onClick: () => openTab("work"),
+      label: "实战操作流",
+      value: methodItems.length,
+      sub: `${confirmedMethods} 条已确认 · 供 AI 自动参考`,
+      icon: Sparkles,
+      tone: "text-emerald-400",
+      onClick: () => openTab("methods"),
     },
     {
       label: "设计演进",
       value: designCount,
-      sub: "当前方案与脉络",
+      sub: "MD 演进文档与脉络",
       icon: Lightbulb,
       tone: "text-amber-400",
       onClick: () => openTab("designs"),
@@ -65,7 +64,7 @@ function OverviewView() {
     {
       label: "项目知识",
       value: docCount,
-      sub: `${methodCount} 张共享经验`,
+      sub: "规则 / Skill / Workflow",
       icon: BookOpen,
       tone: "text-sky-400",
       onClick: () => openTab("docs"),
@@ -227,10 +226,9 @@ function OverviewView() {
               <div className="divide-y divide-[var(--border)]">
                 {recentItems.map((item) => {
                   const kindMap: Record<string, { label: string; mod: string }> = {
-                    work: { label: "进度", mod: "work" },
                     designs: { label: "设计", mod: "designs" },
                     docs: { label: "知识", mod: "docs" },
-                    methods: { label: "经验", mod: "methods" },
+                    methods: { label: "实战流", mod: "methods" },
                   };
                   const info = kindMap[item.kind] || { label: item.kind, mod: "docs" };
                   return (

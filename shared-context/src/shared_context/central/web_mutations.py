@@ -17,7 +17,9 @@ from ..contracts.utils import stable_id
 from ..contracts.work_intent import AGENT_ACTIONABLE_COLLABORATION_MODES
 from .artifact_registry import artifact_steward_batching_enabled
 from .feedback_store import CentralFeedbackStore
-from .generated_assets import GeneratedAssetConflictError, generated_command_payload_hash
+from .designs_vault import GeneratedAssetConflictError
+from .markdown_vault import VaultConflictError, VaultNotFoundError
+from .playbooks import PlaybookAuthorizationError
 from .steward_llm import central_search_rerank_mode
 from .work_intent import CentralWorkHandoffs
 
@@ -158,64 +160,56 @@ def handle_web_method_action(
     payload: Mapping[str, Any],
     *,
     governance: Any,
-    invalidate_handbook_projection: Callable[[Any, str], None],
+    invalidate_handbook_projection: Callable[[Any, str], None] | None = None,
 ) -> dict[str, Any]:
-    canonical_id = str(payload.get("canonical_resource_id") or "").strip()
+    del invalidate_handbook_projection
+    playbook_id = str(
+        payload.get("playbook_id")
+        or payload.get("id")
+        or payload.get("canonical_resource_id")
+        or ""
+    ).strip()
     action = str(payload.get("action") or "").strip().lower()
-    if not canonical_id or action not in {"confirm", "revoke"}:
+    if not playbook_id or action not in {
+        "confirm",
+        "revoke",
+        "archive",
+        "restore",
+        "edit",
+        "set_visibility",
+        "delete",
+    }:
         raise ValueError("web_method_action_invalid")
-
-    manifest = governance.generated_repository.get_manifest(canonical_id)
-    if not manifest:
-        raise FileNotFoundError("canonical_generated_asset_not_found")
-    partition = dict(manifest.get("acl_partition") or {})
-    if (
-        manifest.get("route_scope") != "user_distillation"
-        or manifest.get("owner_user_id") != principal.user_id
-        or partition.get("kind") != "project"
-        or not partition.get("scope_ref")
-    ):
-        raise PermissionError("web_method_owner_required")
-
-    heads = governance.generated_repository.get_heads(canonical_id) or {}
-    grant_id = str(payload.get("grant_id") or "")
-    grant = (heads.get("latest_shared") or {}).get(grant_id) or {}
-    latest_revision = int(grant.get("canonical_revision") or 0)
-    latest_hash = str(grant.get("canonical_content_hash") or "")
-    if (
-        not grant_id or grant.get("state") != "active"
-        or grant.get("scope_ref") != partition["scope_ref"]
-        or payload.get("scope_ref") != partition["scope_ref"]
-        or latest_revision < 1 or latest_revision != payload.get("resolved_revision")
-        or not latest_hash or latest_hash != payload.get("content_hash")
-        or "generation" not in heads
-    ):
-        raise HttpConflictError("web_method_version_changed")
-
-    command_seed = f"web-{principal.user_id}-{canonical_id}-{action}-{uuid4().hex[:10]}"
-    internal = {
-        "command_id": stable_id("generated-control", command_seed),
-        "route_scope": "user_distillation",
-        "canonical_resource_id": canonical_id,
-        "operation": action,
-        "expected_head_generation": int(heads["generation"]),
-        "expected_lifecycle_epoch": int(manifest.get("lifecycle_epoch") or 1),
-        "exact_canonical_revision": latest_revision,
-        "exact_canonical_content_hash": latest_hash,
+    updates = {
+        k: v
+        for k, v in payload.items()
+        if k
+        not in {
+            "playbook_id",
+            "id",
+            "canonical_resource_id",
+            "action",
+            "expected_revision",
+            "project_id",
+            "item_id",
+        }
     }
-    internal["command_payload_hash"] = generated_command_payload_hash(internal)
+    expected_rev = payload.get("expected_revision")
     try:
-        receipt = governance.generated_repository.apply_control_transition(principal, internal)
-    except GeneratedAssetConflictError as error:
-        raise HttpConflictError("web_method_version_changed") from error
-    invalidate_handbook_projection(governance.user_handbook, principal.user_id)
-    return {
-        "status": "ok",
-        "action": action,
-        "canonical_resource_id": canonical_id,
-        "confirmation_state": "owner_confirmed" if action == "confirm" else "revoked",
-        "receipt": receipt,
-    }
+        result = governance.playbooks.apply_action(
+            principal,
+            playbook_id,
+            action,
+            updates=updates,
+            expected_revision=(int(expected_rev) if expected_rev is not None else None),
+        )
+    except VaultNotFoundError as exc:
+        raise FileNotFoundError(str(exc)) from exc
+    except PlaybookAuthorizationError as exc:
+        raise PermissionError(str(exc)) from exc
+    except VaultConflictError as exc:
+        raise HttpConflictError("web_method_version_changed") from exc
+    return result
 
 
 def handle_web_diagnostics(

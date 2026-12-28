@@ -28,7 +28,7 @@ from .service_control import (
 
 BROKER_SERVICE_NAME = "shared-context-broker"
 BROKER_SERVICE_CONTRACT = "shared_context_broker_http.v1"
-BROKER_BUILD_CONTRACT = "shared_context_clean_cutover.v5"
+BROKER_BUILD_CONTRACT = "shared_context_v4_md_first.v1"
 BROKER_LLM_DOCTOR_CONTRACT = "central_llm_doctor.v1"
 
 # These are the contracts a Sidecar from this build can safely speak.  The
@@ -38,6 +38,9 @@ BROKER_SCHEMA_VERSIONS: dict[str, str] = {
     "generic_search": "central_search.v9",
     "artifact_registry": "central_artifact_registry.v13",
     "generated_search": "generated_route_search.v9",
+    "playbooks_vault": "playbooks_vault.v1",
+    "designs_vault": "designs_vault.v1",
+    "plane_manager": "central_plane_manager.v1",
     "user_handbook": CENTRAL_USER_HANDBOOK_INDEX_VERSION,
     "user_handbook_read_selector": USER_HANDBOOK_READ_SELECTOR_VERSION,
     "user_inspect": "central_user_inspect.v1",

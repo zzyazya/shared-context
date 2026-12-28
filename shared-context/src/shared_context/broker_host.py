@@ -164,9 +164,6 @@ def control_host(
             confirmed=confirmation.get("confirmed") is True,
         )
     if action == "start":
-        from .central.public_project_work import assert_public_project_work_control_schema
-
-        assert_public_project_work_control_schema(ContextPaths(home, team))
         config = json.loads((home / "config.json").read_text(encoding="utf-8-sig"))
         result = start_service(
             "broker", home=home, team_home=team, host=target["host"],

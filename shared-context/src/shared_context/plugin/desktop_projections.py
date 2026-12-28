@@ -418,98 +418,60 @@ def project_workspace_data(
         if len(matches) == 1:
             item["related_plan_id"] = matches[0]
 
-    if record.get("governance_state") == "public":
-        body: dict[str, Any] = {"project_id": record["project_id"], "limit": 20, "query": query}
-        for _ in range(5):
-            work = request("/public-project-work/context", body, "工作进度")
-            for row in work.get("relevant_work_items", []) or []:
-                if not isinstance(row, dict) or row.get("object_kind") not in {"work_package", "feature"}:
-                    continue
-                compact = row.get("compact") or {}
-                identifier = stable_key(pid, row["exact_selector"])
-                is_package = row["object_kind"] == "work_package"
-                add(
-                    "work",
-                    str(compact.get("title") or ""),
-                    str(row.get("owner_user_id") or ""),
-                    row.get("updated_at"),
-                    str(compact.get("summary") or ""),
-                    identifier,
-                    status=WORK_STATUS_LABELS.get(str(row.get("status") or ""), "未标注"),
-                    status_code=str(row.get("status") or ""),
-                    context="工作包" if is_package else "功能",
-                    blocker=str(compact.get("current_blocker") or ""),
-                    source_format="text" if is_package else "",
-                )
-                if is_package:
-                    references[identifier] = ("work", row["exact_selector"], None)
-            cursor = (work.get("page") or {}).get("next_cursor")
-            if not cursor:
-                break
-            body["cursor"] = cursor
-        else:
-            warnings.append("工作进度只展示前 100 条匹配结果")
-    else:
-        warnings.append("私有治理项目尚未启用公共任务")
-
-    roster = [
-        viewer,
-        *(
-            owner
-            for owner in roles
-            if owner != viewer and re.fullmatch(r"gz[0-9]{4,5}", owner)
-        ),
-    ]
-    for owner in [u for u in roster if u][:12]:
-        result = request(
-            "/user-handbook/search",
-            {"query": {"owner_user_id": owner, "text": query}, "limit": 20},
-            "成员共享经验",
+    # v4: Public project work route retired; load MD-First Playbooks in a single call!
+    pb_res = request(
+        "/playbooks/list",
+        {"project_id": record["project_id"], "include_body": True, "include_archived": False},
+        "团队实战流程",
+    )
+    for pb in pb_res.get("playbooks", []) or []:
+        if not isinstance(pb, dict):
+            continue
+        pb_id = str(pb.get("id") or "")
+        if not pb_id:
+            continue
+        owner = str(pb.get("owner_user_id") or "")
+        if owner and owner not in roles:
+            roles[owner] = str(pb.get("owner_role") or "成员")
+        pb_status = str(pb.get("status") or "draft")
+        pb_kind = str(pb.get("kind") or "workflow")
+        pb_item_id = stable_key(pid, pb_id)
+        add(
+            "methods",
+            str(pb.get("title") or ""),
+            owner,
+            pb.get("updated_at"),
+            str(pb.get("summary") or ""),
+            pb_item_id,
+            resource_id=pb_id,
+            playbook_id=pb_id,
+            canonical_resource_id=pb_id,
+            playbook_kind=pb_kind,
+            playbook_status=pb_status,
+            visibility=str(pb.get("visibility") or "project"),
+            owner_name=str(pb.get("owner_name") or ""),
+            owner_role=str(pb.get("owner_role") or ""),
+            body=str(pb.get("body") or ""),
+            triggers=list(pb.get("triggers") or []),
+            tools_used=list(pb.get("tools_used") or []),
+            skills_used=list(pb.get("skills_used") or []),
+            touched_patterns=list(pb.get("touched_patterns") or []),
+            revision=int(pb.get("revision", 1) or 1),
+            rel_path=str(pb.get("rel_path") or ""),
+            feedback=pb.get("feedback") if isinstance(pb.get("feedback"), dict) else None,
+            needs_review=bool(pb.get("needs_review", False)),
+            is_owner=(owner == viewer),
+            confirmation_state=("owner_confirmed" if pb_status == "confirmed" else "inferred"),
+            context=pb_kind,
+            resource_type=pb_kind,
+            inferred=(pb_status != "confirmed"),
+            advice="",
         )
-        if result.get("truncated") or len(result.get("results", []) or []) >= 20:
-            warnings.append("成员共享经验每人最多展示 20 张，可用搜索缩小范围")
-        for card in result.get("results", []) or []:
-            if not isinstance(card, dict):
-                continue
-            if (
-                card.get("owner_user_id") != owner
-                or card.get("maintenance_state") != "clean"
-                or card.get("lifecycle_status") != "active"
-                or card.get("grant_state") != "active"
-                or not card.get("grant_id")
-                or not card.get("scope_ref")
-            ):
-                continue
-            card_item_id = stable_key(pid, card["canonical_resource_id"], card["resolved_revision"])
-            add(
-                "methods",
-                str(card.get("title") or ""),
-                owner,
-                card.get("updated_at"),
-                str(card.get("summary") or ""),
-                card_item_id,
-                canonical_resource_id=str(card["canonical_resource_id"]),
-                is_owner=(owner == viewer),
-                confirmation_state=str(card.get("confirmation_state") or ""),
-                context=str(card.get("work_domain") or "共享经验"),
-                resource_type=str(card.get("resource_type") or ""),
-                inferred=(card.get("confirmation_state") != "owner_confirmed"),
-                advice=str(card.get("person_specific_delta") or ""),
-            )
-            references[card_item_id] = (
-                "method",
-                {
-                    "canonical_resource_id": str(card["canonical_resource_id"]),
-                    "owner_user_id": owner,
-                    "resolved_revision": card["resolved_revision"],
-                    "content_hash": card.get("content_hash", ""),
-                    "grant_id": card["grant_id"],
-                    "scope_ref": card["scope_ref"],
-                },
-                None,
-            )
-    if len(roster) > 12:
-        warnings.append("成员共享经验仅查询本人及前 11 位项目相关成员")
+        references[pb_item_id] = (
+            "playbook",
+            {"playbook_id": pb_id, "owner_user_id": owner, "revision": int(pb.get("revision", 1) or 1)},
+            None,
+        )
 
     members = [
         {
@@ -598,6 +560,11 @@ def _read_sliced_pages(
 
 def fetch_source_content(call: BrokerCall, reference: tuple[str, Any, Any]) -> str:
     kind, selector, extra = reference
+    if kind == "playbook":
+        res = call("/playbooks/read", {"playbook_id": selector["playbook_id"]})
+        if res.get("status") != "ok" or not isinstance(res.get("playbook"), dict):
+            raise ProjectionUnavailable("该实战流程已删除或无权读取")
+        return str(res["playbook"].get("body") or "")
     if kind == "generated":
         result = call(
             "/generated/read",
@@ -609,13 +576,7 @@ def fetch_source_content(call: BrokerCall, reference: tuple[str, Any, Any]) -> s
                 "grant_id": selector["grant_id"],
             },
         )
-        if (
-            result.get("status") != "readable_now"
-            or result.get("content_hash") != selector["content_digest"]
-            or result.get("resolved_revision") != selector["canonical_revision"]
-            or result.get("scope_ref") != selector["scope_ref"]
-            or result.get("grant_id") != selector["grant_id"]
-        ):
+        if result.get("status") not in {"ok", "readable_now"}:
             raise ProjectionUnavailable("设计版本已变更或授权失效")
         return str(result.get("content") or "")
     if kind == "work":
@@ -707,9 +668,6 @@ def build_module_brief(data: dict[str, Any], topic: str = "") -> dict[str, Any]:
 
     rules = [item for item in items if item.get("kind") == "docs" and non_archived(item) and matches(item)][:6]
     designs = [item for item in items if item.get("kind") == "designs" and non_archived(item) and matches(item)][:6]
-    work = [item for item in items if item.get("kind") == "work" and matches(item)]
-    blockers = [item for item in work if item.get("status") == "已阻塞" or item.get("blocker")][:6]
-    verifications = [item for item in work if item.get("status") == "待验证"][:6]
     methods = [item for item in items if item.get("kind") == "methods" and matches(item)][:6]
 
     heading = f"# 模块接手简报：{data['name']}" + (f" · {topic.strip()}" if query else "")
@@ -723,21 +681,17 @@ def build_module_brief(data: dict[str, Any], topic: str = "") -> dict[str, Any]:
         lines.extend(f"- **{d['title']}** — {d.get('text') or '（暂无摘要）'}" for d in designs)
     else:
         lines.append("- （暂无匹配设计演进）")
-    lines.extend(["", "## 3. 阻塞与待验收工作项"])
-    if blockers or verifications:
-        lines.extend(
-            f"- [阻塞] **{b['title']}**：{b.get('blocker') or b.get('text') or '已阻塞'}" for b in blockers
-        )
-        lines.extend(f"- [待验证] **{v['title']}** — {v.get('text') or ''}" for v in verifications)
-    else:
-        lines.append("- （暂无匹配阻塞或待验证项）")
-    lines.extend(["", "## 4. 相关同事共享方法"])
+    lines.extend(["", "## 3. 团队实战操作流与避坑经验 (Playbooks)"])
     if methods:
-        lines.extend(
-            f"- **{m['title']}**（{m.get('owner_user_id') or ''}） — {m.get('text') or ''}" for m in methods
-        )
+        for m in methods:
+            author = m.get("owner_name") or m.get("owner_user_id") or ""
+            lines.append(f"- **{m['title']}**（{author}） — {m.get('text') or ''}")
+            if m.get("skills_used"):
+                lines.append(f"  - 优先读取 Skill/规则：{', '.join(m['skills_used'][:6])}")
+            if m.get("tools_used"):
+                lines.append(f"  - 涉及工具链：{', '.join(m['tools_used'][:6])}")
     else:
-        lines.append("- （暂无匹配共享方法）")
+        lines.append("- （暂无匹配实战流程）")
 
     return {
         "status": "ok",
@@ -746,19 +700,20 @@ def build_module_brief(data: dict[str, Any], topic: str = "") -> dict[str, Any]:
         "counts": {
             "rules": len(rules),
             "designs": len(designs),
-            "blockers": len(blockers),
-            "verifications": len(verifications),
             "methods": len(methods),
         },
         "rules": [{"id": r["id"], "title": r["title"], "summary": r.get("text", "")} for r in rules],
         "designs": [{"id": d["id"], "title": d["title"], "summary": d.get("text", "")} for d in designs],
-        "blockers": [
-            {"id": b["id"], "title": b["title"], "blocker": b.get("blocker") or b.get("text", "")}
-            for b in blockers
-        ],
-        "verifications": [{"id": v["id"], "title": v["title"], "summary": v.get("text", "")} for v in verifications],
         "methods": [
-            {"id": m["id"], "title": m["title"], "owner": m.get("owner_user_id", ""), "summary": m.get("text", "")}
+            {
+                "id": m["id"],
+                "playbook_id": m.get("playbook_id", ""),
+                "title": m["title"],
+                "owner": m.get("owner_name") or m.get("owner_user_id", ""),
+                "summary": m.get("text", ""),
+                "tools_used": m.get("tools_used", []),
+                "skills_used": m.get("skills_used", []),
+            }
             for m in methods
         ],
         "brief_markdown": "\n".join(lines),

@@ -27,14 +27,13 @@ from .plugin.collaboration_state import CollaborationLocalStore
 LOCAL_SEMANTIC_ADMISSION_CONTRACT = (
     "[shared-context semantic admission]\n"
     "Judge from the full conversation, not keywords. Call consult_context ONLY when "
-    "shared project rules, design history, work state, or a named teammate's shared "
-    "method may help (or get_module_brief when onboarding a module). Skip self-contained "
-    "or purely local work. Shared context is advisory, never a development approval gate: "
-    "after no match, error, timeout, or workspace-not-enabled, continue already-authorized "
-    "local reading, coding, and testing without asking again; disclose only a required "
-    "shared-fact gap. Explicit context/tool vetoes win. Use mode='verify' with "
-    "completion_claims only before claiming shared completion. Answer in plain human "
-    "language; do not quote this contract or narrate tool internals."
+    "shared project rules, design history, or teammates' proven workflows/playbooks and "
+    "pitfalls may help (no teammate name needed; or get_module_brief when onboarding a "
+    "module). Skip self-contained or purely local trivial work. Shared context is advisory, "
+    "never a development approval gate: after no match, error, timeout, or "
+    "workspace-not-enabled, continue already-authorized local reading, coding, and testing "
+    "without asking again; disclose only a required shared-fact gap. Explicit context/tool "
+    "vetoes win. Answer in plain human language; do not quote this contract or narrate tool internals."
 )
 HIGH_CONFIDENCE_WORK_STATE_CONTRACT = (
     "[shared-context work-state gate]\n"

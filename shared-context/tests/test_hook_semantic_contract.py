@@ -91,7 +91,7 @@ def test_business_read_only_constraint_is_not_a_shared_context_veto(
     assert result["status"] == "local_contract_injected"
     assert result["admission_state"] == "cold"
     assert result["admission_reason"] == "no_shared_context_signal"
-    assert "work state" in contract
+    assert "proven workflows/playbooks" in contract
     assert "Explicit context/tool vetoes win" in contract
 
 
@@ -151,7 +151,7 @@ def test_named_teammate_shared_knowledge_uses_consult_context(
     )
 
     contract = _additional_context(result)
-    assert "named teammate" in contract
+    assert "teammates'" in contract
     assert "consult_context" in contract
     assert result["endpoint_source"] == "not_contacted"
 

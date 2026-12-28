@@ -19,8 +19,8 @@ from .artifact_registry import (
     CentralReadDecision,
 )
 from .broker import TeamBroker
-from .generated_assets import (
-    CentralGeneratedAssetRepository,
+from .designs_vault import (
+    CentralDesignVaultRepository as CentralGeneratedAssetRepository,
     GeneratedAssetAuthorizationError,
     GeneratedAssetConflictError,
 )
@@ -88,6 +88,14 @@ _OWNER_READ_RAW_FIELDS = {
         }
     ),
 }
+_OWNER_READ_FAILURE_METADATA_FIELDS = frozenset(
+    {
+        "retryable",
+        "retry_after_seconds",
+        "indexed_summary_available",
+        "next_action",
+    }
+)
 _OWNER_READ_BODY_FIELDS = frozenset(
     {"content", "query", "matches", "lines"}
 )
@@ -169,13 +177,60 @@ class CentralDesignMemberResolver:
                 operation,
             )
         except GeneratedAssetAuthorizationError as exc:
-            return self._closed_failure(
-                "needs_permission",
-                "design_member_parent_permission_required",
-                validated_parent,
-                member_canonical_view_id,
-                operation,
+            if str(exc) != "design_member_not_found_in_parent":
+                return self._closed_failure(
+                    "needs_permission",
+                    "design_member_parent_permission_required",
+                    validated_parent,
+                    member_canonical_view_id,
+                    operation,
+                )
+            # Allow same-group design artifact siblings folded under the same
+            # (governed_scope_ref, design_domain, design_object_key), strictly
+            # verified against caller's artifact ACL below.
+            parent_manifest = self.generated.get_manifest(
+                str(validated_parent["canonical_resource_id"])
             )
+            artifact_principal_check = self.artifact_principal(principal)
+            sibling_proj = self.artifacts.get_visible_resource(
+                member_canonical_view_id,
+                artifact_principal_check,
+                canonical_view_id=member_canonical_view_id,
+            )
+            if not isinstance(parent_manifest, Mapping) or not isinstance(sibling_proj, Mapping):
+                return self._closed_failure(
+                    "needs_permission",
+                    "design_member_parent_permission_required",
+                    validated_parent,
+                    member_canonical_view_id,
+                    operation,
+                )
+            sib_meta = dict((sibling_proj.get("source") or {}).get("metadata") or {})
+            same_group = (
+                str(sib_meta.get("route_scope") or "") == "design_thinking"
+                and str(sib_meta.get("governed_scope_ref") or "")
+                == str(parent_manifest.get("governed_scope_ref") or "")
+                and str(sib_meta.get("design_object_key") or "")
+                and str(sib_meta.get("design_object_key") or "")
+                == str(parent_manifest.get("design_object_key") or "")
+            )
+            if not same_group:
+                return self._closed_failure(
+                    "needs_permission",
+                    "design_member_parent_permission_required",
+                    validated_parent,
+                    member_canonical_view_id,
+                    operation,
+                )
+            parent = {
+                "parent": parent_manifest,
+                "member": {
+                    "canonical_resource_id": str(sib_meta.get("canonical_resource_id") or ""),
+                    "canonical_view_id": str(sib_meta.get("canonical_view_id") or member_canonical_view_id),
+                    "full_version_digest": str(sib_meta.get("full_content_digest") or ""),
+                    "governed_scope_ref": str(sib_meta.get("governed_scope_ref") or ""),
+                },
+            }
 
         member = dict(parent["member"])
         artifact_principal = self.artifact_principal(principal)
@@ -397,11 +452,14 @@ class CentralDesignMemberResolver:
         never forwarded to the caller.
         """
 
-        if set(raw) - _OWNER_READ_RAW_FIELDS[operation]:
+        status = str(raw.get("status", ""))
+        allowed_fields = _OWNER_READ_RAW_FIELDS[operation]
+        if status != "readable_now":
+            allowed_fields = allowed_fields | _OWNER_READ_FAILURE_METADATA_FIELDS
+        if set(raw) - allowed_fields:
             return None
         if operation == "full_text" and "range_complete" in raw and not isinstance(raw["range_complete"], bool):
             return None
-        status = str(raw.get("status", ""))
         if status != "readable_now":
             if any(raw.get(field) for field in _OWNER_READ_BODY_FIELDS):
                 return None

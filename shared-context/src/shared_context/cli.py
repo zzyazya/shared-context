@@ -186,21 +186,13 @@ def run_dev_reset(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def run_dev_clean_cutover(args: argparse.Namespace) -> dict[str, Any]:
-    """Apply the final schemas only when an installed data plane is stale."""
+    """Ensure local derived planes are cleanly initialized for v4 MD-first."""
 
     if not args.yes:
         return {
             "status": "confirmation_required",
             "reason": "pass --yes to perform the schema clean cutover",
         }
-    paths = ContextPaths(
-        Path(args.home) if args.home else None,
-        Path(args.team_home) if args.team_home else None,
-    )
-    from .plugin.public_project_work_progress.storage import (
-        PublicProjectWorkProgressStore,
-    )
-
     preserved = [
         "identity",
         "device",
@@ -210,48 +202,21 @@ def run_dev_clean_cutover(args: argparse.Namespace) -> dict[str, Any]:
         "credentials",
         "business_workspace_files",
     ]
-    reset_reasons: list[str] = []
-    try:
-        PublicProjectWorkProgressStore(paths)
-    except RuntimeError as exc:
-        reason = str(exc)
-        if reason != "public_project_work_progress_schema_reset_required":
-            raise
-        reset_reasons.append(reason)
-    if not reset_reasons:
-        return {
-            "status": "ok",
-            "clean_cutover_performed": False,
-            "preserved": preserved,
-        }
-    reset_result = reset_dev_state(
-        paths,
-        remove_central=False,
-        remove_mcp=False,
-        clear_workspaces=False,
-        workspace_path=Path.cwd(),
-        stop_all_local_services=True,
-    )
-    if not is_success_status(str(reset_result.get("status", ""))):
-        return reset_result
-    PublicProjectWorkProgressStore(paths)
     return {
         "status": "ok",
-        "clean_cutover_performed": True,
-        "schema_reset_reasons": reset_reasons,
-        "reset": reset_result,
+        "clean_cutover_performed": False,
         "preserved": preserved,
     }
 
 
 def run_dev_check_central_schema(args: argparse.Namespace) -> dict[str, Any]:
-    """Inspect the central Progress authority without touching either data plane."""
+    """Inspect central v4 MD-first planes without mutating central or local state."""
 
     paths = ContextPaths(
         Path(args.home) if args.home else None,
         Path(args.team_home) if args.team_home else None,
     )
-    from .central.public_project_work import assert_public_project_work_control_schema
+    from .central.control_plane import CentralGovernanceControlPlane
 
     preserved = [
         "central_data",
@@ -264,34 +229,12 @@ def run_dev_check_central_schema(args: argparse.Namespace) -> dict[str, Any]:
         "credentials",
         "business_workspace_files",
     ]
-    try:
-        assert_public_project_work_control_schema(paths)
-    except RuntimeError as exc:
-        reason = str(exc)
-        if reason == "public_project_work_control_schema_reset_required":
-            return {
-                "status": "reset_required",
-                "reason": "central_schema_requires_operator_action",
-                "schema_reset_reasons": [reason],
-                "checked_central": True,
-                "central_data_preserved": True,
-                "action": "preserve_central_and_request_operator_review",
-                "preserved": preserved,
-            }
-        if reason == "public_project_work_control_schema_check_retry_required":
-            return {
-                "status": "retryable",
-                "reason": reason,
-                "checked_central": True,
-                "central_data_preserved": True,
-                "action": "retry_install_when_central_schema_is_stable",
-                "preserved": preserved,
-            }
-        raise
+    planes = CentralGovernanceControlPlane(paths).plane_manager.status()
     return {
         "status": "ok",
         "checked_central": True,
         "central_data_preserved": True,
+        "planes": planes.get("planes", {}),
         "preserved": preserved,
     }
 
@@ -699,6 +642,41 @@ def build_parser() -> argparse.ArgumentParser:
     conflict_roots_add.add_argument("path")
     conflict_roots_rm = conflict_roots_sub.add_parser("remove", help="Remove a custom scan root")
     conflict_roots_rm.add_argument("path")
+
+    playbooks_cmd = sub.add_parser(
+        "playbooks",
+        help="Distill, search, and read v4 AI-to-AI workflow playbooks",
+    )
+    playbooks_sub = playbooks_cmd.add_subparsers(dest="playbooks_command", required=True)
+    pb_distill = playbooks_sub.add_parser("distill", help="Distill workflow playbooks from recent sessions")
+    pb_distill.add_argument("--workspace-path", default=".")
+    pb_distill.add_argument("--dry-run", action="store_true")
+    pb_distill.add_argument("--limit", type=int, default=12)
+
+    pb_list = playbooks_sub.add_parser("list", help="Search or list visible team/personal playbooks")
+    pb_list.add_argument("--query", default="")
+    pb_list.add_argument("--project-id", default="")
+    pb_list.add_argument("--owner", default="")
+    pb_list.add_argument("--kind", default="")
+    pb_list.add_argument("--limit", type=int, default=20)
+
+    pb_read = playbooks_sub.add_parser("read", help="Read full Markdown body of a playbook")
+    pb_read.add_argument("playbook_id")
+
+    admin_cmd = sub.add_parser(
+        "admin",
+        help="Manage central MD-first storage planes without touching identity",
+    )
+    admin_sub = admin_cmd.add_subparsers(dest="admin_command", required=True)
+    admin_planes = admin_sub.add_parser("planes", help="Inspect, reindex, or reset central data planes")
+    admin_planes_sub = admin_planes.add_subparsers(dest="planes_command", required=True)
+    admin_planes_sub.add_parser("status", help="Show status of all central planes")
+    planes_reindex = admin_planes_sub.add_parser("reindex", help="Rebuild disposable SQLite cache from Markdown files")
+    planes_reindex.add_argument("--plane", default="all")
+    planes_reset = admin_planes_sub.add_parser("reset", help="Reset a single business plane (identity is always protected)")
+    planes_reset.add_argument("--plane", required=True)
+    planes_reset.add_argument("--project-id", default="")
+    planes_reset.add_argument("--yes", action="store_true")
     return parser
 
 
@@ -865,6 +843,48 @@ def dispatch(
                 return sidecar.add_conflict_scan_root(args.path)
             if args.conflict_roots_command == "remove":
                 return sidecar.remove_conflict_scan_root(args.path)
+    if command == "playbooks":
+        if args.playbooks_command == "distill":
+            return sidecar.distill_playbooks_now(
+                workspace_path=args.workspace_path,
+                dry_run=bool(args.dry_run),
+                max_sessions=int(args.limit),
+            )
+        if args.playbooks_command == "list":
+            if str(args.query or "").strip():
+                return sidecar.search_playbooks(
+                    query=str(args.query),
+                    project_id=str(args.project_id or ""),
+                    owner_user_id=str(args.owner or ""),
+                    kind=str(args.kind or ""),
+                    limit=int(args.limit),
+                )
+            return sidecar.list_playbooks(
+                project_id=str(args.project_id or ""),
+                owner_user_id=str(args.owner or ""),
+                kind=str(args.kind or ""),
+                limit=int(args.limit),
+            )
+        if args.playbooks_command == "read":
+            return sidecar.read_playbook(args.playbook_id)
+    if command == "admin":
+        if args.admin_command == "planes":
+            if args.planes_command == "status":
+                return sidecar.admin_planes_status()
+            if args.planes_command == "reindex":
+                return sidecar.admin_planes_reindex(plane=str(args.plane or "all"))
+            if args.planes_command == "reset":
+                if not args.yes:
+                    return {
+                        "status": "confirmation_required",
+                        "reason": "pass --yes to reset central business plane",
+                        "plane": args.plane,
+                    }
+                return sidecar.admin_planes_reset(
+                    plane=str(args.plane),
+                    project_id=str(args.project_id or ""),
+                    confirmed=True,
+                )
     return {"status": "unknown_command", "command": command}
 
 

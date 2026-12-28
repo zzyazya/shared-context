@@ -18,11 +18,24 @@ from ..contracts.broker_runtime import (
     BROKER_SERVICE_NAME,
     broker_build_contract_payload,
 )
-from ..contracts.assist_public_work import (
-    ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA,
-)
 from ..contracts.design_subject_resolution import (
     validate_design_subject_resolution_request,
+)
+from ..contracts.playbooks import (
+    ADMIN_PLANES_REINDEX_PATH,
+    ADMIN_PLANES_RESET_PATH,
+    ADMIN_PLANES_STATUS_PATH,
+    DESIGNS_ACTION_PATH,
+    DESIGNS_LIST_PATH,
+    DESIGNS_READ_PATH,
+    DESIGNS_SEARCH_PATH,
+    DESIGNS_UPSERT_PATH,
+    PLAYBOOKS_ACTION_PATH,
+    PLAYBOOKS_DELETE_PATH,
+    PLAYBOOKS_LIST_PATH,
+    PLAYBOOKS_READ_PATH,
+    PLAYBOOKS_SEARCH_PATH,
+    PLAYBOOKS_UPSERT_PATH,
 )
 from ..contracts.governance import (
     AuthenticatedPrincipal,
@@ -51,11 +64,6 @@ from ..contracts.paths import ContextPaths
 from ..contracts.models import Identity, WorkspaceRecord
 from ..contracts.policy import GovernedWorkspaceContext, can_discover, can_read
 from ..contracts.resource_planes import is_artifact_registry_projection, is_generated_asset_projection
-from ..contracts.public_project_work import (
-    validate_public_project_work_filters,
-    validate_public_project_work_query_cursor,
-    validate_public_project_work_selector,
-)
 from ..contracts.hybrid_search import hybrid_rerank_candidates
 from ..contracts.query import validate_search_query
 from ..contracts.serde import identity_from_dict, manifest_from_dict, project_from_dict, workspace_from_dict
@@ -83,21 +91,17 @@ from .web_mutations import (
 )
 from .control_plane import CentralGovernanceControlPlane
 from .design_subject_resolution import resolve_design_subjects
-from .generated_assets import (
+from .designs_vault import (
     GeneratedAssetAuthorizationError,
     GeneratedAssetConflictError,
 )
+from .markdown_vault import VaultConflictError, VaultNotFoundError
+from .playbooks import PlaybookAuthorizationError
 from .steward_llm import (
     CentralStewardLLMError,
     central_design_search_json,
     central_search_rerank_mode,
     llm_doctor,
-)
-from .user_handbook import (
-    HANDBOOK_INDEX_SCHEMA,
-    HandbookQuery,
-    UserHandbookAuthorizationError,
-    UserHandbookConflictError,
 )
 from .work_intent import CentralWorkHandoffs
 from .conflict_presence import CentralConflictPresenceService
@@ -164,14 +168,21 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
     broker = TeamBroker(team_home)
     endpoint_credentials = EndpointCredentialRegistry(broker.paths)
     web_access = WebAccess(endpoint_credentials, broker._endpoint)
+    work_handoffs: CentralWorkHandoffs | None = None
+    work_handoffs_lock = threading.Lock()
+
+    def _safe_member_profile(team_id: str, user_id: str) -> dict[str, Any]:
+        if work_handoffs is None:
+            return {}
+        return work_handoffs.member_profile(team_id, user_id)
+
     governance = CentralGovernanceControlPlane(
         broker.paths,
         endpoint_credentials=endpoint_credentials,
         project_records=broker.list_projects(),
         broker=broker,
+        member_profile_getter=_safe_member_profile,
     )
-    work_handoffs: CentralWorkHandoffs | None = None
-    work_handoffs_lock = threading.Lock()
 
     def work_handoff_service() -> CentralWorkHandoffs:
         nonlocal work_handoffs
@@ -213,6 +224,34 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     ),
                 )
             return conflict_presence_instance
+
+    def _reset_handoffs_plane() -> dict[str, Any]:
+        nonlocal work_handoffs
+        with work_handoffs_lock:
+            work_handoffs = None
+            return governance.plane_manager._wipe_dir(
+                broker.paths.team_root / "work-intents", "handoffs"
+            )
+
+    def _reset_conflicts_plane() -> dict[str, Any]:
+        nonlocal conflict_presence_instance
+        with conflict_presence_lock:
+            conflict_presence_instance = None
+            return governance.plane_manager._wipe_dir(
+                broker.paths.team_root / "conflicts", "conflicts"
+            )
+
+    def _reset_feedback_plane() -> dict[str, Any]:
+        nonlocal feedback_store_instance
+        with feedback_store_lock:
+            feedback_store_instance = None
+            return governance.plane_manager._wipe_dir(
+                broker.paths.team_root / "feedback", "feedback"
+            )
+
+    governance.plane_manager._handoffs_resetter = _reset_handoffs_plane
+    governance.plane_manager._conflicts_resetter = _reset_conflicts_plane
+    governance.plane_manager._feedback_resetter = _reset_feedback_plane
 
     def can_access_handoff_artifact(
         principal: AuthenticatedPrincipal, selector: dict[str, Any]
@@ -490,11 +529,10 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 "background_maintenance": background,
                 "storage_planes": {
                     "artifact": governance.artifact_registry.storage_status(),
+                    "designs": governance.designs.storage_status(),
+                    "playbooks": governance.playbooks.stats(),
                     "generated": governance.generated_repository.storage_status(),
                     "generic": broker.registry.generic_storage_status(),
-                    "public_project_work": (
-                        governance.public_project_work.store.storage_status()
-                    ),
                 },
             }
         return {"status": "not_found", "path": path}
@@ -690,7 +728,6 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 principal,
                 payload,
                 governance=governance,
-                invalidate_handbook_projection=invalidate_owner_handbook_projection,
             )
         if path in {"/web/feedback", "/web/design/action"}:
             maintainer_project_ids = {
@@ -724,6 +761,12 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 return rec
 
             def _can_read_resource(rid: str) -> bool:
+                try:
+                    if governance.playbooks.vault.get(rid) is not None:
+                        governance.playbooks.read(principal, rid)
+                        return True
+                except (PlaybookAuthorizationError, VaultNotFoundError, ValueError):
+                    pass
                 gen = governance.generated_repository.get_manifest(rid)
                 if gen is not None:
                     if str(gen.get("owner_user_id") or "") == principal.user_id:
@@ -748,6 +791,12 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 return _readable_generic_resource(rid) is not None
 
             def _can_curate_resource(rid: str) -> bool:
+                try:
+                    pb_doc = governance.playbooks.vault.get(rid)
+                    if pb_doc is not None:
+                        return str(pb_doc.frontmatter.get("owner_user_id") or "") == principal.user_id
+                except ValueError:
+                    pass
                 gen = governance.generated_repository.get_manifest(rid)
                 if gen is not None:
                     if str(gen.get("owner_user_id") or "") == principal.user_id:
@@ -1028,157 +1077,179 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     "user_distillation_route_permission_payload_invalid"
                 )
             return governance.user_route_permissions.status(principal)
-        if path == "/public-project-work/context":
-            require_closed_public_project_work_http_payload(payload, "context")
-            selector = payload.get("selector")
-            return governance.public_project_work.context(
+        # ------------------------------------------------------------------
+        # v4 MD-First Playbooks API (personal workflow distillation)
+        # ------------------------------------------------------------------
+        if path == PLAYBOOKS_UPSERT_PATH:
+            pb_payload = dict(payload.get("playbook") or payload)
+            return governance.playbooks.upsert(principal, pb_payload)
+        if path == PLAYBOOKS_LIST_PATH:
+            return governance.playbooks.list_playbooks(
                 principal,
-                str(payload["project_id"]),
-                query=(
-                    str(payload["query"])
-                    if "query" in payload
-                    else None
-                ),
-                limit=(
-                    int(payload["limit"])
-                    if "limit" in payload
-                    else None
-                ),
-                filters=(
-                    dict(payload["filters"])
-                    if isinstance(payload.get("filters"), Mapping)
-                    else None
-                ),
-                cursor=(
-                    dict(payload["cursor"])
-                    if isinstance(payload.get("cursor"), Mapping)
-                    else None
-                ),
-                selector=(
-                    dict(selector) if isinstance(selector, Mapping) else None
-                ),
-                operation=str(payload.get("operation", "context")),
-                start_line=(
-                    int(payload["start_line"])
-                    if "start_line" in payload
-                    else None
-                ),
-                line_count=(
-                    int(payload["line_count"])
-                    if "line_count" in payload
-                    else None
-                ),
+                project_id=str(payload.get("project_id") or ""),
+                owner_user_id=str(payload.get("owner_user_id") or ""),
+                kind=str(payload.get("kind") or ""),
+                status=str(payload.get("status") or ""),
+                include_archived=bool(payload.get("include_archived", False)),
+                include_body=bool(payload.get("include_body", False)),
+                feedback_store=feedback_store(),
             )
-        if path == "/public-project-work/assist/delta":
-            require_closed_public_project_work_http_payload(
-                payload, "assist_delta"
-            )
-            known_token = payload["known_work_view_token"]
-            return governance.public_project_work.query_assist_delta(
+        if path == PLAYBOOKS_SEARCH_PATH:
+            return governance.playbooks.search(
                 principal,
-                str(payload["project_id"]),
-                query=str(payload["query"]),
-                max_total_items=int(payload["max_total_items"]),
-                result_extent=str(payload["result_extent"]),
-                page_size=int(payload["page_size"]),
-                focus=dict(payload["focus"]),
-                known_work_view_token=(
-                    dict(known_token)
-                    if isinstance(known_token, Mapping)
-                    else None
-                ),
-                continuation=(
-                    dict(payload["continuation"])
-                    if isinstance(payload["continuation"], Mapping)
-                    else None
-                ),
-                analysis_kind=str(payload["analysis_kind"]),
-                baseline_mode=str(payload["baseline_mode"]),
+                query=str(payload.get("query") or ""),
+                project_id=str(payload.get("project_id") or ""),
+                owner_user_id=str(payload.get("owner_user_id") or ""),
+                kind=str(payload.get("kind") or ""),
+                include_draft=bool(payload.get("include_draft", True)),
+                limit=int(payload.get("limit", 6) or 6),
+                include_body=bool(payload.get("include_body", False)),
+                feedback_store=feedback_store(),
             )
-        if path == "/public-project-work/catalog/apply":
-            require_closed_public_project_work_http_payload(
-                payload, "catalog_apply"
-            )
-            return governance.public_project_work.apply_catalog_transaction(
-                principal, payload["transaction"]
-            )
-        if path == "/public-project-work/contributions/submit":
-            require_closed_public_project_work_http_payload(
-                payload, "contribution_submit"
-            )
-            return governance.public_project_work.submit_contribution_command(
-                principal, payload["command"]
-            )
-        if path == "/public-project-work/verifications/submit":
-            require_closed_public_project_work_http_payload(
-                payload, "verification_submit"
-            )
-            return governance.public_project_work.submit_verification_command(
-                principal, payload["command"]
-            )
-        if path == "/public-project-work/participation/set":
-            require_closed_public_project_work_http_payload(
-                payload, "participation_set"
-            )
-            return governance.public_project_work.set_participation_command(
-                principal, payload["command"]
-            )
-        if path == "/public-project-work/background/snapshot":
-            require_closed_public_project_work_http_payload(
-                payload, "background_snapshot"
-            )
-            workspace_id = str(payload["workspace_id"])
-            repo_fingerprint = str(payload["repo_fingerprint"])
-            candidates = [
-                item
-                for item in broker.project_service.list_authorized(principal)
-                if item.governance_state == "public"
-                and item.status == "active"
-                and (
-                    workspace_id == item.project_id
-                    or workspace_id in set(item.workspace_ids)
-                    or repo_fingerprint in set(item.repo_fingerprints)
+        if path == PLAYBOOKS_READ_PATH:
+            try:
+                return governance.playbooks.read(
+                    principal, str(payload.get("playbook_id") or payload.get("id") or "")
                 )
-            ]
-            if not candidates:
-                return negative_public_project_work_background_snapshot(
-                    principal.user_id,
-                    status="not_public_project",
-                    reason="workspace_public_project_not_found",
+            except VaultNotFoundError:
+                return {"status": "not_found"}
+            except PlaybookAuthorizationError as exc:
+                raise PermissionError(str(exc)) from exc
+        if path == PLAYBOOKS_ACTION_PATH:
+            pb_id = str(payload.get("playbook_id") or payload.get("id") or "")
+            op = str(payload.get("action") or "")
+            updates = (
+                dict(payload.get("updates"))
+                if isinstance(payload.get("updates"), Mapping)
+                else {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in {"playbook_id", "id", "action", "expected_revision", "_authenticated_principal", "actor_user_id"}
+                }
+            )
+            exp_rev = payload.get("expected_revision")
+            try:
+                return governance.playbooks.apply_action(
+                    principal,
+                    pb_id,
+                    op,
+                    updates=updates,
+                    expected_revision=(int(exp_rev) if exp_rev is not None else None),
                 )
-            if len(candidates) > 1:
-                return negative_public_project_work_background_snapshot(
-                    principal.user_id,
-                    status="ambiguous_project_binding",
-                    reason="multiple_active_public_projects_match_workspace",
-                )
-            return governance.public_project_work.fetch_background_snapshot(
-                principal, candidates[0].project_id
-            )
-        if path == "/public-project-work/background/catalog-proposals/submit":
-            require_closed_public_project_work_http_payload(
-                payload, "catalog_proposal_submit"
-            )
-            return governance.public_project_work.submit_catalog_proposal(
-                principal, payload["proposal"]
-            )
-        if path == "/public-project-work/background/contributions/submit":
-            require_closed_public_project_work_http_payload(
-                payload, "background_contribution_submit"
-            )
-            return governance.public_project_work.submit_work_package_contribution(
-                principal, payload["observation"]
-            )
-        if path == "/public-project-work/submissions/receipt":
-            require_closed_public_project_work_http_payload(
-                payload, "submission_receipt"
-            )
-            return governance.public_project_work.get_submission_receipt(
+            except VaultNotFoundError:
+                return {"status": "not_found"}
+            except PlaybookAuthorizationError as exc:
+                raise PermissionError(str(exc)) from exc
+            except VaultConflictError as exc:
+                raise HttpConflictError(str(exc)) from exc
+        if path == PLAYBOOKS_DELETE_PATH:
+            pb_id = str(payload.get("playbook_id") or payload.get("id") or "")
+            try:
+                return governance.playbooks.apply_action(principal, pb_id, "delete")
+            except VaultNotFoundError:
+                return {"status": "not_found"}
+            except PlaybookAuthorizationError as exc:
+                raise PermissionError(str(exc)) from exc
+
+        # ------------------------------------------------------------------
+        # v4 MD-First Direct Designs API
+        # ------------------------------------------------------------------
+        if path == DESIGNS_LIST_PATH:
+            return governance.designs.list_designs(
                 principal,
-                str(payload["project_id"]),
-                str(payload["submission_id"]),
-                str(payload["payload_hash"]),
+                project_id=str(payload.get("project_id") or ""),
+                domain=str(payload.get("domain") or ""),
+                include_archived=bool(payload.get("include_archived", False)),
+                include_body=bool(payload.get("include_body", False)),
             )
+        if path == DESIGNS_SEARCH_PATH:
+            return governance.designs.search_resources(
+                principal,
+                query=str(payload.get("query") or ""),
+                limit=int(payload.get("limit", 10) or 10),
+            )
+        if path == DESIGNS_READ_PATH:
+            return governance.designs.read(
+                principal,
+                str(payload.get("design_id") or payload.get("canonical_resource_id") or ""),
+                operation=str(payload.get("operation") or "full_text"),
+            )
+        if path == DESIGNS_UPSERT_PATH:
+            design_id = str(
+                payload.get("design_id")
+                or payload.get("canonical_resource_id")
+                or governance.designs.allocate_canonical_resource_id()
+            )
+            manifest_in = dict(payload.get("manifest") or {})
+            for k in ("title", "summary", "description", "design_domain", "project_id", "governed_scope_ref", "tags", "intents", "module_terms"):
+                if k in payload and k not in manifest_in:
+                    manifest_in[k] = payload[k]
+            manifest_in.setdefault("owner_user_id", principal.user_id)
+            doc = governance.designs.commit_design_document(
+                canonical_resource_id=design_id,
+                manifest=manifest_in,
+                content=str(payload.get("body") or payload.get("content") or ""),
+            )
+            return {"status": "ok", "design": doc.as_dict(include_body=True)}
+        if path == DESIGNS_ACTION_PATH:
+            design_id = str(payload.get("design_id") or payload.get("canonical_resource_id") or "")
+            op = str(payload.get("action") or "")
+            updates = dict(payload.get("updates") or payload)
+            exp_rev = payload.get("expected_revision")
+            try:
+                return governance.designs.apply_design_action(
+                    principal,
+                    design_id,
+                    op,
+                    updates=updates,
+                    expected_revision=(int(exp_rev) if exp_rev is not None else None),
+                )
+            except VaultNotFoundError:
+                return {"status": "not_found"}
+            except VaultConflictError as exc:
+                raise HttpConflictError(str(exc)) from exc
+
+        # ------------------------------------------------------------------
+        # v4 Plane-Isolated Admin Controls (Identity Plane Always Protected)
+        # ------------------------------------------------------------------
+        if path == ADMIN_PLANES_STATUS_PATH:
+            return governance.plane_manager.status()
+        if path == ADMIN_PLANES_REINDEX_PATH:
+            return governance.plane_manager.reindex(str(payload.get("plane") or "all"))
+        if path == ADMIN_PLANES_RESET_PATH:
+            # Restrict destructive plane reset to host/team admin
+            admin_ids = set(broker.team_admin_user_ids())
+            is_admin = (
+                "admin" in set(principal.roles)
+                or principal.user_id in admin_ids
+            )
+            if not is_admin:
+                # Allow team owner who owns broker local identity file on host machine
+                try:
+                    host_ident = json.loads(broker.paths.identity.read_text(encoding="utf-8-sig"))
+                    is_admin = str(host_ident.get("user_id") or "") == principal.user_id
+                except (OSError, ValueError):
+                    is_admin = False
+            if not is_admin:
+                return {
+                    "status": "forbidden",
+                    "reason": "admin_plane_reset_requires_host_or_admin",
+                }
+            if payload.get("confirmed") is not True:
+                return {
+                    "status": "confirmation_required",
+                    "reason": "admin_plane_reset_confirmation_required",
+                }
+            try:
+                return governance.plane_manager.reset(
+                    str(payload.get("plane") or ""),
+                    project_id=(str(payload.get("project_id") or "").strip() or None),
+                )
+            except PermissionError as exc:
+                return {"status": "forbidden", "reason": str(exc)}
+            except ValueError as exc:
+                return {"status": "invalid_request", "reason": str(exc)}
+
         if path == "/generated/proposals/submit":
             return governance.proposal_engine.submit(principal, payload["proposal"])
         if path == "/governed-scopes/catalog":
@@ -1194,35 +1265,18 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             )
         if path == "/generated/proposals/status":
             route_scope = str(payload["route_scope"])
-            result = governance.proposal_engine.get_status(
+            return governance.proposal_engine.get_status(
                 principal,
                 route_scope=route_scope,
                 proposal_id=str(payload["proposal_id"]),
                 proposal_payload_hash=str(payload.get("proposal_payload_hash", "")),
             ) or {"status": "not_found"}
-            if route_scope == "user_distillation" and isinstance(
-                result.get("terminal_receipt"), Mapping
-            ):
-                result = dict(result)
-                result["terminal_receipt"] = (
-                    governance.generated_repository.owner_sync_receipt_projection(
-                        result["terminal_receipt"]
-                    )
-                )
-            return result
         if path == "/generated/proposals/receipt":
             receipt = governance.proposal_engine.get_receipt(
                 principal,
                 proposal_id=str(payload["proposal_id"]),
                 proposal_payload_hash=str(payload.get("proposal_payload_hash", "")),
             )
-            if (
-                isinstance(receipt, Mapping)
-                and receipt.get("route_scope") == "user_distillation"
-            ):
-                return governance.generated_repository.owner_sync_receipt_projection(
-                    receipt
-                )
             return receipt or {"status": "not_found"}
         if path == "/generated/reviews/list":
             return governance.generated_repository.list_open_reviews(
@@ -1235,19 +1289,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             return governance.proposal_engine.resolve_review(principal, payload["command"])
         if path == "/generated/catalog":
             route_scope = str(payload["route_scope"])
-            owner_sync_only = route_scope == "user_distillation"
-            if owner_sync_only:
-                require_user_owner_sync_payload(
-                    payload,
-                    allowed_fields={
-                        "route_scope",
-                        "cursor",
-                        "limit",
-                        "catalog_snapshot_id",
-                        "sync_contract",
-                    },
-                )
-            result = governance.generated_repository.list_generated_route_assets(
+            return governance.generated_repository.list_generated_route_assets(
                 principal,
                 route_scope=route_scope,
                 resource_type=str(payload.get("resource_type", "")),
@@ -1255,34 +1297,15 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 cursor=int(payload.get("cursor", 0) or 0),
                 limit=int(payload.get("limit", 100) or 100),
                 catalog_snapshot_id=str(payload.get("catalog_snapshot_id", "")),
-                owner_sync_only=owner_sync_only,
             )
-            if owner_sync_only:
-                result["sync_contract"] = USER_OWNER_SYNC_CONTRACT
-            return result
         if path == "/generated/changes":
             route_scope = str(payload["route_scope"])
-            owner_sync_only = route_scope == "user_distillation"
-            if owner_sync_only:
-                require_user_owner_sync_payload(
-                    payload,
-                    allowed_fields={
-                        "route_scope",
-                        "cursor",
-                        "limit",
-                        "sync_contract",
-                    },
-                )
-            result = governance.generated_repository.read_change_feed(
+            return governance.generated_repository.read_change_feed(
                 principal,
                 route_scope=route_scope,
                 cursor=int(payload.get("cursor", 0) or 0),
                 limit=int(payload.get("limit", 200) or 200),
-                owner_sync_only=owner_sync_only,
             )
-            if owner_sync_only:
-                result["sync_contract"] = USER_OWNER_SYNC_CONTRACT
-            return result
         if path == "/generated/read":
             canonical_resource_id = str(payload["canonical_resource_id"])
             generated_operation = str(payload.get("operation", "full_text"))
@@ -1293,14 +1316,6 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     allow_empty=False,
                     reason_prefix="generated_read_query",
                 )
-            generated_manifest = governance.generated_repository.get_manifest(
-                canonical_resource_id
-            )
-            if (
-                generated_manifest is not None
-                and generated_manifest.get("route_scope") == "user_distillation"
-            ):
-                raise PermissionError("user_generated_read_requires_handbook")
             exact = payload.get("exact_revision")
             return governance.generated_repository.read(
                 principal,
@@ -1368,188 +1383,6 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 start_line=payload.get("start_line", 1),
                 line_count=payload.get("line_count", 80),
                 max_results=payload.get("max_results", 20),
-            )
-        if path == "/user-handbook/search":
-            require_closed_handbook_http_payload(
-                payload,
-                allowed_fields={"query", "limit", "remaining_budget_ms"},
-                operation="search",
-            )
-            handbook_query = handbook_query_from_payload(payload.get("query"))
-            handbook_query.validate()
-            return governance.user_handbook.search(
-                principal,
-                handbook_query,
-                limit=handbook_positive_int_from_payload(payload, "limit", 8),
-                remaining_budget_ms=handbook_remaining_budget_ms_from_payload(
-                    payload
-                ),
-            )
-        if path == "/user-handbook/read-exact":
-            require_closed_handbook_http_payload(
-                payload,
-                allowed_fields={
-                    "canonical_resource_id",
-                    "exact_revision",
-                    "expected_content_hash",
-                    "operation",
-                    "scope_ref",
-                    "grant_id",
-                    "start_line",
-                    "line_count",
-                    "query",
-                },
-                operation="read_exact",
-            )
-            handbook_read_operation = str(payload.get("operation", "full_text"))
-            handbook_read_query = payload.get("query", "")
-            if handbook_read_operation == "search":
-                validate_search_query(
-                    handbook_read_query,
-                    allow_empty=False,
-                    reason_prefix="handbook_query",
-                )
-            try:
-                return governance.user_handbook.read_exact(
-                    principal,
-                    str(payload["canonical_resource_id"]),
-                    exact_revision=handbook_positive_int_from_payload(payload, "exact_revision"),
-                    operation=handbook_read_operation,
-                    expected_content_hash=handbook_content_hash_from_payload(payload),
-                    scope_ref=str(payload.get("scope_ref", "")),
-                    grant_id=str(payload.get("grant_id", "")),
-                    start_line=handbook_positive_int_from_payload(payload, "start_line", 1),
-                    line_count=handbook_positive_int_from_payload(payload, "line_count", 80),
-                    query=str(handbook_read_query),
-                )
-            except (
-                UserHandbookAuthorizationError,
-                GeneratedAssetAuthorizationError,
-                GovernanceAuthorizationError,
-            ) as exc:
-                return handbook_read_failure_payload(
-                    "needs_permission", exc
-                )
-            except (
-                UserHandbookConflictError,
-                GeneratedAssetConflictError,
-                GovernanceConflictError,
-            ) as exc:
-                return handbook_read_failure_payload("stale", exc)
-            except FileNotFoundError as exc:
-                return handbook_read_failure_payload("not_found", exc)
-        if path == "/user-handbook/resolve-step-components":
-            component_operation = payload.get("operation")
-            if not isinstance(component_operation, str) or component_operation not in {
-                "availability",
-                "summary",
-                "search",
-                "line_range",
-                "full_text",
-            }:
-                raise ValueError("handbook_component_operation_required")
-            operation_fields: set[str] = set()
-            if component_operation == "search":
-                operation_fields = {"query", "max_results"}
-            elif component_operation in {"line_range", "full_text"}:
-                operation_fields = {"start_line", "line_count"}
-            require_closed_handbook_http_payload(
-                payload,
-                allowed_fields={
-                    "canonical_resource_id",
-                    "exact_revision",
-                    "expected_content_hash",
-                    "step_key",
-                    "scope_ref",
-                    "grant_id",
-                    "operation",
-                    *operation_fields,
-                },
-                operation="resolve_step_components",
-            )
-            component_query = str(payload.get("query", ""))
-            if component_operation == "search":
-                validate_search_query(
-                    component_query,
-                    allow_empty=False,
-                    reason_prefix="handbook_component_query",
-                )
-            component_start_line = (
-                handbook_positive_int_from_payload(payload, "start_line")
-                if component_operation in {"line_range", "full_text"}
-                else 1
-            )
-            component_line_count = (
-                handbook_positive_int_from_payload(payload, "line_count")
-                if component_operation in {"line_range", "full_text"}
-                else 80
-            )
-            if component_line_count > 500:
-                raise ValueError("handbook_component_line_count_too_large")
-            component_max_results = (
-                handbook_positive_int_from_payload(payload, "max_results")
-                if component_operation == "search"
-                else 20
-            )
-            if component_max_results > 50:
-                raise ValueError("handbook_component_max_results_too_large")
-            return governance.user_handbook.resolve_step_components(
-                principal,
-                str(payload["canonical_resource_id"]),
-                exact_revision=handbook_positive_int_from_payload(payload, "exact_revision"),
-                expected_content_hash=handbook_content_hash_from_payload(payload),
-                step_key=str(payload["step_key"]),
-                operation=component_operation,
-                scope_ref=str(payload.get("scope_ref", "")),
-                grant_id=str(payload.get("grant_id", "")),
-                query=component_query,
-                start_line=component_start_line,
-                line_count=component_line_count,
-                max_results=component_max_results,
-            )
-        if path == "/owner-commands/submit":
-            result = governance.user_control.submit(principal, payload["command"])
-            if result.get("outcome") == "completed":
-                invalidate_owner_handbook_projection(
-                    governance.user_handbook,
-                    principal.user_id,
-                )
-            return result
-        if path == "/owner-commands/retry":
-            command_id = payload["command_id"]
-            if not isinstance(command_id, str) or not command_id:
-                raise ValueError("owner_command_id_required")
-            try:
-                result = governance.user_control.retry(principal, command_id)
-            except FileNotFoundError:
-                return {"status": "not_found"}
-            if result.get("outcome") == "completed":
-                invalidate_owner_handbook_projection(
-                    governance.user_handbook,
-                    principal.user_id,
-                )
-            return result
-        if path == "/owner-commands/status":
-            return governance.user_control.get_command(principal, str(payload["command_id"])) or {
-                "status": "not_found"
-            }
-        if path == "/owner-commands/list":
-            return governance.user_control.list_commands(
-                principal,
-                cursor=int(payload.get("cursor", 0) or 0),
-                limit=int(payload.get("limit", 100) or 100),
-            )
-        if path == "/owner-commands/deletion":
-            return governance.user_control.get_deletion_status(
-                principal,
-                str(payload["command_id"]),
-            ) or {"status": "not_found"}
-        if path == "/owner-commands/purge-directives":
-            return {"items": governance.user_control.pending_purge_directives(principal)}
-        if path == "/owner-commands/purge-ack":
-            return governance.user_control.acknowledge_endpoint_purge(
-                principal,
-                payload["acknowledgement"],
             )
         if path == "/artifacts/commands/submit":
             require_closed_artifact_command_http_payload(payload, "submit")
@@ -1897,12 +1730,120 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             web_limits = {}
             if path == "/web/resources":
                 limit = max(1, min(page_limit, 100))
-                documents, designs = [], []
+                documents, raw_designs = [], []
                 for resource in ranked_resources:
                     metadata = resource.get("source", {}).get("metadata", {})
                     selector = resource.get("exact_selector", {})
                     is_design = selector.get("plane") == "generated" or metadata.get("route_scope") == "design_thinking"
-                    (designs if is_design else documents).append(resource)
+                    (raw_designs if is_design else documents).append(resource)
+
+                # Fold sibling design_thinking sub-docs under the same
+                # (scope_ref, design_domain, design_object_key) into one
+                # primary system entry with its sub-docs in design_artifact_members,
+                # so the UI never displays 5 duplicate-titled rows for one system.
+                grouped_designs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+                ungrouped_designs: list[dict[str, Any]] = []
+                for item in raw_designs:
+                    meta = (item.get("source") or {}).get("metadata") or {}
+                    sel = item.get("exact_selector") or {}
+                    obj_key = str(meta.get("design_object_key") or "").strip()
+                    dom = str(meta.get("design_domain") or "").strip()
+                    sref = str(sel.get("scope_ref") or meta.get("governed_scope_ref") or "").strip()
+                    if obj_key and sref:
+                        grouped_designs.setdefault((sref, dom, obj_key), []).append(item)
+                    else:
+                        ungrouped_designs.append(item)
+
+                designs: list[dict[str, Any]] = []
+                for group_items in grouped_designs.values():
+                    # Prefer AI-distilled MD evolution card (`plane == "generated"`) as primary
+                    group_items.sort(
+                        key=lambda r: (
+                            0 if (r.get("exact_selector") or {}).get("plane") == "generated" else 1,
+                            str(r.get("updated_at") or ""),
+                        ),
+                        reverse=False,
+                    )
+                    # For non-generated-only groups, newest artifact first
+                    if (group_items[0].get("exact_selector") or {}).get("plane") != "generated":
+                        group_items.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+                    primary = dict(group_items[0])
+                    primary_plane = (primary.get("exact_selector") or {}).get("plane")
+                    primary_meta = (primary.get("source") or {}).get("metadata") or {}
+                    folded_members: list[dict[str, Any]] = []
+                    seen_view_ids: set[str] = set()
+
+                    def _add_member(entry: dict[str, Any]) -> None:
+                        vid = str(entry.get("canonical_view_id") or "")
+                        if vid and vid in seen_view_ids:
+                            return
+                        if vid:
+                            seen_view_ids.add(vid)
+                        folded_members.append(entry)
+
+                    # First include sibling artifact resources from the same group
+                    for sib in group_items[1:]:
+                        sib_sel = sib.get("exact_selector") or {}
+                        if sib_sel.get("plane") != "artifact":
+                            continue
+                        sib_src = sib.get("source") or {}
+                        sib_meta = sib_src.get("metadata") or {}
+                        binding_disp = str(sib_src.get("path_display") or sib_meta.get("binding_display") or "")
+                        fname = Path(binding_disp).name if binding_disp else str(sib.get("title") or "子文档")
+                        summary_txt = str(sib.get("summary") or sib.get("description") or "")
+                        if primary_plane == "generated":
+                            _add_member(
+                                {
+                                    "title": fname,
+                                    "binding_display": binding_disp,
+                                    "summary": summary_txt,
+                                    "canonical_resource_id": str(sib_sel.get("canonical_resource_id") or sib_meta.get("canonical_resource_id") or ""),
+                                    "canonical_view_id": str(sib_sel.get("canonical_view_id") or sib_meta.get("canonical_view_id") or ""),
+                                    "full_version_digest": str(sib_sel.get("content_digest") or sib_meta.get("full_content_digest") or ""),
+                                    "governed_scope_ref": str(sib_sel.get("scope_ref") or sib_meta.get("governed_scope_ref") or ""),
+                                }
+                            )
+                        else:
+                            _add_member(
+                                {
+                                    "title": fname,
+                                    "binding_display": binding_disp,
+                                    "summary": summary_txt,
+                                    "exact_selector": sib_sel,
+                                    "allowed_read_operations": ["full_text"],
+                                    "canonical_view_id": str(sib_sel.get("canonical_view_id") or ""),
+                                }
+                            )
+
+                    # Also preserve any pre-existing design_artifact_members / metadata.artifact_members
+                    existing_members = list(primary.get("design_artifact_members") or [])
+                    if not existing_members and primary_plane == "generated":
+                        for m in primary_meta.get("artifact_members") or []:
+                            if not isinstance(m, Mapping):
+                                continue
+                            ref = dict(m.get("artifact_ref") or {})
+                            bdisp = str(m.get("binding_display") or "")
+                            fname = Path(bdisp).name if bdisp else str(m.get("title") or "")
+                            existing_members.append(
+                                {
+                                    "title": fname or str(m.get("title") or ""),
+                                    "binding_display": bdisp,
+                                    "canonical_resource_id": str(m.get("canonical_resource_id") or ref.get("artifact_id") or ""),
+                                    "canonical_view_id": str(m.get("canonical_view_id") or ref.get("artifact_view_id") or ""),
+                                    "full_version_digest": str(m.get("full_version_digest") or ""),
+                                    "governed_scope_ref": str(m.get("governed_scope_ref") or ""),
+                                }
+                            )
+                    for m in existing_members:
+                        if isinstance(m, Mapping):
+                            _add_member(dict(m))
+
+                    if folded_members:
+                        primary["design_artifact_members"] = folded_members
+                    designs.append(primary)
+                designs.extend(ungrouped_designs)
+                designs.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+
                 sections = artifacts.get("section_limits", {})
                 web_limits = {
                     "documents_truncated": bool(manifest_catalog["truncated"] or sections.get("documents")
@@ -2108,9 +2049,9 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             except Exception as exc:
                 design = inspect_plane_failure_payload("design", exc)
             try:
-                handbook = governance.user_handbook.search(
+                handbook = governance.playbooks.search(
                     principal,
-                    HandbookQuery(owner_user_id=target_user_id.casefold()),
+                    owner_user_id=target_user_id.casefold(),
                     limit=limit,
                 )
             except Exception as exc:
@@ -2121,9 +2062,11 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             for raw_card in handbook.get("results", []):
                 card = dict(raw_card)
                 canonical_id = str(
-                    card.get("canonical_resource_id", "")
+                    card.get("playbook_id")
+                    or card.get("canonical_resource_id", "")
                 )
                 card["resource_id"] = canonical_id
+                card.setdefault("resource_type", f"playbook:{card.get('kind', 'workflow')}")
                 handbook_cards.append(card)
             result = dict(generic)
             project_summaries = {
@@ -2782,7 +2725,7 @@ def inspect_plane_failure_payload(
         "generic": "central_user_inspect.v1",
         "artifact": "sqlite_sparse_token_postings.v1",
         "design": "generated_route_search.v9",
-        "handbook": HANDBOOK_INDEX_SCHEMA,
+        "handbook": "playbooks_vault.v1",
     }
     budgets = {
         "generic": 240,
@@ -3519,390 +3462,6 @@ def require_closed_endpoint_status_payload(payload: Mapping[str, Any]) -> None:
             raise ValueError(f"endpoint_status_{field_name}_string_required")
 
 
-def negative_public_project_work_background_snapshot(
-    principal_user_id: str,
-    *,
-    status: str,
-    reason: str,
-) -> dict[str, Any]:
-    if status not in {
-        "not_public_project",
-        "ambiguous_project_binding",
-        "attention_overflow",
-    }:
-        raise ValueError("public_project_work_negative_status_invalid")
-    return {
-        "schema_version": "public_project_work_background_snapshot.v1",
-        "project": {"status": status, "reason": reason},
-        "participation": {
-            "project_id": "",
-            "principal_user_id": principal_user_id,
-            "participation_mode": "disabled",
-            "allowed_attention_modes": [],
-            "grant_revision": 0,
-            "background_enabled": False,
-            "scope_binding_current": False,
-        },
-        "attention_items": [],
-        "catalog_candidates": [],
-        "pending_clarifications": [],
-        "catalog_pointer": None,
-    }
-
-
-def require_closed_public_project_work_http_payload(
-    payload: Mapping[str, Any],
-    operation: str,
-) -> None:
-    """Reject transport drift before any Progress service can write state."""
-
-    contracts: dict[str, tuple[set[str], set[str]]] = {
-            "context": (
-                {
-                    "project_id",
-                    "query",
-                    "limit",
-                    "filters",
-                    "cursor",
-                    "selector",
-                "operation",
-                "start_line",
-                "line_count",
-            },
-            {"project_id"},
-        ),
-        "assist_delta": (
-            {
-                "schema_version",
-                "project_id",
-                "query",
-                "max_total_items",
-                "result_extent",
-                "page_size",
-                "focus",
-                "known_work_view_token",
-                "continuation",
-                "analysis_kind",
-                "baseline_mode",
-            },
-            {
-                "schema_version",
-                "project_id",
-                "query",
-                "max_total_items",
-                "result_extent",
-                "page_size",
-                "focus",
-                "known_work_view_token",
-                "continuation",
-                "analysis_kind",
-                "baseline_mode",
-            },
-        ),
-        "catalog_apply": ({"transaction"}, {"transaction"}),
-        "contribution_submit": ({"command"}, {"command"}),
-        "verification_submit": ({"command"}, {"command"}),
-        "participation_set": ({"command"}, {"command"}),
-        "background_snapshot": (
-            {"workspace_id", "repo_fingerprint"},
-            {"workspace_id", "repo_fingerprint"},
-        ),
-        "catalog_proposal_submit": ({"proposal"}, {"proposal"}),
-        "background_contribution_submit": (
-            {"observation"},
-            {"observation"},
-        ),
-        "submission_receipt": (
-            {"project_id", "submission_id", "payload_hash"},
-            {"project_id", "submission_id", "payload_hash"},
-        ),
-    }
-    contract = contracts.get(operation)
-    if contract is None:
-        raise ValueError("public_project_work_http_operation_invalid")
-    supplied = set(payload).difference(
-        {"_authenticated_principal", "actor_user_id"}
-    )
-    allowed, required = contract
-    unknown = sorted(supplied - allowed)
-    if unknown:
-        raise ValueError(
-            f"public_project_work_{operation}_unknown_fields:"
-            + ",".join(unknown)
-        )
-    missing = sorted(required - supplied)
-    if missing:
-        raise ValueError(
-            f"public_project_work_{operation}_required_fields_missing:"
-            + ",".join(missing)
-        )
-
-    object_field = {
-        "catalog_apply": "transaction",
-        "contribution_submit": "command",
-        "verification_submit": "command",
-        "participation_set": "command",
-        "catalog_proposal_submit": "proposal",
-        "background_contribution_submit": "observation",
-    }.get(operation)
-    if object_field is not None and not isinstance(
-        payload.get(object_field), Mapping
-    ):
-        raise ValueError(
-            f"public_project_work_{operation}_{object_field}_object_required"
-        )
-
-    if operation == "submission_receipt":
-        payload_hash = payload.get("payload_hash")
-        if not isinstance(payload_hash, str) or re.fullmatch(
-            r"sha256:[0-9a-f]{64}", payload_hash
-        ) is None:
-            raise ValueError(
-                "public_project_work_receipt_payload_hash_invalid"
-            )
-
-    if operation == "assist_delta":
-        if payload.get("schema_version") != (
-            ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA
-        ):
-            raise ValueError(
-                "assist_public_project_work_delta_request_schema_invalid"
-            )
-        if not isinstance(payload.get("project_id"), str):
-            raise ValueError(
-                "assist_public_project_work_delta_project_id_string_required"
-            )
-        if not isinstance(payload.get("query"), str):
-            raise ValueError(
-                "assist_public_project_work_delta_query_string_required"
-            )
-        max_total_items = payload.get("max_total_items")
-        if isinstance(max_total_items, bool) or not isinstance(max_total_items, int):
-            raise ValueError(
-                "assist_public_project_work_delta_max_total_items_integer_required"
-            )
-        result_extent = payload.get("result_extent")
-        if (
-            result_extent not in {"bounded", "exhaustive"}
-            or not 1 <= int(max_total_items) <= 256
-            or (result_extent == "bounded" and int(max_total_items) > 16)
-        ):
-            raise ValueError(
-                "assist_public_project_work_delta_extent_invalid"
-            )
-        page_size = payload.get("page_size")
-        if isinstance(page_size, bool) or not isinstance(page_size, int):
-            raise ValueError(
-                "assist_public_project_work_delta_page_size_integer_required"
-            )
-        if not 1 <= int(page_size) <= 3:
-            raise ValueError(
-                "assist_public_project_work_delta_page_size_range_invalid"
-            )
-        focus = payload.get("focus")
-        if not isinstance(focus, Mapping) or set(focus) != {
-            "workstream_ids",
-            "feature_ids",
-            "work_package_ids",
-        }:
-            raise ValueError(
-                "assist_public_project_work_delta_focus_contract_invalid"
-            )
-        for field in ("workstream_ids", "feature_ids", "work_package_ids"):
-            focus_ids = focus.get(field)
-            if isinstance(focus_ids, (str, bytes)) or not isinstance(
-                focus_ids, list
-            ):
-                raise ValueError(
-                    "assist_public_project_work_delta_focus_array_required"
-                )
-        known_token = payload.get("known_work_view_token")
-        if known_token is not None and not isinstance(known_token, Mapping):
-            raise ValueError(
-                "assist_public_project_work_delta_token_object_required"
-            )
-        continuation = payload.get("continuation")
-        if continuation is not None and not isinstance(continuation, Mapping):
-            raise ValueError(
-                "assist_public_project_work_delta_continuation_object_required"
-            )
-        if payload.get("analysis_kind") not in {"none", "priority_entry"}:
-            raise ValueError(
-                "assist_public_project_work_delta_analysis_kind_invalid"
-            )
-        baseline_mode = payload.get("baseline_mode")
-        if baseline_mode not in {"establish", "recheck"}:
-            raise ValueError(
-                "assist_public_project_work_delta_baseline_mode_invalid"
-            )
-        if baseline_mode == "establish" and (
-            known_token is not None or continuation is not None
-        ):
-            raise ValueError(
-                "assist_public_project_work_delta_establish_state_invalid"
-            )
-        if baseline_mode == "recheck" and known_token is None:
-            raise ValueError(
-                "assist_public_project_work_delta_recheck_token_required"
-            )
-        return
-
-    if operation == "context":
-        for field in ("project_id", "query", "operation"):
-            if field in supplied and not isinstance(payload.get(field), str):
-                raise ValueError(
-                    f"public_project_work_context_{field}_string_required"
-                )
-        selector_supplied = "selector" in supplied
-        selector = payload.get("selector")
-        filters = payload.get("filters")
-        cursor = payload.get("cursor")
-        if "filters" in supplied and not isinstance(filters, Mapping):
-            raise ValueError(
-                "public_project_work_context_filters_object_required"
-            )
-        validate_public_project_work_filters(
-            filters if isinstance(filters, Mapping) else None
-        )
-        if "cursor" in supplied:
-            if not isinstance(cursor, Mapping):
-                raise ValueError(
-                    "public_project_work_context_cursor_object_required"
-                )
-            validate_public_project_work_query_cursor(cursor)
-        if selector_supplied and not isinstance(selector, Mapping):
-            raise ValueError(
-                "public_project_work_context_selector_object_required"
-            )
-        exact_selector = None
-        if isinstance(selector, Mapping):
-            exact_selector = validate_public_project_work_selector(
-                selector,
-                expected_project_id=str(payload["project_id"]),
-            )
-            if "filters" in supplied:
-                raise ValueError(
-                    "public_project_work_exact_read_filters_forbidden"
-                )
-            if "cursor" in supplied:
-                raise ValueError(
-                    "public_project_work_exact_read_cursor_forbidden"
-                )
-            if "limit" in supplied:
-                raise ValueError(
-                    "public_project_work_exact_read_limit_forbidden"
-                )
-        read_operation = str(payload.get("operation", "context"))
-        if not selector_supplied and read_operation != "context":
-            raise ValueError(
-                "public_project_work_context_operation_requires_selector"
-            )
-        if not selector_supplied:
-            forbidden = sorted(
-                supplied.intersection({"start_line", "line_count"})
-            )
-            if forbidden:
-                raise ValueError(
-                    "public_project_work_context_read_parameters_require_selector"
-                )
-        else:
-            assert exact_selector is not None
-            kind = str(exact_selector["object_kind"])
-            note_available = kind == "work_package" and int(
-                exact_selector["note_revision"]
-            ) > 0
-            allowed_operations = (
-                {"summary", "search", "line_range", "full_text"}
-                if kind == "catalog" or note_available
-                else {"summary"}
-            )
-            if read_operation not in allowed_operations:
-                raise ValueError(
-                    f"public_project_work_{kind}_read_operation_invalid"
-                )
-            if read_operation == "search":
-                if (
-                    "query" not in supplied
-                    or not str(payload.get("query", "")).strip()
-                ):
-                    raise ValueError(
-                        "public_project_work_exact_search_query_required"
-                    )
-            elif "query" in supplied:
-                raise ValueError(
-                    "public_project_work_exact_read_query_forbidden"
-                )
-            start_line_allowed = (
-                kind == "catalog"
-                and read_operation in {"search", "line_range", "full_text"}
-            ) or (note_available and read_operation == "line_range")
-            if "start_line" in supplied and not start_line_allowed:
-                raise ValueError(
-                    "public_project_work_exact_read_start_line_forbidden"
-                )
-            line_count_allowed = (
-                kind == "catalog"
-                and read_operation in {"search", "line_range", "full_text"}
-            ) or (
-                note_available
-                and read_operation in {"summary", "search", "line_range"}
-            )
-            if "line_count" in supplied and not line_count_allowed:
-                raise ValueError(
-                    "public_project_work_exact_read_line_count_forbidden"
-                )
-        if selector_supplied and read_operation == "context":
-            raise ValueError(
-                "public_project_work_context_read_operation_invalid"
-            )
-        for field in ("limit", "start_line", "line_count"):
-            if field not in supplied:
-                continue
-            value = payload.get(field)
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise ValueError(
-                    f"public_project_work_context_{field}_integer_required"
-                )
-        if "limit" in supplied and not 1 <= int(payload["limit"]) <= 20:
-            raise ValueError("public_project_work_context_limit_range_invalid")
-        if "start_line" in supplied and int(payload["start_line"]) < 1:
-            raise ValueError(
-                "public_project_work_context_start_line_positive_required"
-            )
-        line_count_maximum = (
-            100
-            if isinstance(exact_selector, Mapping)
-            and str(exact_selector["object_kind"]) == "catalog"
-            else 400
-        )
-        if "line_count" in supplied and not 1 <= int(
-            payload["line_count"]
-        ) <= line_count_maximum:
-            raise ValueError(
-                "public_project_work_context_line_count_range_invalid"
-            )
-        return
-
-    string_fields = {
-        "background_snapshot": ("workspace_id", "repo_fingerprint"),
-        "submission_receipt": (
-            "project_id",
-            "submission_id",
-            "payload_hash",
-        ),
-    }.get(operation, ())
-    for field in string_fields:
-        value = payload.get(field)
-        if not isinstance(value, str):
-            raise ValueError(
-                f"public_project_work_{operation}_{field}_string_required"
-            )
-        if not value:
-            raise ValueError(
-                f"public_project_work_{operation}_{field}_required"
-            )
-
-
 def require_closed_artifact_command_http_payload(
     payload: Mapping[str, Any],
     operation: str,
@@ -3993,90 +3552,6 @@ def require_closed_broker_llm_doctor_payload(
         raise ValueError("broker_llm_doctor_check_connection_boolean_required")
 
 
-def require_user_owner_sync_payload(
-    payload: Mapping[str, Any],
-    *,
-    allowed_fields: set[str],
-) -> None:
-    if payload.get("sync_contract") != USER_OWNER_SYNC_CONTRACT:
-        raise ValueError("user_generated_owner_sync_contract_required")
-    supplied = set(payload).difference(
-        {"_authenticated_principal", "actor_user_id"}
-    )
-    unknown = supplied.difference(allowed_fields)
-    if unknown:
-        raise ValueError(
-            "user_generated_owner_sync_unknown_fields:"
-            + ",".join(sorted(unknown))
-        )
-
-
-def handbook_query_from_payload(value: Any) -> HandbookQuery:
-    if not isinstance(value, Mapping):
-        raise ValueError("handbook_query_object_required")
-    allowed_fields = {
-        "owner_user_id",
-        "question_type",
-        "text",
-        "resource_types",
-        "work_domains",
-        "terms",
-        "problem_types",
-        "question_types",
-        "component_roles",
-        "governed_scope_ref",
-        "include_inferred",
-        "maintenance_states",
-    }
-    unknown = sorted(set(value) - allowed_fields)
-    if unknown:
-        raise ValueError(
-            "handbook_query_unknown_fields:" + ",".join(unknown)
-        )
-
-    def string_tuple(field: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
-        raw = value.get(field)
-        if raw is None:
-            return default
-        if not isinstance(raw, list):
-            raise ValueError(f"handbook_query_{field}_array_required")
-        return tuple(str(item) for item in raw)
-
-    include_inferred = value.get("include_inferred", True)
-    if not isinstance(include_inferred, bool):
-        raise ValueError("handbook_query_include_inferred_boolean_required")
-    return HandbookQuery(
-        owner_user_id=str(value.get("owner_user_id", "")),
-        question_type=str(value.get("question_type", "")),
-        text=str(value.get("text", "")),
-        resource_types=string_tuple("resource_types"),
-        work_domains=string_tuple("work_domains"),
-        terms=string_tuple("terms"),
-        problem_types=string_tuple("problem_types"),
-        question_types=string_tuple("question_types"),
-        component_roles=string_tuple("component_roles"),
-        governed_scope_ref=str(value.get("governed_scope_ref", "")),
-        include_inferred=include_inferred,
-        maintenance_states=string_tuple("maintenance_states", ("clean",)),
-    )
-
-
-def require_closed_handbook_http_payload(
-    payload: Mapping[str, Any],
-    *,
-    allowed_fields: set[str],
-    operation: str,
-) -> None:
-    supplied = set(payload).difference(
-        {"_authenticated_principal", "actor_user_id"}
-    )
-    unknown = sorted(supplied - allowed_fields)
-    if unknown:
-        raise ValueError(
-            f"handbook_{operation}_unknown_fields:" + ",".join(unknown)
-        )
-
-
 def require_closed_design_member_http_payload(
     payload: Mapping[str, Any],
     *,
@@ -4090,52 +3565,6 @@ def require_closed_design_member_http_payload(
         raise ValueError(
             "design_member_unknown_fields:" + ",".join(unknown)
         )
-
-
-def handbook_content_hash_from_payload(payload: Mapping[str, Any]) -> str:
-    value = payload.get("expected_content_hash")
-    if not isinstance(value, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", value) is None:
-        raise ValueError("handbook_expected_content_hash_required")
-    return value
-
-
-def handbook_boolean_from_payload(
-    payload: Mapping[str, Any],
-    field: str,
-    default: bool,
-) -> bool:
-    value = payload.get(field, default)
-    if not isinstance(value, bool):
-        raise ValueError(f"handbook_{field}_boolean_required")
-    return value
-
-
-def handbook_positive_int_from_payload(
-    payload: Mapping[str, Any],
-    field: str,
-    default: int | None = None,
-) -> int:
-    value = payload.get(field, default)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"handbook_{field}_positive_integer_required")
-    return value
-
-
-def handbook_remaining_budget_ms_from_payload(
-    payload: Mapping[str, Any],
-) -> int | None:
-    """Validate optional caller budget metadata for bounded Handbook rerank."""
-
-    if "remaining_budget_ms" not in payload:
-        return None
-    value = payload.get("remaining_budget_ms")
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not 1 <= int(value) <= 120_000
-    ):
-        raise ValueError("handbook_remaining_budget_ms_invalid")
-    return int(value)
 
 
 def central_fast_maintenance_poll_seconds() -> int:

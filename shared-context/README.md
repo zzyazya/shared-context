@@ -5,10 +5,11 @@
 ## 文档导航
 
 - [产品与使用指南](../docs/01-产品与使用指南.md) — 核心能力、Unity/本机启动、日常 `@shared-context` 用法与权限边界
-- [系统架构与 v2 重构设计](../docs/02-系统架构与v2重构设计.md) — 精简 MCP v2（10 工具）、混合检索、后台治理与可靠性加固
+- [系统架构与 v2 重构设计](../docs/02-系统架构与v2重构设计.md) — 精简 MCP v2（9 工具）、混合检索、后台治理与可靠性加固
 - [LLM 成本优化与 Agent 接入](../docs/03-LLM成本优化与Agent接入.md) — DeepSeek 实测降本对比、模型分级与 Codex CLI 四层隔离
 - [Web 团队工作空间](../docs/04-Web团队工作空间.md) — 跨项目浏览、收件箱闭环操作、质量反馈与诊断面板
 - [Unity 接入与 v2 实现审阅](../docs/05-Unity接入与v2实现审阅.md) — CLI 切换、发布范围、已修复问题与后续建议
+- [个人蒸馏 v4 与中央服 MD-First 存储架构](../docs/08-个人蒸馏与中央服MD优先存储架构.md) — AI-to-AI 工作流 Playbooks、`MarkdownVault`、数据面隔离与一次性迁移切换指南
 
 ## 目录结构
 
@@ -18,7 +19,7 @@ shared-context/
 │   ├── contracts/   # 共享协议、PolicyGate、混合检索、LLM 统一传输与遥测
 │   ├── plugin/      # Local Sidecar、后台抽取路由、联合预筛、Owner Endpoint、Assist
 │   ├── central/     # Team Broker、三数据面、Feedback Store、Web 治理接口、Steward LLM
-│   ├── mcp/         # MCP v2 精简工具门面（默认 10 工具 <12k 字符）+ 会话状态管理
+│   ├── mcp/         # MCP v2 精简工具门面（默认 9 工具）+ 会话状态管理
 │   ├── cli.py       # ctx / shared-context 管理 CLI
 │   ├── installer.py # Codex / Claude Code / Cursor / Antigravity / CodeMaker 注册器
 │   └── hook_adapter.py # 防循环隔离的跨 Agent Hook 适配器
@@ -52,4 +53,6 @@ shared-context/
 | `ctx service start\|stop\|status all` | 启动、认证停止或查看 Broker / Sidecar |
 | `ctx doctor --workspace-path . [--check-llm]` | 诊断服务健康、Schema 契约与模型配置 |
 | `ctx config llm-budget show\|unlimited\|limit` | 查看或切换 LLM 调用额度 |
+| `ctx playbooks distill\|list\|read` | 提炼、检索或阅读 AI-to-AI 工作流 Playbooks |
+| `ctx admin planes status\|reindex\|reset` | 管理中央服 MD-First 业务数据面（`identity` 永久保护） |
 | `ctx dev reset --yes [--all --allow-central-reset]` | 安全停止并清理可重建派生状态 |

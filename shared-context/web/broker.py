@@ -149,13 +149,12 @@ def source_content(call, reference):
                 or result.get("grant_id") != selector["grant_id"]):
             raise Unavailable("设计版本已变更或授权失效")
         return result["content"]
-    if kind == "work":
-        result = call("/public-project-work/context", {
-            "project_id": selector["project_id"], "selector": selector, "operation": "full_text",
-        })
-        if result.get("exact_selector") != selector or not isinstance(result.get("content"), str):
-            raise Unavailable("暂无可读工作记录或记录已更新")
-        return result["content"]
+    if kind == "playbook":
+        result = call("/playbooks/read", {"playbook_id": selector["playbook_id"]})
+        pb = result.get("playbook") if isinstance(result, dict) else None
+        if not isinstance(pb, dict) or not isinstance(pb.get("body"), str):
+            raise Unavailable("工作流手册不可读或已删除")
+        return pb["body"]
     if kind == "design_member":
         parent, child = selector, workspace
         request = {"parent_exact_selector": parent, "member_canonical_view_id": child["canonical_view_id"],

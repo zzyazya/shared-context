@@ -227,58 +227,51 @@ def project_data(call, record, viewer, query=""):
         if len(matches) == 1:
             item["related_plan_id"] = matches[0]
 
-    if record["governance_state"] == "public":
-        body = dict(project_id=record["project_id"], limit=20, query=query)
-        for _ in range(5):
-            work = request("/public-project-work/context", body, "工作进度")
-            for row in work.get("relevant_work_items", []):
-                if row["object_kind"] not in {"work_package", "feature"}:
-                    continue
-                compact = row["compact"]
-                identifier = key(pid, row["exact_selector"])
-                package = row["object_kind"] == "work_package"
-                add("work", compact["title"], row["owner_user_id"], row["updated_at"], compact["summary"],
-                    identifier, status=STATUS.get(row["status"], "未标注"), context="工作包" if package else "功能",
-                    blocker=compact.get("current_blocker", ""), source_format="text" if package else "")
-                if package:
-                    references[identifier] = ("work", row["exact_selector"], None)
-            cursor = work.get("page", {}).get("next_cursor")
-            if not cursor:
-                break
-            body["cursor"] = cursor
-        else:
-            warnings.append("工作进度只展示前 100 条匹配结果")
-    else:
-        warnings.append("私有治理项目尚未启用公共任务")
-
-    roster = [viewer, *(owner for owner in roles if owner != viewer and re.fullmatch(r"gz[0-9]{4,5}", owner))]
-    for owner in roster[:12]:
-        result = request("/user-handbook/search", {"query": {"owner_user_id": owner, "text": query},
-                                                   "limit": 20}, "成员共享经验")
-        if result.get("truncated") or len(result.get("results", [])) >= 20:
-            warnings.append("成员共享经验每人最多展示 20 张，可用中央搜索缩小范围")
-        for card in result.get("results", []):
-            if (card.get("owner_user_id") != owner or card.get("maintenance_state") != "clean"
-                    or card.get("lifecycle_status") != "active" or card.get("grant_state") != "active"
-                    or not card.get("grant_id") or not card.get("scope_ref")):
+    playbooks_res = request(
+        "/playbooks/list",
+        {"project_id": record["project_id"], "include_archived": False},
+        "工作流手册",
+    )
+    for pb in playbooks_res.get("playbooks", []):
+        pb_id = str(pb.get("id") or "")
+        if not pb_id:
+            continue
+        owner = str(pb.get("owner_user_id") or "")
+        if query:
+            hay = " ".join(
+                [
+                    str(pb.get("title") or ""),
+                    str(pb.get("summary") or ""),
+                    " ".join(pb.get("tools_used") or []),
+                    " ".join(pb.get("skills_used") or []),
+                ]
+            ).casefold()
+            if query.casefold() not in hay:
                 continue
-            card_item_id = key(pid, card["canonical_resource_id"], card["resolved_revision"])
-            add("methods", card["title"], owner, card.get("updated_at"), card["summary"],
-                card_item_id,
-                canonical_resource_id=str(card["canonical_resource_id"]),
-                owner_user_id=owner,
-                is_owner=(owner == viewer),
-                confirmation_state=str(card.get("confirmation_state") or ""),
-                context=card.get("work_domain") or "共享经验", resource_type=card["resource_type"],
-                inferred=card.get("confirmation_state") != "owner_confirmed",
-                advice=card.get("person_specific_delta", ""))
-            references[card_item_id] = ("method", {
-                "canonical_resource_id": str(card["canonical_resource_id"]), "owner_user_id": owner,
-                "resolved_revision": card["resolved_revision"], "content_hash": card.get("content_hash", ""),
-                "grant_id": card["grant_id"], "scope_ref": card["scope_ref"],
-            }, None)
-    if len(roster) > 12:
-        warnings.append("成员共享经验仅查询本人及前 11 位项目相关成员")
+        card_item_id = key(pid, pb_id, pb.get("revision", 1))
+        status_val = str(pb.get("status") or "draft")
+        add(
+            "methods",
+            str(pb.get("title") or pb_id),
+            owner,
+            pb.get("updated_at"),
+            str(pb.get("summary") or ""),
+            card_item_id,
+            canonical_resource_id=pb_id,
+            playbook_id=pb_id,
+            owner_user_id=owner,
+            is_owner=(owner == viewer),
+            confirmation_state=("owner_confirmed" if status_val == "confirmed" else "inferred"),
+            context=str(pb.get("kind") or "workflow"),
+            resource_type=f"playbook:{pb.get('kind') or 'workflow'}",
+            inferred=(status_val != "confirmed"),
+            advice=", ".join((pb.get("tools_used") or [])[:4]),
+        )
+        references[card_item_id] = (
+            "playbook",
+            {"playbook_id": pb_id, "revision": int(pb.get("revision", 1) or 1)},
+            None,
+        )
     members = [dict(id=key(owner), user=owner, title=owner, role=role, kind="members", avatar=index % 8)
                for index, (owner, role) in enumerate(roles.items())]
     for row in items.values():

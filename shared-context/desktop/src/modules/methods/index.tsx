@@ -1,25 +1,62 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Compass, Lightbulb, RefreshCw, Search, Sparkles, XCircle } from "lucide-react";
-import { Badge, Button, Card, EmptyState, Input, Spinner } from "@/components/ui/primitives";
+import {
+  AlertTriangle,
+  BookOpen,
+  CheckCircle2,
+  Copy,
+  Edit3,
+  FolderGit2,
+  Globe,
+  Lock,
+  Play,
+  RefreshCw,
+  Save,
+  Search,
+  Sparkles,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  Users,
+  Wrench,
+  X,
+} from "lucide-react";
+import { Badge, Button, Card, EmptyState, Input, Spinner, Textarea } from "@/components/ui/primitives";
+import { ConfirmDangerDialog } from "@/components/workbench/ConfirmDangerDialog";
 import { MarkdownReader } from "@/components/workbench/MarkdownReader";
 import { SplitWorkspace } from "@/components/workbench/SplitWorkspace";
 import { api } from "@/core/api";
 import type { ModuleViewProps, WorkbenchModule } from "@/core/module-types";
 import { useWorkbench } from "@/core/workbench-context";
 
-const CONTEXT_LABELS: Record<string, string> = {
-  technology: "技术实践",
-  product: "产品玩法",
-  production_collaboration: "生产协作",
+const KIND_LABELS: Record<string, string> = {
+  workflow: "实战操作流",
+  guardrail: "避坑硬约束",
+  lens: "评审标尺",
+};
+
+const VISIBILITY_LABELS: Record<string, { label: string; icon: React.ComponentType<{ className?: string }> }> = {
+  project: { label: "同项目共享", icon: Users },
+  team: { label: "全团队通用", icon: Globe },
+  private: { label: "仅自己可见", icon: Lock },
 };
 
 function MethodsView({ tab }: ModuleViewProps) {
   const { workspaceData, loadingWorkspace, activeProjectId, refreshWorkspace, notify } = useWorkbench();
   const [search, setSearch] = useState("");
-  const [contextFilter, setContextFilter] = useState("all");
+  const [kindFilter, setKindFilter] = useState("all");
   const [mineOnly, setMineOnly] = useState(false);
   const [selectedId, setSelectedId] = useState(tab.params?.selected || "");
   const [acting, setActing] = useState(false);
+  const [distilling, setDistilling] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+
+  // Edit form state
+  const [editTitle, setEditTitle] = useState("");
+  const [editSummary, setEditSummary] = useState("");
+  const [editKind, setEditKind] = useState("workflow");
+  const [editVisibility, setEditVisibility] = useState("project");
+  const [editBody, setEditBody] = useState("");
 
   useEffect(() => {
     if (tab.params?.selected) setSelectedId(tab.params.selected);
@@ -30,11 +67,11 @@ function MethodsView({ tab }: ModuleViewProps) {
     [workspaceData?.items, mineOnly],
   );
 
-  const contexts = useMemo(() => {
+  const kindCounts = useMemo(() => {
     const map = new Map<string, number>();
     for (const m of allMethods) {
-      const c = m.context || "other";
-      map.set(c, (map.get(c) || 0) + 1);
+      const k = m.playbook_kind || m.context || "workflow";
+      map.set(k, (map.get(k) || 0) + 1);
     }
     return Array.from(map.entries());
   }, [allMethods]);
@@ -42,37 +79,139 @@ function MethodsView({ tab }: ModuleViewProps) {
   const items = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allMethods.filter((i) => {
-      if (contextFilter !== "all" && (i.context || "other") !== contextFilter) return false;
+      const k = i.playbook_kind || i.context || "workflow";
+      if (kindFilter !== "all" && k !== kindFilter) return false;
       if (!q) return true;
-      return (
-        i.title.toLowerCase().includes(q) ||
-        i.text.toLowerCase().includes(q) ||
-        (i.advice || "").toLowerCase().includes(q) ||
-        i.owner_user_id.toLowerCase().includes(q)
-      );
+      const haystack = [
+        i.title,
+        i.text,
+        i.body || "",
+        i.owner_name || "",
+        i.owner_user_id,
+        ...(i.tools_used || []),
+        ...(i.skills_used || []),
+        ...(i.triggers || []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
     });
-  }, [allMethods, contextFilter, search]);
+  }, [allMethods, kindFilter, search]);
 
-  const selected = items.find((i) => i.id === selectedId) || items[0] || null;
+  const selected = items.find((i) => i.id === selectedId || i.playbook_id === selectedId) || items[0] || null;
 
-  const runAction = async (action: "confirm" | "revoke") => {
-    if (!selected || !activeProjectId) return;
+  useEffect(() => {
+    setEditing(false);
+    setDeleteOpen(false);
+  }, [selected?.id]);
+
+  const startEdit = () => {
+    if (!selected) return;
+    setEditTitle(selected.title || "");
+    setEditSummary(selected.text || "");
+    setEditKind(selected.playbook_kind || "workflow");
+    setEditVisibility(selected.visibility || "project");
+    setEditBody(selected.body || selected.text || "");
+    setEditing(true);
+  };
+
+  const runAction = async (
+    action: "confirm" | "archive" | "restore" | "edit" | "set_visibility" | "delete",
+    extra: Record<string, unknown> = {},
+  ) => {
+    if (!selected) return;
     setActing(true);
     try {
       const res = await api.teamMethodsAction({
-        project_id: activeProjectId,
+        project_id: activeProjectId || "",
         item_id: selected.id,
-        canonical_resource_id: selected.canonical_resource_id,
+        playbook_id: selected.playbook_id || selected.canonical_resource_id || "",
         action,
+        expected_revision: selected.revision,
+        ...extra,
       });
       if (res.status === "ok") {
-        notify(action === "confirm" ? "已确认正式共享该方法卡" : "已撤回共享该方法卡", "success");
+        const msgMap: Record<string, string> = {
+          confirm: "已确认正式共享该实战流程",
+          archive: "已归档该实战流程",
+          restore: "已恢复该实战流程",
+          edit: "已直接写回中央 .md 文件并刷新索引",
+          set_visibility: "已更新可见范围",
+          delete: "已从中央服物理删除该 .md 文件",
+        };
+        notify(msgMap[action] || "操作完成", "success");
+        setEditing(false);
+        setDeleteOpen(false);
         await refreshWorkspace();
       } else {
-        notify(String(res.error || "操作失败"), "danger");
+        notify(String(res.error || res.reason || "操作失败"), "danger");
       }
     } finally {
       setActing(false);
+    }
+  };
+
+  const handleVote = async (vote: "helpful" | "outdated") => {
+    if (!selected || !activeProjectId) return;
+    setActing(true);
+    try {
+      const res = await api.teamFeedback({
+        project_id: activeProjectId,
+        item_id: selected.id,
+        resource_id: selected.playbook_id || selected.resource_id || selected.canonical_resource_id,
+        vote,
+      });
+      if (res.status === "ok" || res.resource_id) {
+        notify(vote === "helpful" ? "已标记为有用（提升 AI 召回权重）" : "已标记为废话/过时（降低召回权重）", "success");
+        await refreshWorkspace();
+      } else {
+        notify(String(res.error || "反馈提交失败"), "danger");
+      }
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const handleDistillNow = async () => {
+    setDistilling(true);
+    try {
+      const res = (await api.distillPlaybooksNow({ dry_run: false, max_sessions: 6 })) as {
+        status?: string;
+        created?: unknown[];
+        updated?: unknown[];
+        skipped?: unknown[];
+        reason?: string;
+      };
+      if (res.status === "ok" || res.status === "partial") {
+        const c = (res.created || []).length;
+        const u = (res.updated || []).length;
+        const s = (res.skipped || []).length;
+        notify(`扫描提炼完成：新增 ${c} 条、更新 ${u} 条、跳过低信号 ${s} 条`, "success");
+        await refreshWorkspace();
+      } else {
+        notify(`提炼未执行：${String(res.reason || res.status || "未知原因")}`, "warning");
+      }
+    } finally {
+      setDistilling(false);
+    }
+  };
+
+  const handleCopyForAi = async () => {
+    if (!selected) return;
+    const text = [
+      `请参考团队实战流程「${selected.title}」(playbook_id: ${selected.playbook_id || selected.id})：`,
+      selected.skills_used?.length ? `优先加载 Skill/规则：${selected.skills_used.join(", ")}` : "",
+      selected.tools_used?.length ? `涉及工具链：${selected.tools_used.join(", ")}` : "",
+      "",
+      selected.body || selected.text,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      notify("已复制完整实战流程，可直接粘贴给 AI", "success");
+    } catch {
+      notify("复制失败", "danger");
     }
   };
 
@@ -85,10 +224,19 @@ function MethodsView({ tab }: ModuleViewProps) {
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索个人蒸馏方法卡…"
+              placeholder="搜流程、工具名、Skill 或作者…"
               className="pl-9 h-8.5"
             />
           </div>
+          <Button
+            size="xs"
+            variant="secondary"
+            loading={distilling}
+            onClick={() => void handleDistillNow()}
+            title="立即扫描本机近期会话轨迹并提炼实战流程"
+          >
+            <Play className="w-3.5 h-3.5" /> 提炼
+          </Button>
           <Button size="xs" variant="ghost" onClick={() => void refreshWorkspace()} title="刷新">
             <RefreshCw className="w-4 h-4" />
           </Button>
@@ -97,27 +245,27 @@ function MethodsView({ tab }: ModuleViewProps) {
           <div className="flex flex-wrap gap-1">
             <button
               type="button"
-              onClick={() => setContextFilter("all")}
+              onClick={() => setKindFilter("all")}
               className={`px-2 py-0.5 rounded-md text-xs cursor-pointer ${
-                contextFilter === "all"
+                kindFilter === "all"
                   ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
                   : "text-[var(--text-muted)] hover:text-[var(--text)]"
               }`}
             >
               全部 ({allMethods.length})
             </button>
-            {contexts.map(([ctx, count]) => (
+            {kindCounts.map(([k, count]) => (
               <button
-                key={ctx}
+                key={k}
                 type="button"
-                onClick={() => setContextFilter(ctx)}
+                onClick={() => setKindFilter(k)}
                 className={`px-2 py-0.5 rounded-md text-xs cursor-pointer ${
-                  contextFilter === ctx
+                  kindFilter === k
                     ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
                     : "text-[var(--text-muted)] hover:text-[var(--text)]"
                 }`}
               >
-                {CONTEXT_LABELS[ctx] || ctx} ({count})
+                {KIND_LABELS[k] || k} ({count})
               </button>
             ))}
           </div>
@@ -130,12 +278,19 @@ function MethodsView({ tab }: ModuleViewProps) {
 
       <div className="flex-1 overflow-y-auto divide-y divide-[var(--border)]">
         {loadingWorkspace && items.length === 0 ? (
-          <Spinner label="加载个人蒸馏经验…" />
+          <Spinner label="加载实战操作流…" />
         ) : items.length === 0 ? (
-          <EmptyState icon={<Sparkles className="w-8 h-8" />} title="暂无共享经验卡片" />
+          <EmptyState
+            icon={<Sparkles className="w-8 h-8" />}
+            title="暂无实战操作流"
+            description="完成真实带工具链/Skill 的开发或 Demo 会话后会自动提炼，也可点击右上角「提炼」立即扫描"
+          />
         ) : (
           items.map((item) => {
             const active = selected?.id === item.id;
+            const pbKind = item.playbook_kind || "workflow";
+            const toolsCount = (item.tools_used || []).length;
+            const skillsCount = (item.skills_used || []).length;
             return (
               <button
                 key={item.id}
@@ -151,13 +306,25 @@ function MethodsView({ tab }: ModuleViewProps) {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[14px] font-medium text-[var(--text)] truncate">{item.title}</span>
                   <Badge tone={item.inferred ? "warning" : "success"}>
-                    {item.inferred ? "AI 提炼" : "已确认"}
+                    {item.inferred ? "待审" : "已确认"}
                   </Badge>
                 </div>
-                <div className="text-xs text-[var(--text-muted)] mt-1 flex items-center justify-between">
-                  <span>{item.owner_user_id} · {CONTEXT_LABELS[item.context || ""] || item.context}</span>
-                  <span className="font-mono">{item.date.slice(5)}</span>
+                <div className="text-xs text-[var(--text-muted)] mt-1 flex items-center justify-between gap-2">
+                  <span className="truncate">
+                    {item.owner_name || item.owner_user_id}
+                    {item.owner_role ? `(${item.owner_role})` : ""} · {KIND_LABELS[pbKind] || pbKind}
+                  </span>
+                  <span className="font-mono shrink-0">{item.date.slice(5)}</span>
                 </div>
+                {(toolsCount > 0 || skillsCount > 0 || item.needs_review) && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    {skillsCount > 0 && <span>Skill ×{skillsCount}</span>}
+                    {toolsCount > 0 && <span>工具 ×{toolsCount}</span>}
+                    {item.needs_review && (
+                      <span className="text-[var(--warning)] font-medium">· 建议复核</span>
+                    )}
+                  </div>
+                )}
               </button>
             );
           })
@@ -166,54 +333,264 @@ function MethodsView({ tab }: ModuleViewProps) {
     </>
   );
 
+  const visInfo = VISIBILITY_LABELS[selected?.visibility || "project"] || VISIBILITY_LABELS.project;
+  const VisIcon = visInfo.icon;
+
   const rightPane = !selected ? (
-    <EmptyState icon={<Sparkles className="w-8 h-8" />} title="选择一张共享方法卡查看详情" />
+    <EmptyState icon={<Sparkles className="w-8 h-8" />} title="选择一条实战流程查看或审阅" />
   ) : (
     <div className="h-full overflow-y-auto px-8 py-6">
       <div className="max-w-5xl mx-auto space-y-5 pb-12">
+        {/* Header */}
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] pb-5">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2 mb-2">
+          <div className="min-w-0 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Badge tone={selected.inferred ? "warning" : "success"}>
-                {selected.inferred ? "AI 提炼待确认" : "作者已确认"}
+                {selected.inferred ? "AI 提炼待审（已可被同项目 AI 参考）" : "作者已确认"}
               </Badge>
-              <Badge tone="neutral">{CONTEXT_LABELS[selected.context || ""] || selected.context || "共享经验"}</Badge>
-              <span className="text-xs font-mono text-[var(--text-muted)]">
-                作者：{selected.owner_user_id} · {selected.date}
-              </span>
+              <Badge tone="accent">{KIND_LABELS[selected.playbook_kind || "workflow"] || "实战操作流"}</Badge>
+              <Badge tone="neutral">
+                <VisIcon className="w-3 h-3" /> {visInfo.label}
+              </Badge>
+              {selected.needs_review && (
+                <Badge tone="danger">
+                  <AlertTriangle className="w-3 h-3" /> 多人标为过时/废话
+                </Badge>
+              )}
             </div>
             <h2 className="text-[22px] font-semibold text-[var(--text)] selectable leading-snug">{selected.title}</h2>
-          </div>
-          {selected.is_owner && (
-            <div className="flex items-center gap-2">
-              {selected.inferred && (
-                <Button size="sm" variant="primary" loading={acting} onClick={() => void runAction("confirm")}>
-                  <CheckCircle2 className="w-4 h-4" /> 确认正式共享
-                </Button>
-              )}
-              <Button size="sm" variant="danger" loading={acting} onClick={() => void runAction("revoke")}>
-                <XCircle className="w-4 h-4" /> 撤回共享
-              </Button>
+            <div className="text-xs font-mono text-[var(--text-muted)] flex flex-wrap items-center gap-3">
+              <span>
+                作者：{selected.owner_name || selected.owner_user_id}
+                {selected.owner_role ? ` (${selected.owner_role})` : ""} · {selected.date}
+              </span>
+              {selected.rel_path && <span className="opacity-80">MD: {selected.rel_path}</span>}
             </div>
-          )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="secondary" onClick={() => void handleCopyForAi()}>
+              <Copy className="w-3.5 h-3.5" /> 复制给 AI
+            </Button>
+            {selected.is_owner && !editing && (
+              <>
+                {selected.inferred && (
+                  <Button size="sm" variant="primary" loading={acting} onClick={() => void runAction("confirm")}>
+                    <CheckCircle2 className="w-4 h-4" /> 确认
+                  </Button>
+                )}
+                <Button size="sm" variant="secondary" onClick={startEdit}>
+                  <Edit3 className="w-3.5 h-3.5" /> 编辑 MD
+                </Button>
+                <Button size="sm" variant="danger" onClick={() => setDeleteOpen(true)}>
+                  <Trash2 className="w-3.5 h-3.5" /> 删除
+                </Button>
+              </>
+            )}
+          </div>
         </div>
 
-        <Card className="p-6 space-y-3">
-          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
-            <Compass className="w-4 h-4 text-[var(--accent)]" /> 核心做法与适用原则
-          </div>
-          <MarkdownReader content={selected.text} showToc={false} showModeToggle={false} compact />
-        </Card>
-
-        {selected.advice && (
-          <Card className="p-6 space-y-3 border-[var(--accent)]/30 bg-[var(--accent-soft)]/25">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
-              <Lightbulb className="w-4 h-4 text-amber-400" /> 个人特色经验 / 踩坑差异点
+        {/* Inline Markdown Editor for Owner */}
+        {editing ? (
+          <Card className="p-6 space-y-4 border-[var(--accent)]/50">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold">直接编辑 Markdown 真相文件</span>
+              <Button size="xs" variant="ghost" onClick={() => setEditing(false)}>
+                <X className="w-4 h-4" /> 取消
+              </Button>
             </div>
-            <MarkdownReader content={selected.advice} showToc={false} showModeToggle={false} compact />
+            <div className="space-y-3">
+              <div>
+                <label className="text-xs text-[var(--text-muted)] block mb-1">标题</label>
+                <Input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
+              </div>
+              <div>
+                <label className="text-xs text-[var(--text-muted)] block mb-1">一句话摘要（供 AI 快速评估是否适用）</label>
+                <Input value={editSummary} onChange={(e) => setEditSummary(e.target.value)} />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs text-[var(--text-muted)] block mb-1">类型</label>
+                  <select
+                    value={editKind}
+                    onChange={(e) => setEditKind(e.target.value)}
+                    className="w-full h-9 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 text-sm text-[var(--text)]"
+                  >
+                    <option value="workflow">实战操作流 (workflow)</option>
+                    <option value="guardrail">避坑硬约束 (guardrail)</option>
+                    <option value="lens">评审标尺 (lens)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-xs text-[var(--text-muted)] block mb-1">可见范围</label>
+                  <select
+                    value={editVisibility}
+                    onChange={(e) => setEditVisibility(e.target.value)}
+                    className="w-full h-9 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 text-sm text-[var(--text)]"
+                  >
+                    <option value="project">同项目共享 (project)</option>
+                    <option value="team">全团队通用 (team)</option>
+                    <option value="private">仅自己可见 (private)</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="text-xs text-[var(--text-muted)] block mb-1">正文（Markdown）</label>
+                <Textarea
+                  value={editBody}
+                  onChange={(e) => setEditBody(e.target.value)}
+                  rows={14}
+                  className="font-mono text-[13px]"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+                取消
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                loading={acting}
+                onClick={() =>
+                  void runAction("edit", {
+                    title: editTitle,
+                    summary: editSummary,
+                    kind: editKind,
+                    visibility: editVisibility,
+                    body: editBody,
+                  })
+                }
+              >
+                <Save className="w-3.5 h-3.5" /> 保存并写回 .md
+              </Button>
+            </div>
           </Card>
+        ) : (
+          <>
+            {/* Concrete Grounding Anchors */}
+            {((selected.skills_used?.length || 0) > 0 ||
+              (selected.tools_used?.length || 0) > 0 ||
+              (selected.touched_patterns?.length || 0) > 0) && (
+              <Card className="p-5 space-y-3 bg-[var(--surface-subtle)]/40">
+                {selected.skills_used && selected.skills_used.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="inline-flex items-center gap-1 font-semibold text-sky-400 mr-1">
+                      <BookOpen className="w-3.5 h-3.5" /> 优先加载 Skill/规则：
+                    </span>
+                    {selected.skills_used.map((s) => (
+                      <span
+                        key={s}
+                        className="px-2 py-0.5 rounded-md font-mono bg-sky-500/10 text-sky-300 border border-sky-500/20 selectable"
+                      >
+                        {s}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {selected.tools_used && selected.tools_used.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="inline-flex items-center gap-1 font-semibold text-amber-400 mr-1">
+                      <Wrench className="w-3.5 h-3.5" /> 涉及工具链：
+                    </span>
+                    {selected.tools_used.map((t) => (
+                      <span
+                        key={t}
+                        className="px-2 py-0.5 rounded-md font-mono bg-amber-500/10 text-amber-300 border border-amber-500/20 selectable"
+                      >
+                        {t}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {selected.touched_patterns && selected.touched_patterns.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="inline-flex items-center gap-1 font-semibold text-emerald-400 mr-1">
+                      <FolderGit2 className="w-3.5 h-3.5" /> 涉及目录模式：
+                    </span>
+                    {selected.touched_patterns.map((p) => (
+                      <span
+                        key={p}
+                        className="px-2 py-0.5 rounded-md font-mono bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 selectable"
+                      >
+                        {p}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            )}
+
+            {/* Full Markdown Body */}
+            <Card className="p-6 space-y-3">
+              {selected.text && selected.body && selected.text !== selected.body && (
+                <div className="text-sm text-[var(--text-secondary)] border-b border-[var(--border)] pb-3">
+                  {selected.text}
+                </div>
+              )}
+              <MarkdownReader
+                content={selected.body || selected.text || "（暂无正文）"}
+                showToc={false}
+                showModeToggle={false}
+                compact
+              />
+            </Card>
+
+            {/* Feedback & Quick Visibility Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex items-center gap-2">
+                <Button
+                  size="xs"
+                  variant={selected.feedback?.viewer_vote === "helpful" ? "primary" : "secondary"}
+                  loading={acting}
+                  onClick={() => void handleVote("helpful")}
+                >
+                  <ThumbsUp className="w-3.5 h-3.5" /> 有用 ({selected.feedback?.helpful || 0})
+                </Button>
+                <Button
+                  size="xs"
+                  variant={selected.feedback?.viewer_vote === "outdated" ? "danger" : "ghost"}
+                  loading={acting}
+                  onClick={() => void handleVote("outdated")}
+                >
+                  <ThumbsDown className="w-3.5 h-3.5" /> 废话/过时 (
+                  {(selected.feedback?.outdated || 0) + (selected.feedback?.inaccurate || 0)})
+                </Button>
+              </div>
+              {selected.is_owner && (
+                <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                  <span>可见范围：</span>
+                  {(["project", "team", "private"] as const).map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      disabled={acting}
+                      onClick={() => void runAction("set_visibility", { visibility: v })}
+                      className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                        (selected.visibility || "project") === v
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                          : "hover:bg-[var(--surface-hover)]"
+                      }`}
+                    >
+                      {VISIBILITY_LABELS[v].label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </>
         )}
       </div>
+
+      <ConfirmDangerDialog
+        open={deleteOpen}
+        title="物理删除该实战流程 .md 文件？"
+        description={`确认删除「${selected.title}」？删除后中央服磁盘上的 Markdown 文件和索引记录都会立刻彻底清除。`}
+        confirmLabel="确认删除"
+        busy={acting}
+        onConfirm={() => void runAction("delete")}
+        onCancel={() => setDeleteOpen(false)}
+      />
     </div>
   );
 
@@ -223,8 +600,8 @@ function MethodsView({ tab }: ModuleViewProps) {
 export const methodsModule: WorkbenchModule = {
   id: "methods",
   section: "knowledge",
-  title: "个人蒸馏",
-  description: "查看团队共享方法卡片，作者本人一键确认或撤回",
+  title: "实战流程",
+  description: "AI-to-AI 团队实战操作流与避坑硬约束（MD 即真相，支持在线编辑与物理删除）",
   icon: Sparkles,
   order: 42,
   layout: "split",

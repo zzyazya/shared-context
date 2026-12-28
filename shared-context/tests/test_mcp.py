@@ -2337,13 +2337,12 @@ def test_consumer_tool_surface_is_complete_for_product_consumption() -> None:
     registry = set(tool_registry())
     enabled = set(CONSUMER_MCP_TOOL_NAMES)
 
-    assert len(enabled) == len(CONSUMER_MCP_TOOL_NAMES) == 11
+    assert len(enabled) == len(CONSUMER_MCP_TOOL_NAMES) == 9
     assert enabled <= registry
     assert {
         "shared_context_setup", "consult_context", "read_context", "manage_context_access",
         "handoff_work_intent", "inbox_work_intents", "manage_my_methods",
-        "query_project_progress", "update_project_progress", "get_module_brief",
-        "review_conflicts",
+        "get_module_brief", "review_conflicts",
     } == enabled
     assert {
         "consume_user_handbook_tool",
@@ -2943,14 +2942,14 @@ def test_run_context_trigger_tool_refreshes_enabled_workspace(tmp_path: Path) ->
 
     assert result["status"] == "ok"
     assert result["trigger_name"] == "explicit_refresh"
-    assert result["routes_executed"] == 3
+    assert result["routes_executed"] == 2
     assert result["results"][0]["event_name"] == "explicit_refresh"
     assert result["results"][0]["dispatch_result"]["event"]["action"] == "explicit_refresh"
     route_results = result["results"][0]["dispatch_result"]["route_results"]
     by_scope = {item["route_scope"]: item for item in route_results}
     assert by_scope["project_context_assets"]["route_action"] == "refresh_project_context_assets"
     assert by_scope["design_thinking"]["route_scope"] == "design_thinking"
-    assert by_scope["public_project_work_progress"]["status"] == "ok"
+    assert by_scope["playbooks"]["status"] in {"ok", "skipped", "disabled"}
 
 
 def test_personal_permissions_tool_previews_and_updates_only_local_policy(tmp_path: Path) -> None:

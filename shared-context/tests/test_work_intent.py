@@ -81,7 +81,7 @@ def test_cross_endpoint_work_handoff_is_frozen_and_visible_to_recipient_only(
             workspace_id="project-a", display_name="Project A", aliases=[], repo_fingerprints=[]
         )["status"] == "ok"
         monkeypatch.setattr(mcp_server, "sidecar", lambda: sender)
-        server = mcp_server.build_mcp_server()
+        server = mcp_server.build_mcp_server("legacy")
         links = [
             {
                 "url": "https://docs.popo.netease.com/team/pc/example/pageDetail/example?popo_locale=zh#edit",
@@ -373,7 +373,7 @@ def test_work_intent_binds_registered_bug_evidence_and_reports_missing_paths(
     monkeypatch.setattr(mcp_server, "sidecar", lambda: sidecar)
     report = workspace / "test-results.md"
     report.write_text("local result", encoding="utf-8")
-    server = mcp_server.build_mcp_server()
+    server = mcp_server.build_mcp_server("legacy")
     arguments = {
         "command_id": "bug-with-evidence",
         "workspace_path": str(workspace),

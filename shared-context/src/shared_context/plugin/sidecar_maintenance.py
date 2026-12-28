@@ -76,7 +76,7 @@ def resolve_claimed_history_triage(
         ):
             return resolved, pending
         decisions = triage_multi_route_history_windows(
-            pending, route_scopes=("design_thinking", "user_distillation"),
+            pending, route_scopes=("design_thinking",),
             cache=UnifiedHistoryTriageCache(),
         )
         for scope, results in decisions.items():

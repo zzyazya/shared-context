@@ -190,12 +190,15 @@ export interface FeedbackSummary {
 
 export interface WorkspaceItem {
   id: string;
-  kind: "work" | "designs" | "docs" | "methods" | string;
+  kind: "designs" | "docs" | "methods" | string;
   title: string;
   owner: string;
   owner_user_id: string;
+  owner_name?: string;
+  owner_role?: string;
   date: string;
   text: string;
+  body?: string;
   context?: string;
   status?: string;
   status_code?: string;
@@ -211,6 +214,17 @@ export interface WorkspaceItem {
   related_plan_id?: string;
   documents?: Array<{ id?: string; title: string; filename?: string; text?: string }>;
   canonical_resource_id?: string;
+  playbook_id?: string;
+  playbook_kind?: "workflow" | "guardrail" | "lens" | string;
+  playbook_status?: "draft" | "confirmed" | "archived" | string;
+  visibility?: "project" | "team" | "private" | string;
+  triggers?: string[];
+  tools_used?: string[];
+  skills_used?: string[];
+  touched_patterns?: string[];
+  revision?: number;
+  rel_path?: string;
+  needs_review?: boolean;
   is_owner?: boolean;
   confirmation_state?: string;
   inferred?: boolean;
