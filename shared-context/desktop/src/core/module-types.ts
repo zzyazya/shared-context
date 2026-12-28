@@ -19,6 +19,7 @@ export interface BadgeSnapshot {
   sidecarRunning: boolean;
   brokerHostRunning: boolean;
   isBrokerHost: boolean;
+  updateAvailable?: boolean;
 }
 
 export interface ModuleBadge {

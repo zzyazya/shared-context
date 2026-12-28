@@ -5,9 +5,12 @@ import type {
   BundlePreviewData,
   HandoffDetail,
   InboxItem,
+  LocalStorageStats,
   ServicesStatusSnapshot,
   TeamProjectSummary,
   TeamWorkspaceData,
+  UpdateCheckResult,
+  UpdateProgressPayload,
 } from "./types";
 
 declare global {
@@ -130,6 +133,31 @@ export async function createDesktopShortcut(): Promise<{ status: string; shortcu
   return invoke("create_desktop_shortcut");
 }
 
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return { status: "browser_preview", update_available: false };
+  }
+  return invoke<UpdateCheckResult>("check_for_updates");
+}
+
+export async function applyHotUpdate(): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>("apply_hot_update");
+}
+
+export async function getStorageStats(): Promise<LocalStorageStats | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<LocalStorageStats>("get_storage_stats");
+}
+
+export async function pruneLocalReleases(): Promise<{
+  status: string;
+  removed_dirs: number;
+  freed_bytes: number;
+  storage?: LocalStorageStats;
+}> {
+  return invoke("prune_local_releases");
+}
+
 export async function takeInitialNavigation(): Promise<{ moduleId?: string; params?: Record<string, string> } | null> {
   if (!isTauriRuntime()) return null;
   try {
@@ -215,6 +243,7 @@ export async function subscribeTauriEvents(handlers: {
   onSidecarConnection?: (payload: { connected: boolean; port?: number }) => void;
   onNavigate?: (payload: { moduleId: string; params?: Record<string, string> }) => void;
   onUnityProjectHint?: (payload: { projectPath: string }) => void;
+  onUpdateProgress?: (payload: UpdateProgressPayload) => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const unlisteners: UnlistenFn[] = [];
@@ -229,6 +258,9 @@ export async function subscribeTauriEvents(handlers: {
   }
   if (handlers.onUnityProjectHint) {
     unlisteners.push(await listen("unity-project-hint", (ev) => handlers.onUnityProjectHint?.(ev.payload as never)));
+  }
+  if (handlers.onUpdateProgress) {
+    unlisteners.push(await listen("update-progress", (ev) => handlers.onUpdateProgress?.(ev.payload as never)));
   }
   return () => {
     for (const un of unlisteners) un();

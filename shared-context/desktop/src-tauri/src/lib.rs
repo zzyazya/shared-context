@@ -2,6 +2,7 @@ mod bridge;
 mod notifier;
 mod runtime;
 mod services;
+mod updater;
 
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +11,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
-static APP_EXITING: AtomicBool = AtomicBool::new(false);
+pub(crate) static APP_EXITING: AtomicBool = AtomicBool::new(false);
 
 fn initial_nav_slot() -> &'static Mutex<Option<Value>> {
     static SLOT: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
@@ -232,6 +233,63 @@ async fn notifier_preview_popup(app: AppHandle, payload: Option<Value>) -> Value
 }
 
 #[cfg(target_os = "windows")]
+pub const WINDOWS_APP_USER_MODEL_ID: &str = "com.qz.shared-context.workbench";
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+    fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+    fn CloseHandle(h_object: isize) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_previous_workbench_exit() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut wait_pid: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--wait-pid" && i + 1 < args.len() {
+            if let Ok(pid) = args[i + 1].trim().parse::<u32>() {
+                if pid > 0 && pid != std::process::id() {
+                    wait_pid = Some(pid);
+                }
+            }
+            break;
+        }
+        i += 1;
+    }
+    if let Some(pid) = wait_pid {
+        unsafe {
+            // SYNCHRONIZE = 0x00100000
+            let handle = OpenProcess(0x0010_0000, 0, pid);
+            if handle != 0 {
+                let _ = WaitForSingleObject(handle, 10_000);
+                let _ = CloseHandle(handle);
+            }
+        }
+        // Brief grace pause so Tauri single-instance mutex and image handles fully release
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "shell32")]
+extern "system" {
+    fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_app_user_model_id() {
+    let wide: Vec<u16> = format!("{WINDOWS_APP_USER_MODEL_ID}\0")
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+    }
+}
+
+#[cfg(target_os = "windows")]
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(
@@ -292,6 +350,30 @@ async fn create_desktop_shortcut() -> Result<Value, String> {
     tokio::task::spawn_blocking(services::create_desktop_shortcut)
         .await
         .map_err(|e| format!("task_join_failed: {e}"))?
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Value {
+    updater::check_for_updates().await
+}
+
+#[tauri::command]
+async fn apply_hot_update(app: AppHandle) -> Result<Value, String> {
+    updater::apply_hot_update(app).await
+}
+
+#[tauri::command]
+async fn get_storage_stats() -> Result<Value, String> {
+    tokio::task::spawn_blocking(updater::get_storage_stats)
+        .await
+        .map_err(|e| format!("task_join_failed: {e}"))
+}
+
+#[tauri::command]
+async fn prune_local_releases() -> Result<Value, String> {
+    tokio::task::spawn_blocking(updater::prune_local_releases)
+        .await
+        .map_err(|e| format!("task_join_failed: {e}"))
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -382,6 +464,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    {
+        wait_for_previous_workbench_exit();
+        updater::cleanup_old_workbench_binaries();
+        set_windows_app_user_model_id();
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -463,6 +552,10 @@ pub fn run() {
             set_window_theme,
             open_local_path,
             create_desktop_shortcut,
+            check_for_updates,
+            apply_hot_update,
+            get_storage_stats,
+            prune_local_releases,
             take_initial_navigation,
             notifier_get_state,
             notifier_dismiss,

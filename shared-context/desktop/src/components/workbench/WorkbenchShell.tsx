@@ -2,6 +2,7 @@ import React from "react";
 import {
   Activity,
   Command,
+  Download,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -14,6 +15,7 @@ import { Badge, Button, Select, StatusDot } from "@/components/ui/primitives";
 import { moduleRegistry } from "@/core/module-registry";
 import { SECTION_LABELS } from "@/core/module-types";
 import { useWorkbench } from "@/core/workbench-context";
+import { formatBytes } from "@/lib/utils";
 import { CommandPalette } from "./CommandPalette";
 import { OnboardingGate } from "./OnboardingGate";
 
@@ -41,6 +43,14 @@ export function WorkbenchShell() {
     refreshAll,
     toasts,
     dismissToast,
+    updateInfo,
+    checkingUpdates,
+    updating,
+    updateProgress,
+    updateBannerDismissed,
+    dismissUpdateBanner,
+    checkUpdates,
+    runHotUpdate,
   } = useWorkbench();
 
   const railModules = moduleRegistry.rail(capabilities);
@@ -308,6 +318,63 @@ export function WorkbenchShell() {
             })}
           </div>
 
+          {/* Hot-Update Banner */}
+          {(updating || (updateInfo?.update_available && !updateBannerDismissed)) && (
+            <div className="shrink-0 px-4 py-2 bg-[var(--accent-soft)] border-b border-[var(--accent)]/30 flex items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Download className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                {updating && updateProgress ? (
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="font-medium text-[var(--text)] truncate">
+                      {updateProgress.message} ({updateProgress.percent}%)
+                    </span>
+                    <div className="w-32 h-1.5 rounded-full bg-[var(--surface)] overflow-hidden shrink-0">
+                      <div
+                        className="h-full bg-[var(--accent)] transition-all duration-200"
+                        style={{ width: `${Math.min(100, Math.max(4, updateProgress.percent))}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 min-w-0 truncate">
+                    <span className="font-semibold text-[var(--text)] shrink-0">
+                      发现新版本 v{updateInfo?.remote?.version || "1.0.0"} (Build #{updateInfo?.remote?.build_number})
+                    </span>
+                    <span className="text-[var(--text-secondary)] shrink-0">
+                      {[
+                        updateInfo?.workbench_needs_update ? "工作台" : "",
+                        updateInfo?.client_needs_update ? "客户端" : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" + ")}
+                      {updateInfo?.download_bytes ? ` · ${formatBytes(updateInfo.download_bytes)}` : ""}
+                    </span>
+                    {updateInfo?.remote?.notes && (
+                      <span className="text-[var(--text-muted)] truncate">
+                        — {updateInfo.remote.notes}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+              {!updating && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Button size="xs" variant="primary" onClick={() => void runHotUpdate()}>
+                    <Download className="w-3 h-3" /> 立即热更
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={dismissUpdateBanner}
+                    title="稍后再说"
+                    className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Module Content Area */}
           <div className="flex-1 min-h-0 min-w-0 overflow-hidden relative">
             {renderMainContent()}
@@ -381,7 +448,35 @@ export function WorkbenchShell() {
             {theme === "dark" ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             <span>{theme === "dark" ? "浅色" : "深色"}</span>
           </button>
-          {bootstrap?.version && <span className="font-mono opacity-80">v{bootstrap.version}</span>}
+          {updateInfo?.update_available ? (
+            <button
+              type="button"
+              disabled={updating}
+              onClick={() => openTab("settings.updates")}
+              title={`发现 Build #${updateInfo.remote?.build_number}，点击前往「版本与更新」`}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--accent)] text-white font-mono text-[11px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+            >
+              <Download className="w-3 h-3" />
+              <span>{updating ? "热更中…" : `更新 b${updateInfo.remote?.build_number}`}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={checkingUpdates}
+              onClick={() => openTab("settings.updates")}
+              title="点击打开「版本与更新」页面"
+              className="font-mono opacity-80 hover:opacity-100 hover:text-[var(--text)] cursor-pointer"
+            >
+              {checkingUpdates
+                ? "检查更新…"
+                : `v${bootstrap?.version || updateInfo?.local?.workbench_version || "1.0.0"}${
+                    updateInfo?.local?.workbench_build_number &&
+                    updateInfo.local.workbench_build_number < 1_000_000
+                      ? ` · b${updateInfo.local.workbench_build_number}`
+                      : ""
+                  }`}
+            </button>
+          )}
         </div>
       </footer>
 

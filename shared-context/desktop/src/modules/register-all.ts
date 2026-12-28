@@ -13,6 +13,7 @@ import { agentsSettingsModule } from "./settings/agents";
 import { generalSettingsModule } from "./settings/general";
 import { modelsSettingsModule } from "./settings/models";
 import { permissionsSettingsModule } from "./settings/permissions";
+import { updatesSettingsModule } from "./settings/updates";
 import { workspacesSettingsModule } from "./settings/workspaces";
 
 let registered = false;
@@ -46,6 +47,7 @@ export function registerAllModules(): void {
   registerModule(permissionsSettingsModule);
   registerModule(modelsSettingsModule);
   registerModule(workspacesSettingsModule);
+  registerModule(updatesSettingsModule);
 
   // Host-only (auto-hidden when broker-host.json is absent)
   registerModule(hostBrokerModule);

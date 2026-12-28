@@ -1,6 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  applyHotUpdate,
+  checkForUpdates,
   fetchServiceStatus,
   setWindowTheme,
   subscribeTauriEvents,
@@ -20,6 +22,8 @@ import type {
   ServicesStatusSnapshot,
   TeamProjectSummary,
   TeamWorkspaceData,
+  UpdateCheckResult,
+  UpdateProgressPayload,
 } from "./types";
 
 export interface ToastMessage {
@@ -84,6 +88,15 @@ export interface WorkbenchContextValue {
   ) => void;
   dismissToast: (id: string) => void;
   actionContext: WorkbenchActionContext;
+
+  updateInfo: UpdateCheckResult | null;
+  checkingUpdates: boolean;
+  updating: boolean;
+  updateProgress: UpdateProgressPayload | null;
+  updateBannerDismissed: boolean;
+  dismissUpdateBanner: () => void;
+  checkUpdates: (manual?: boolean) => Promise<UpdateCheckResult | null>;
+  runHotUpdate: () => Promise<void>;
 }
 
 const THEME_STORAGE_KEY = "sc_workbench_theme_v1";
@@ -155,6 +168,11 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
   const activeProjectRef = useRef(activeProjectId);
   activeProjectRef.current = activeProjectId;
@@ -361,6 +379,86 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     }
   }, [refreshServices, refreshBootstrap, refreshWorkspace, refreshInbox, refreshNotifications, refreshConflictCount]);
 
+  const checkUpdates = useCallback(
+    async (manual = false): Promise<UpdateCheckResult | null> => {
+      setCheckingUpdates(true);
+      try {
+        const res = await checkForUpdates();
+        setUpdateInfo(res);
+        if (res.update_available) {
+          setUpdateBannerDismissed(false);
+        }
+        if (manual) {
+          if (res.status === "ok" && res.update_available) {
+            const bn = res.remote?.build_number ? `Build #${res.remote.build_number}` : "新版";
+            notify(`发现新版本 ${res.remote?.version || ""} (${bn})，点击顶部横幅即可热更`, "info");
+          } else if (res.status === "ok") {
+            notify("当前工作台与客户端均为最新版本", "success");
+          } else if (res.status === "no_release") {
+            notify("中央服暂未发布热更包", "info");
+          } else if (res.status !== "browser_preview") {
+            notify(`检查更新失败：${res.reason || res.status}`, "warning");
+          }
+        }
+        return res;
+      } catch (err) {
+        if (manual) {
+          notify(`检查更新失败：${err instanceof Error ? err.message : String(err)}`, "warning");
+        }
+        return null;
+      } finally {
+        setCheckingUpdates(false);
+      }
+    },
+    [notify],
+  );
+
+  const runHotUpdate = useCallback(async () => {
+    if (updating) return;
+    setUpdating(true);
+    setUpdateProgress({ stage: "checking", message: "正在准备热更…", percent: 5 });
+    try {
+      const res = await applyHotUpdate();
+      if (res.status === "relaunching") {
+        notify("新版工作台校验通过，正在自动切换并重启…", "success");
+        return;
+      }
+      if (res.status === "up_to_date") {
+        notify("当前已是最新版本", "info");
+      } else {
+        notify(
+          `热更完成（Build #${String(res.build_number || "")}），本机 Sidecar 已重启生效！`,
+          "success",
+        );
+      }
+      setUpdateProgress(null);
+      await Promise.all([refreshAll(), checkUpdates(false)]);
+    } catch (err) {
+      notify(`热更失败：${err instanceof Error ? err.message : String(err)}`, "danger");
+      setUpdateProgress(null);
+    } finally {
+      setUpdating(false);
+    }
+  }, [updating, notify, refreshAll, checkUpdates]);
+
+  const dismissUpdateBanner = useCallback(() => {
+    setUpdateBannerDismissed(true);
+  }, []);
+
+  // Check Central Broker release feed shortly after startup and every 30 min
+  useEffect(() => {
+    const initial = window.setTimeout(() => {
+      void checkUpdates(false);
+    }, 2500);
+    const interval = window.setInterval(() => {
+      void checkUpdates(false);
+    }, 30 * 60 * 1000);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(interval);
+    };
+  }, [checkUpdates]);
+
   // Initial load + cold-start CLI navigation (--module / --selected) + periodic gentle service heartbeat
   useEffect(() => {
     void refreshAll();
@@ -451,6 +549,9 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
           notify(`已从 Unity 工程唤起：${projectPath}`, "info");
         }
       },
+      onUpdateProgress: (payload) => {
+        if (!disposed) setUpdateProgress(payload);
+      },
     }).then((fn) => {
       cleanup = fn;
     });
@@ -496,8 +597,9 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       sidecarRunning: capabilities.sidecarRunning,
       brokerHostRunning: Boolean(services?.broker.running),
       isBrokerHost: capabilities.isBrokerHost,
+      updateAvailable: Boolean(updateInfo?.update_available),
     };
-  }, [inboxItems, notifications, conflictFileCount, capabilities, services]);
+  }, [inboxItems, notifications, conflictFileCount, capabilities, services, updateInfo]);
 
   const actionContext = useMemo<WorkbenchActionContext>(
     () => ({
@@ -553,6 +655,14 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       notify,
       dismissToast,
       actionContext,
+      updateInfo,
+      checkingUpdates,
+      updating,
+      updateProgress,
+      updateBannerDismissed,
+      dismissUpdateBanner,
+      checkUpdates,
+      runHotUpdate,
     }),
     [
       theme, toggleTheme, setTheme, services, bootstrap, loadingBootstrap, bootstrapError, sseConnected,
@@ -561,6 +671,8 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       tabs, activeTabId, openTab, closeTab, focusTab, sidebarOpen, commandPaletteOpen,
       refreshServices, refreshBootstrap, refreshWorkspace, refreshInbox, refreshNotifications, refreshAll,
       toasts, notify, dismissToast, actionContext,
+      updateInfo, checkingUpdates, updating, updateProgress, updateBannerDismissed,
+      dismissUpdateBanner, checkUpdates, runHotUpdate,
     ],
   );
 

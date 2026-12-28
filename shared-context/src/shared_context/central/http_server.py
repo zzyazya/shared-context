@@ -97,6 +97,11 @@ from .designs_vault import (
 )
 from .markdown_vault import VaultConflictError, VaultNotFoundError
 from .playbooks import PlaybookAuthorizationError
+from .release_feed import (
+    CentralReleaseFeed,
+    RELEASES_DOWNLOAD_PREFIX,
+    RELEASES_LATEST_PATH,
+)
 from .steward_llm import (
     CentralStewardLLMError,
     central_design_search_json,
@@ -166,6 +171,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
     else:
         auth_manager.get_or_create_token()
     broker = TeamBroker(team_home)
+    release_feed = CentralReleaseFeed(broker.paths.team_root)
     endpoint_credentials = EndpointCredentialRegistry(broker.paths)
     web_access = WebAccess(endpoint_credentials, broker._endpoint)
     work_handoffs: CentralWorkHandoffs | None = None
@@ -509,7 +515,11 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 }
             update_maintenance_state("llm", result)
 
-    def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
+    def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any] | BinaryFileResponse:
+        if path == RELEASES_LATEST_PATH:
+            return release_feed.latest()
+        if path.startswith(RELEASES_DOWNLOAD_PREFIX):
+            return release_feed.resolve_download(path[len(RELEASES_DOWNLOAD_PREFIX) :])
         if path == "/health":
             background = maintenance_snapshot()
             maintenance_status = str(
@@ -2551,7 +2561,10 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
     def request_principal(path, headers):
         if "X-Shared-Context-Web" in headers:
             return web_access.authenticate(path, headers["X-Shared-Context-Web"])
-        if path in {"/web/exchange", "/web/challenge", "/web/password-login"}:
+        if (
+            path in {"/web/exchange", "/web/challenge", "/web/password-login", RELEASES_LATEST_PATH}
+            or path.startswith(RELEASES_DOWNLOAD_PREFIX)
+        ):
             return None
         return authenticate_endpoint_request(path, headers, endpoint_credentials)
 

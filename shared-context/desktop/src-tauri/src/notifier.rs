@@ -407,7 +407,7 @@ pub fn dismiss_all(app: &AppHandle) {
 }
 
 pub fn resize_notifier(app: &AppHandle, height_logical: f64) {
-    let clamped = height_logical.clamp(180.0, 420.0);
+    let clamped = height_logical.clamp(180.0, 460.0);
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(win) = app_handle.get_webview_window(NOTIFIER_LABEL) {

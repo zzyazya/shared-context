@@ -509,34 +509,83 @@ pub fn open_local_path(raw: &str) -> Result<Value, String> {
 pub fn create_desktop_shortcut() -> Result<Value, String> {
     #[cfg(target_os = "windows")]
     {
-        let exe = env::current_exe().map_err(|e| format!("current_exe_failed: {e}"))?;
+        let current_exe = env::current_exe().map_err(|e| format!("current_exe_failed: {e}"))?;
         let ctx = resolve_runtime();
-        let launcher_vbs = ctx.mcp_root.join("shared-context-workbench-launcher.vbs");
+        let stable_exe = ctx
+            .mcp_root
+            .join("workbench")
+            .join("shared-context-workbench.exe");
+        let exe = if stable_exe.is_file() {
+            stable_exe
+        } else {
+            current_exe
+        };
         let active_wb = ctx.mcp_root.join("shared-context-workbench-active.json");
-        let _ = write_json_atomic(
-            &active_wb,
-            &json!({
-                "schema": "qz_shared_context_workbench_active.v1",
-                "executable": exe.display().to_string(),
-            }),
+        let mut active_obj = read_json_file(&active_wb)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        active_obj.insert(
+            "schema".into(),
+            json!("qz_shared_context_workbench_active.v1"),
         );
-        // Create a .lnk pointing directly to current exe (updated on release install)
+        active_obj.insert("executable".into(), json!(exe.display().to_string()));
+        let _ = write_json_atomic(&active_wb, &Value::Object(active_obj));
+
+        // Create a .lnk pointing to the stable workbench exe and tag its AppUserModelID
+        // so Windows taskbar pinning and desktop shortcut always group as one app across updates.
         let target_escaped = exe.display().to_string().replace('\'', "''");
         let workdir_escaped = exe
             .parent()
             .map(|p| p.display().to_string())
             .unwrap_or_default()
             .replace('\'', "''");
+        let app_id = crate::WINDOWS_APP_USER_MODEL_ID;
         let ps = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              $ws = New-Object -ComObject WScript.Shell; \
              $desk = [Environment]::GetFolderPath('Desktop'); \
-             $sc = $ws.CreateShortcut((Join-Path $desk 'Shared Context 工作台.lnk')); \
+             $lnkPath = Join-Path $desk 'Shared Context 工作台.lnk'; \
+             $sc = $ws.CreateShortcut($lnkPath); \
              $sc.TargetPath = '{target_escaped}'; \
              $sc.WorkingDirectory = '{workdir_escaped}'; \
+             $sc.IconLocation = '{target_escaped},0'; \
              $sc.Description = 'Shared Context 团队协作工作台'; \
              $sc.Save(); \
-             Write-Output $sc.FullName"
+             try {{ \
+               Add-Type -TypeDefinition @'\n\
+using System;\n\
+using System.Runtime.InteropServices;\n\
+public static class ScAppId {{\n\
+  [StructLayout(LayoutKind.Sequential, Pack = 4)]\n\
+  struct PROPERTYKEY {{ public Guid fmtid; public uint pid; }}\n\
+  [StructLayout(LayoutKind.Explicit)]\n\
+  struct PROPVARIANT {{ [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr ptr; [FieldOffset(16)] public IntPtr pad; }}\n\
+  [ComImport, Guid(\"886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n\
+  interface IPropertyStore {{\n\
+    int GetCount(out uint cProps);\n\
+    int GetAt(uint iProp, out PROPERTYKEY pkey);\n\
+    int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);\n\
+    int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);\n\
+    int Commit();\n\
+  }}\n\
+  [DllImport(\"shell32.dll\", CharSet = CharSet.Unicode, PreserveSig = true)]\n\
+  static extern int SHGetPropertyStoreFromParsingName(string pszPath, IntPtr pbc, uint flags, ref Guid riid, out IPropertyStore ppv);\n\
+  public static void Set(string path, string appId) {{\n\
+    Guid iid = new Guid(\"886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99\");\n\
+    IPropertyStore store;\n\
+    if (SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref iid, out store) != 0 || store == null) return;\n\
+    try {{\n\
+      var key = new PROPERTYKEY {{ fmtid = new Guid(\"9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3\"), pid = 5 }};\n\
+      var pv = new PROPVARIANT {{ vt = 31, ptr = Marshal.StringToCoTaskMemUni(appId) }};\n\
+      try {{ store.SetValue(ref key, ref pv); store.Commit(); }}\n\
+      finally {{ Marshal.FreeCoTaskMem(pv.ptr); }}\n\
+    }} finally {{ Marshal.ReleaseComObject(store); }}\n\
+  }}\n\
+}}\n\
+'@ -ErrorAction Stop; \
+               [ScAppId]::Set($lnkPath, '{app_id}'); \
+             }} catch {{ }} \
+             Write-Output $lnkPath"
         );
         use base64::Engine as _;
         let utf16_bytes: Vec<u8> = ps
@@ -554,7 +603,6 @@ pub fn create_desktop_shortcut() -> Result<Value, String> {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
         let shortcut_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let _ = launcher_vbs;
         return Ok(json!({
             "status": "ok",
             "shortcut_path": shortcut_path,

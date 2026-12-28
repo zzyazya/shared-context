@@ -8,9 +8,12 @@ import {
   ChevronRight,
   FileDiff,
   Inbox,
+  Loader2,
   MessageSquareReply,
   ShieldAlert,
+  Terminal,
   X,
+  Zap,
 } from "lucide-react";
 
 interface PopupNotification {
@@ -35,6 +38,25 @@ interface NotifierStatePayload {
   theme: "dark" | "light";
 }
 
+interface QuickAgentOption {
+  id: string;
+  label: string;
+}
+
+const LAST_AGENT_KEY = "sc_notifier_last_cli_agent_v1";
+
+const DEFAULT_CLI_AGENTS: QuickAgentOption[] = [
+  { id: "codex", label: "Codex" },
+  { id: "codemaker", label: "CodeMaker" },
+];
+
+const AGENT_SHORT_LABELS: Record<string, string> = {
+  codex: "Codex",
+  codemaker: "CodeMaker",
+  "claude-code": "Claude",
+  antigravity: "Antigravity",
+};
+
 function applyThemeClass(theme: string) {
   const root = document.documentElement;
   if (theme === "light") {
@@ -48,6 +70,17 @@ export function NotifierApp() {
   const [items, setItems] = useState<PopupNotification[]>([]);
   const [index, setIndex] = useState(0);
   const [acking, setAcking] = useState(false);
+  const [cliAgents, setCliAgents] = useState<QuickAgentOption[]>(DEFAULT_CLI_AGENTS);
+  const [permMode, setPermMode] = useState<"full_access" | "default">("full_access");
+  const [preferredAgent, setPreferredAgent] = useState<string>(() => {
+    try {
+      return localStorage.getItem(LAST_AGENT_KEY) || "codex";
+    } catch {
+      return "codex";
+    }
+  });
+  const [launchingAgent, setLaunchingAgent] = useState<string>("");
+  const [launchNotice, setLaunchNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
 
   const syncState = useCallback((payload: NotifierStatePayload) => {
@@ -55,6 +88,43 @@ export function NotifierApp() {
     const next = Array.isArray(payload.items) ? payload.items : [];
     setItems(next);
     setIndex((cur) => (next.length === 0 ? 0 : Math.min(cur, next.length - 1)));
+  }, []);
+
+  // Load detected CLI agents & permission preference from Sidecar once
+  useEffect(() => {
+    let active = true;
+    void invoke<{
+      agents?: Array<{
+        id: string;
+        name: string;
+        detected?: boolean;
+        cli_available?: boolean;
+        supports_cli_launch?: boolean;
+      }>;
+      policies?: { collaboration_cli_permission_mode?: string };
+    }>("sidecar_request", { method: "GET", path: "/desktop/bootstrap", body: null })
+      .then((res) => {
+        if (!active || !res) return;
+        const mode = res.policies?.collaboration_cli_permission_mode;
+        if (mode === "default" || mode === "full_access") {
+          setPermMode(mode);
+        }
+        if (Array.isArray(res.agents)) {
+          const detected = res.agents
+            .filter((a) => a.supports_cli_launch && (a.cli_available || a.detected))
+            .map((a) => ({
+              id: a.id,
+              label: AGENT_SHORT_LABELS[a.id] || a.name || a.id,
+            }));
+          if (detected.length > 0) {
+            setCliAgents(detected.slice(0, 3));
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -87,13 +157,18 @@ export function NotifierApp() {
 
   const card = items[index] || items[0] || null;
 
+  useEffect(() => {
+    setLaunchNotice(null);
+    setLaunchingAgent("");
+  }, [card?.event_key]);
+
   // Auto-resize floating window height cleanly to exact card height (zero clipping or dead space)
   useEffect(() => {
     const el = cardRef.current;
     if (!el || !card) return;
     const notifySize = () => {
       const h = Math.ceil(el.getBoundingClientRect().height);
-      if (h >= 160 && h <= 420) {
+      if (h >= 160 && h <= 460) {
         void invoke("notifier_resize", { height: h }).catch(() => {});
       }
     };
@@ -101,7 +176,7 @@ export function NotifierApp() {
     const obs = new ResizeObserver(notifySize);
     obs.observe(el);
     return () => obs.disconnect();
-  }, [card?.event_key, items.length]);
+  }, [card?.event_key, items.length, launchNotice]);
 
   // Escape key dismisses current card
   useEffect(() => {
@@ -151,6 +226,74 @@ export function NotifierApp() {
       dismissCurrent();
     }
   };
+
+  const quickLaunchCli = async (e: React.MouseEvent, agent: QuickAgentOption) => {
+    e.stopPropagation();
+    setPreferredAgent(agent.id);
+    try {
+      localStorage.setItem(LAST_AGENT_KEY, agent.id);
+    } catch {
+      // ignore
+    }
+    if (card.is_preview || !card.selected_id) {
+      setLaunchNotice({
+        ok: true,
+        text: `测试预览：真实交接点击即直接拉起 ${agent.label} CLI（${permMode === "full_access" ? "全权限" : "默认权限"}）`,
+      });
+      return;
+    }
+    setLaunchingAgent(agent.id);
+    setLaunchNotice(null);
+    try {
+      const res = await invoke<{
+        status?: string;
+        hint?: string;
+        error?: string;
+        reason?: string;
+      }>("sidecar_request", {
+        method: "POST",
+        path: "/desktop/team/inbox/launch-cli",
+        body: {
+          handoff_id: card.selected_id,
+          agent: agent.id,
+          auto_reply: false,
+          permission_mode: permMode,
+        },
+      });
+      if (res?.status === "ok") {
+        setLaunchNotice({ ok: true, text: `已直接拉起 ${agent.label} CLI 接手处理` });
+        window.setTimeout(() => {
+          void invoke("notifier_dismiss", { eventKey: card.event_key });
+        }, 1200);
+      } else if (res?.status === "fallback_clipboard") {
+        setLaunchNotice({ ok: true, text: "已复制完整任务提示词到剪贴板，请直接粘贴到 Agent" });
+        window.setTimeout(() => {
+          void invoke("notifier_dismiss", { eventKey: card.event_key });
+        }, 1800);
+      } else {
+        setLaunchNotice({
+          ok: false,
+          text: String(res?.hint || res?.error || res?.reason || "启动失败，请点右下角在工作台查看"),
+        });
+      }
+    } catch (err) {
+      setLaunchNotice({
+        ok: false,
+        text: `启动失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setLaunchingAgent("");
+    }
+  };
+
+  const showQuickCli =
+    card.target_module === "inbox" && card.collaboration_mode !== "notify";
+
+  const orderedCliAgents = [...cliAgents].sort((a, b) => {
+    if (a.id === preferredAgent) return -1;
+    if (b.id === preferredAgent) return 1;
+    return 0;
+  });
 
   const accentBar =
     card.tone === "warning"
@@ -249,7 +392,7 @@ export function NotifierApp() {
           type="button"
           onClick={openInWorkbench}
           title="点击打开 Shared Context 工作台并直接定位该条目"
-          className="group mx-2.5 px-3 py-2.5 rounded-xl text-left hover:bg-[var(--surface-hover)]/80 cursor-pointer transition-colors space-y-1.5"
+          className="group mx-2.5 px-3 py-2 rounded-xl text-left hover:bg-[var(--surface-hover)]/80 cursor-pointer transition-colors space-y-1.5"
         >
           <div className="text-[15px] font-semibold text-[var(--text)] leading-snug line-clamp-2 group-hover:text-[var(--accent)] transition-colors">
             {card.title}
@@ -273,8 +416,72 @@ export function NotifierApp() {
           </div>
         </button>
 
+        {/* One-Click CLI Quick Launch Strip */}
+        {showQuickCli && (
+          <div className="mx-4 mt-1.5 mb-1 px-2.5 py-2 rounded-lg bg-[var(--bg)]/85 border border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] shrink-0">
+              <Terminal className="w-3.5 h-3.5 text-[var(--accent)]" />
+              <span>快捷拉起 CLI</span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPermMode((m) => (m === "full_access" ? "default" : "full_access"));
+                }}
+                title="点击切换 CLI 权限模式（全权限免确认 / 默认确认）"
+                className={`px-1.5 py-0.5 rounded text-[10.5px] border cursor-pointer transition-colors ${
+                  permMode === "full_access"
+                    ? "border-[var(--warning)]/40 bg-[var(--warning-soft)] text-[var(--warning)]"
+                    : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)]"
+                }`}
+              >
+                {permMode === "full_access" ? "全权限" : "默认权限"}
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {orderedCliAgents.map((ag, idx) => {
+                const isBusy = launchingAgent === ag.id;
+                const isPrimary = idx === 0;
+                return (
+                  <button
+                    key={ag.id}
+                    type="button"
+                    disabled={Boolean(launchingAgent)}
+                    onClick={(e) => void quickLaunchCli(e, ag)}
+                    title={`直接用 ${ag.label} CLI 接手处理此交接，无需进工作台`}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors disabled:opacity-50 ${
+                      isPrimary
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/40 hover:bg-[var(--accent)] hover:text-white"
+                        : "bg-[var(--surface)] text-[var(--text-secondary)] border border-[var(--border)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    {isBusy ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Zap className="w-3 h-3" />
+                    )}
+                    {ag.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {launchNotice && (
+          <div
+            className={`mx-4 mb-1 px-2.5 py-1.5 rounded-md text-[11.5px] ${
+              launchNotice.ok
+                ? "bg-[var(--success-soft)]/70 text-[var(--success)]"
+                : "bg-[var(--warning-soft)]/70 text-[var(--warning)]"
+            }`}
+          >
+            {launchNotice.text}
+          </div>
+        )}
+
         {/* Footer Action Bar */}
-        <div className="px-4 py-3 mt-1 border-t border-[var(--border)] bg-[var(--sidebar)]/80 flex items-center justify-between gap-2">
+        <div className="px-4 py-2.5 mt-1 border-t border-[var(--border)] bg-[var(--sidebar)]/80 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -299,10 +506,10 @@ export function NotifierApp() {
           <button
             type="button"
             onClick={openInWorkbench}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[13px] font-medium bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white shadow-xs cursor-pointer transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer shadow-sm transition-colors"
           >
-            <span>在工作台查看</span>
-            <ArrowUpRight className="w-4 h-4" />
+            在工作台查看
+            <ArrowUpRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>

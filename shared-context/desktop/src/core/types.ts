@@ -403,3 +403,64 @@ export interface PendingNotificationItem {
   received_at: string;
   notification: Record<string, unknown>;
 }
+
+export interface LocalStorageStats {
+  mcp_root: string;
+  total_bytes: number;
+  releases_bytes: number;
+  client_releases_bytes: number;
+  workbench_bytes: number;
+  staging_bytes: number;
+  release_dirs: number;
+  client_release_dirs: number;
+  reclaimable_dirs: number;
+  reclaimable_bytes: number;
+}
+
+export interface UpdateArtifactInfo {
+  filename: string;
+  sha256: string;
+  size_bytes: number;
+  release_id: string;
+  download_path: string;
+}
+
+export interface UpdateProgressPayload {
+  stage: string;
+  message: string;
+  percent: number;
+}
+
+export interface UpdateCheckResult {
+  status: string;
+  update_available: boolean;
+  workbench_needs_update?: boolean;
+  client_needs_update?: boolean;
+  download_bytes?: number;
+  reason?: string;
+  local?: {
+    workbench_exe: string;
+    workbench_sha256: string;
+    workbench_version: string;
+    workbench_build_number: number;
+    workbench_release_id: string;
+    workbench_using_fixed_path: boolean;
+    client_installed: boolean;
+    client_exe: string;
+    client_version: string;
+    client_release_id: string;
+    client_build_number: number;
+  };
+  remote?: {
+    version: string;
+    build_number: number;
+    published_at: string;
+    notes: string;
+    platform: string;
+    artifacts?: {
+      workbench?: UpdateArtifactInfo;
+      client?: UpdateArtifactInfo;
+    };
+  };
+  storage?: LocalStorageStats;
+}
