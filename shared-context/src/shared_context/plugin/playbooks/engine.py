@@ -572,9 +572,93 @@ class PlaybooksRouteEngine:
         )
 
 
+def check_playbook_local_availability(
+    playbook: Mapping[str, Any],
+    *,
+    workspace_root: Path | None = None,
+    user_home: Path | None = None,
+) -> dict[str, Any]:
+    """Zero-network 1ms local pre-check for Playbook skill/rule references.
+
+    Never exposes absolute paths; returns only relative refs + abstract location
+    tags so consuming Agents know what can be read locally vs read-through vs degraded.
+    """
+
+    home_dir = (user_home or Path.home()).expanduser().resolve()
+    ws_dir = workspace_root.expanduser().resolve() if workspace_root is not None else None
+    ws_parent = ws_dir.parent if ws_dir is not None else None
+
+    raw_refs = [
+        str(x).strip()
+        for x in (playbook.get("skills_used") or [])
+        if str(x).strip()
+    ]
+    available: list[dict[str, str]] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+
+    for raw_ref in raw_refs[:24]:
+        rel = raw_ref.replace("\\", "/")
+        while rel.startswith("./"):
+            rel = rel[2:]
+        key = rel.casefold()
+        if not rel or key in seen:
+            continue
+        seen.add(key)
+
+        # Reject absolute paths or traversal segments
+        parts = Path(rel).parts
+        if Path(rel).is_absolute() or ".." in parts or ":" in rel:
+            missing.append(raw_ref)
+            continue
+
+        location = ""
+        if ws_dir is not None and (ws_dir / rel).exists():
+            location = "workspace"
+        elif ws_parent is not None and (ws_parent / rel).exists():
+            location = "sibling_repo"
+        elif (home_dir / rel).exists():
+            location = "user_global"
+
+        if location:
+            available.append({"ref": raw_ref, "location": location})
+        else:
+            missing.append(raw_ref)
+
+    if not raw_refs:
+        guidance = (
+            "Run all workflow steps and commands locally on this machine "
+            "(never remotely on the author's host)."
+        )
+    elif not missing:
+        guidance = (
+            "All referenced Skills/Rules exist locally on this machine. "
+            "Read local copies directly and execute all steps locally in this workspace."
+        )
+    else:
+        preview = ", ".join(missing[:4])
+        if len(missing) > 4:
+            preview += f" (+{len(missing) - 4} more)"
+        guidance = (
+            "Execute all commands locally on this machine (never remotely on the author's host). "
+            f"Missing locally: {preview}. For repo Skills/Rules, try consult_context(domains=['project_rules']) "
+            "to read the team-indexed copy read-only; for uninstalled global Skills/tools, follow the "
+            "self-contained steps in this Playbook body directly or ask the user before installing."
+        )
+
+    return {
+        "execution_boundary": "local_machine_only",
+        "available_locally": available,
+        "missing_locally": missing,
+        "all_available_locally": len(missing) == 0,
+        "ai_guidance": guidance,
+    }
+
+
 __all__ = [
     "PLAYBOOK_SUBSCRIPTIONS",
     "PlaybookCursorStore",
     "PlaybooksRouteEngine",
+    "check_playbook_local_availability",
     "passes_fast_filter",
 ]

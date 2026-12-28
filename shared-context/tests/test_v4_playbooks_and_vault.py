@@ -911,3 +911,49 @@ def test_cross_session_recurrence_separates_habits_from_one_off_features() -> No
     rec_tools = {x["tool"]: x["sessions"] for x in rec["recurring_tools_2plus"]}
     assert rec_tools["cmd:popo-cli popo doc_get_doc_detail"] == 2
     assert rec_tools["cmd:python tools/logtool/main.py cli"] == 2
+
+
+def test_playbook_local_availability_precheck_without_leaking_paths(tmp_path: Path) -> None:
+    from shared_context.plugin.playbooks.engine import check_playbook_local_availability
+
+    parent = tmp_path / "projects"
+    ws = parent / "qz_luaworkspace"
+    sibling = parent / "qz_config" / "config"
+    fake_home = tmp_path / "fake_user_home"
+
+    (ws / ".agents" / "skills" / "g119-config-guide").mkdir(parents=True)
+    (ws / ".agents" / "skills" / "g119-config-guide" / "SKILL.md").write_text("# guide", encoding="utf-8")
+    sibling.mkdir(parents=True)
+    (sibling / "AGENTS.md").write_text("# cfg", encoding="utf-8")
+    (fake_home / ".agents" / "skills" / "popo-doc").mkdir(parents=True)
+    (fake_home / ".agents" / "skills" / "popo-doc" / "SKILL.md").write_text("# popo", encoding="utf-8")
+
+    playbook = {
+        "skills_used": [
+            ".agents/skills/g119-config-guide/SKILL.md",
+            "qz_config/config/AGENTS.md",
+            ".agents/skills/popo-doc/SKILL.md",
+            ".agents/skills/missing-private-tool/SKILL.md",
+            "../outside/secret.md",
+        ]
+    }
+    report = check_playbook_local_availability(
+        playbook,
+        workspace_root=ws,
+        user_home=fake_home,
+    )
+    assert report["execution_boundary"] == "local_machine_only"
+    assert report["all_available_locally"] is False
+    avail_map = {item["ref"]: item["location"] for item in report["available_locally"]}
+    assert avail_map == {
+        ".agents/skills/g119-config-guide/SKILL.md": "workspace",
+        "qz_config/config/AGENTS.md": "sibling_repo",
+        ".agents/skills/popo-doc/SKILL.md": "user_global",
+    }
+    assert ".agents/skills/missing-private-tool/SKILL.md" in report["missing_locally"]
+    assert "../outside/secret.md" in report["missing_locally"]
+    assert "consult_context" in report["ai_guidance"]
+    # Must never leak absolute machine paths
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert str(tmp_path) not in serialized
+    assert str(fake_home) not in serialized

@@ -21,7 +21,7 @@ MCP_SERVER_INSTRUCTIONS_V2 = (
     "shared-context MCP v2 (9 lean tools).\n"
     "1. Call consult_context ONLY when shared project rules, design history, or teammates' proven workflows/playbooks and pitfalls may help (no teammate name required!). Skip purely local trivial tasks.\n"
     "2. Advisory only, never an approval gate: on empty/error/not-enabled, continue authorized local work; disclose only required shared-fact gaps.\n"
-    "3. When consult_context returns team_playbooks (with tools_used/skills_used), evaluate whether they fit the task and call read_context(resource_id='pb_...', operation='full_text') for step-by-step details.\n"
+    "3. When consult_context returns team_playbooks (with tools_used/skills_used), evaluate whether they fit the task and call read_context(resource_id='pb_...', operation='full_text') for step-by-step details. Execute playbook steps locally on this machine; honor local_availability (read local files first; for missing repo skills try consult_context(domains=['project_rules']) read-only; for uninstalled global tools follow the self-contained steps or inform the user).\n"
     "4. Use get_module_brief for one-shot module onboarding; use review_conflicts (check/review/status) before large edits or commits.\n"
     "5. For handoff_work_intent: clarify unclear recipient action once if needed; set include_local_changes='auto'/'paths' (with change_paths) when handing off local code/config/asset edits for review.\n"
     "6. Reply in plain human language; never expose internal ids, selectors, nonces, or tool narration."
@@ -597,7 +597,10 @@ def build_v2_tools(
         sc = sidecar_getter()
         # Direct v4 Playbook read
         if str(resource_id or "").strip().startswith("pb_"):
-            pb_res = sc.read_playbook(str(resource_id).strip())
+            pb_res = sc.read_playbook(
+                str(resource_id).strip(),
+                workspace_path=workspace_path,
+            )
             if isinstance(pb_res, dict) and isinstance(pb_res.get("playbook"), dict):
                 pb = pb_res["playbook"]
                 return {

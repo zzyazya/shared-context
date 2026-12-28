@@ -767,15 +767,52 @@ class LocalSidecar:
                 "count": 0,
             }
 
-    def read_playbook(self, playbook_id: str) -> dict[str, Any]:
+    def read_playbook(
+        self,
+        playbook_id: str,
+        *,
+        workspace_path: str = "",
+    ) -> dict[str, Any]:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required"}
         self.refresh_identity_binding()
         try:
-            return self.team.read_playbook(playbook_id)
+            res = self.team.read_playbook(playbook_id)
         except Exception as exc:
             return {"status": "error", "reason": f"{type(exc).__name__}:{exc}"}
+        if isinstance(res, dict) and isinstance(res.get("playbook"), dict):
+            ws_root: Path | None = None
+            if str(workspace_path or "").strip() and str(workspace_path).strip() != ".":
+                candidate = Path(workspace_path).expanduser()
+                if candidate.is_dir():
+                    ws_root = candidate.resolve()
+            if ws_root is None:
+                ws = self.state.find_workspace(
+                    workspace_path=Path(workspace_path) if str(workspace_path or "").strip() else None
+                )
+                if ws is not None and ws.root_path:
+                    ws_root = Path(ws.root_path).resolve()
+            if ws_root is None:
+                pb_proj = str(res["playbook"].get("project_id") or "").strip()
+                if pb_proj:
+                    for w in self.state.list_workspaces():
+                        if w.root_path and (
+                            w.workspace_id == pb_proj
+                            or self._resolve_project_id_for_workspace(w) == pb_proj
+                        ):
+                            ws_root = Path(w.root_path).resolve()
+                            break
+            from .playbooks.engine import check_playbook_local_availability
+
+            res = {
+                **res,
+                "local_availability": check_playbook_local_availability(
+                    res["playbook"],
+                    workspace_root=ws_root,
+                ),
+            }
+        return res
 
     def manage_playbook(
         self,
