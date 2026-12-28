@@ -387,10 +387,134 @@ def test_late_current_spec_rebinds_existing_evolution_identity(
     assert processed["evolution_identity_rebindings"][0][
         "matched_evolution_resource_id"
     ] == original.resource_id
+    # Without an existing Central canonical binding, emitting artifact_identity_rebind
+    # would violate Central's contract (HTTP 400); verify it emits "create" with the rebound identity.
     assert any(
-        item.route_payload.get("change_kind")
-        == "artifact_identity_rebind"
+        item.route_payload.get("change_kind") == "create"
         and item.local_resource_id == original.resource_id
+        and item.route_payload.get("design_object", {}).get("design_object_key")
+        == "shared-context-event-routing-framework"
+        for item in route.generated_proposals.list_pending()
+    )
+    assert not any(
+        item.route_payload.get("change_kind") == "artifact_identity_rebind"
+        and not item.canonical_resource_id
+        for item in route.generated_proposals.list_pending()
+    )
+
+
+def test_late_current_spec_rebinds_bound_evolution_with_artifact_identity_rebind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        note_output,
+    )
+    write_codex_transcript(
+        codex_root / "late-artifact-bound.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "设计事件治理框架"),
+            ("assistant", "先形成事件与路由演进说明。"),
+        ],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    run_reconcile(route, identity, workspace, 2)
+    original = next(
+        item
+        for item in state.list_resources()
+        if item.resource_type == "design_evolution"
+    )
+    initial_proposal = next(
+        p for p in route.generated_proposals.list_pending()
+        if p.local_resource_id == original.resource_id
+    )
+    route.generated_proposals.record_receipt(
+        GeneratedProposalReceipt(
+            proposal_id=initial_proposal.proposal_id,
+            proposal_payload_hash=initial_proposal.proposal_payload_hash,
+            route_scope="design_thinking",
+            outcome="completed",
+            engine_action="create_revision",
+            route_decision_code="new",
+            binding_action="created",
+            owner_user_id=initial_proposal.owner_user_id,
+            origin_endpoint_id=initial_proposal.origin_endpoint_id,
+            local_resource_id=initial_proposal.local_resource_id,
+            local_revision=initial_proposal.local_revision,
+            local_content_hash=initial_proposal.local_content_hash,
+            canonical_resource_id="canonical-event-routing",
+            accepted_canonical_revision=1,
+            accepted_canonical_content_hash=initial_proposal.local_content_hash,
+            reason="bound on central",
+            receipt_cursor=1,
+        )
+    )
+
+    relative = "docs/current-event-routing.md"
+    source = Path(workspace.root_path) / relative
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        "# 通用事件与路由调度框架\n\n事件只提供事实，Route 独立监听。",
+        encoding="utf-8",
+    )
+    assert route.artifact_indexer.inbox.capture_relative(
+        workspace,
+        relative,
+        agent_name="codex",
+        provenance="test",
+        change_kind="modified",
+    )["status"] == "captured"
+
+    def artifact_classifier(payload: dict) -> dict:
+        document = payload["documents"][0]
+        return {
+            "results": [
+                {
+                    "observation_id": document["observation_id"],
+                    "artifact_disposition": "standalone_resource",
+                    "reason": "formal current spec for the same object",
+                    "confidence": 0.96,
+                    "design_domain": "technology",
+                    "object_kind": "framework",
+                    "object_level": "framework",
+                    "standalone_value": "high",
+                    "parent_object_key": "shared-context-architecture",
+                    "parent_canonical_name": "Shared Context",
+                    "design_object_key": "shared-context-event-routing-framework",
+                    "canonical_name": "共享上下文通用事件与路由调度框架",
+                    "object_aliases": ["事件治理框架"],
+                    "covered_object_keys": [],
+                    "summary": "事件事实与 Route 消费解耦。",
+                    "module_terms": ["事件目录", "Route 调度"],
+                    "tags": ["事件治理"],
+                    "intents": ["当前方案"],
+                    "examples": [],
+                    "document_role": "current_spec",
+                    "lifecycle_state": "current",
+                    "scope_relation": "current_scope",
+                    "matched_evolution_resource_id": original.resource_id,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(
+        "shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json",
+        artifact_classifier,
+    )
+    route._process_artifacts(identity, workspace, state.get_policies())
+
+    assert any(
+        item.route_payload.get("change_kind") == "artifact_identity_rebind"
+        and item.local_resource_id == original.resource_id
+        and item.canonical_resource_id == "canonical-event-routing"
+        and item.base_canonical_revision == 1
         for item in route.generated_proposals.list_pending()
     )
 

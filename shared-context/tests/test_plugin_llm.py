@@ -444,3 +444,44 @@ def test_route_budget_caps_provider_timeout(monkeypatch) -> None:
 
     assert result.status == "plugin_llm_applied"
     assert observed_timeout == 0.25
+
+
+def test_batch_extraction_does_not_recursively_split_on_timeout(monkeypatch) -> None:
+    from shared_context.plugin.plugin_llm import (
+        PluginLLMError,
+        build_local_extraction_hints_batch,
+        route1_llm_batch_size,
+    )
+
+    monkeypatch.delenv("SHARED_CONTEXT_ROUTE1_LLM_BATCH_SIZE", raising=False)
+    assert route1_llm_batch_size() == 6
+
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_API_KEY", "fake-key")
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_ENABLED", "true")
+    calls = 0
+
+    def fake_timeout(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise PluginLLMError("timed out after 4.0s")
+
+    monkeypatch.setattr(
+        "shared_context.plugin.plugin_llm.plugin_extraction_batch_json",
+        fake_timeout,
+    )
+    items = [
+        {
+            "item_id": f"item-{i}",
+            "title": f"Rule {i}",
+            "text": f"Rule body {i} without frontmatter description.",
+            "resource_type": "cursor_rule",
+            "source_display": f".cursor/rules/r{i}.mdc",
+            "deterministic_tags": ["cursor-rule"],
+            "deterministic_intents": ["项目规则"],
+        }
+        for i in range(6)
+    ]
+    results = build_local_extraction_hints_batch(items, llm_timeout_seconds=15.0)
+    assert calls == 1
+    assert len(results) == 6
+    assert all(r.status == "plugin_llm_failed_fallback" for r in results)

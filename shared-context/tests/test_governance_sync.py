@@ -517,3 +517,95 @@ def test_missing_local_withdrawal_stays_pending_without_ack(tmp_path: Path) -> N
     assert result["processed_count"] == 0
     assert result["items"][0]["status"] == "retryable"
     assert central.acknowledgements == []
+
+
+def test_http_400_poison_proposal_is_rejected_without_blocking_subsequent_proposals(
+    tmp_path: Path,
+) -> None:
+    import io
+    from urllib.error import HTTPError
+    from shared_context.plugin.generated_assets import GeneratedChangeProposal
+
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    repository = LocalGeneratedAssetRepository(paths)
+    outbox = GeneratedProposalOutbox(paths, "design_thinking", repository=repository)
+
+    # Create two local revisions so outbox accepts both proposals
+    for rid, body in (("res-bad", "bad body"), ("res-good", "good body")):
+        repository.create_asset(
+            "design_thinking",
+            "design_evolution",
+            "gz0001",
+            local_resource_id=rid,
+            manifest={"title": rid},
+        )
+        rev = repository.append_local_revision(
+            "design_thinking",
+            rid,
+            body,
+            processing_unit_id=f"unit_{rid}",
+        )
+        outbox.enqueue(
+            GeneratedChangeProposal(
+                proposal_id=f"proposal_{rid}",
+                route_scope="design_thinking",
+                local_resource_id=rid,
+                local_revision=rev.local_revision,
+                local_content_hash=rev.local_content_hash,
+                proposed_content_body=body,
+                resource_type="design_evolution",
+                owner_user_id="gz0001",
+                origin_endpoint_id="ep-1",
+                governed_scope_ref="scope-1",
+                expected_acl_version=1,
+                observed_scope_lifecycle_epoch=1,
+                route_payload={"change_kind": "create"},
+            )
+        )
+
+    class _CentralWithBadFirst:
+        def __init__(self) -> None:
+            self.submitted: list[str] = []
+
+        def submit_generated_proposal(self, payload: dict):
+            pid = str(payload["proposal_id"])
+            if pid == "proposal_res-bad":
+                raise HTTPError(
+                    url="http://127.0.0.1:8766/generated/proposals/submit",
+                    code=400,
+                    msg="Bad Request",
+                    hdrs=None,  # type: ignore[arg-type]
+                    fp=io.BytesIO(b'{"error":"design_artifact_identity_rebind_contract_invalid"}'),
+                )
+            self.submitted.append(pid)
+            return {"status": "proposal_submitted"}
+
+        def generated_proposal_status(self, _rs, _pid, _h):
+            return {"phase": "queued"}
+
+        def generated_changes(self, _req):
+            return {"cursor": 1, "high_watermark": 1, "changes": []}
+
+    central = _CentralWithBadFirst()
+    service = GovernanceSyncService(
+        central=central,
+        generated_outboxes={"design_thinking": outbox},
+        artifact_registry=LocalArtifactRegistry(tmp_path / "artifacts"),
+        scope_directory=GovernedScopeDirectory(paths),
+        policy_provider=LocalPolicies,
+    )
+    principal = AuthenticatedPrincipal(
+        user_id="gz0001", endpoint_id="ep-1", team_id="team-a"
+    )
+    res = service._sync_generated_route("design_thinking", outbox, principal)
+
+    assert res["rejected_invalid"] == 1
+    assert res["submitted"] == 1
+    assert central.submitted == ["proposal_res-good"]
+    bad_receipt = outbox.get_receipt("proposal_res-bad")
+    assert bad_receipt is not None
+    assert bad_receipt.outcome == "rejected"
+    assert bad_receipt.route_decision_code == "central_contract_rejected"
+    assert "design_artifact_identity_rebind_contract_invalid" in bad_receipt.reason
+    assert [p.proposal_id for p in outbox.list_pending()] == ["proposal_res-good"]
+

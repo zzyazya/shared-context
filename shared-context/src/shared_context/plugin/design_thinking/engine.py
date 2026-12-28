@@ -3284,14 +3284,20 @@ class DesignEffectApplier:
         proposal_id = ""
         if should_propose:
             guard()
+            manifest_payload = generated_manifest_payload(resource)
+            can_rebind_identity = (
+                candidate.get("identity_rebind_kind") == "governed_artifact"
+                and bool(canonical_binding.canonical_resource_id)
+                and int(canonical_binding.accepted_canonical_revision or 0) >= 1
+                and bool(manifest_payload.get("artifact_refs"))
+            )
             route_payload = {
-                "manifest": generated_manifest_payload(resource),
+                "manifest": manifest_payload,
                 "change_kind": (
                     "artifact_identity_rebind"
-                    if candidate.get("identity_rebind_kind")
-                    == "governed_artifact"
+                    if can_rebind_identity
                     else "create"
-                    if revision_number == 1
+                    if revision_number == 1 or not canonical_binding.canonical_resource_id
                     else "extend"
                 ),
                 "design_object": {

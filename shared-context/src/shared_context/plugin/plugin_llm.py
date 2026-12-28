@@ -396,7 +396,7 @@ _CLIENT_EXTRACTION_BATCH_SYSTEM_PROMPT = (
 def route1_llm_batch_size() -> int:
     return int_env(
         "SHARED_CONTEXT_ROUTE1_LLM_BATCH_SIZE",
-        default=8,
+        default=6,
         minimum=1,
         maximum=16,
     )
@@ -546,7 +546,19 @@ def build_local_extraction_hints_batch(
                 fallbacks[idx].reason = "PluginLLMError:batch_item_missing"
         return fallbacks
     except PluginLLMError as exc:
-        if len(llm_indices) > 2 and "HTTPError:401" not in str(exc) and "HTTPError:403" not in str(exc):
+        err_lower = str(exc).lower()
+        is_budget_or_timeout = any(
+            marker in err_lower
+            for marker in ("timeout", "timed out", "deadline", "quota", "start_window")
+        )
+        can_split = (
+            len(llm_indices) > 2
+            and not is_budget_or_timeout
+            and (llm_timeout_seconds is None or llm_timeout_seconds >= 12.0)
+            and "HTTPError:401" not in str(exc)
+            and "HTTPError:403" not in str(exc)
+        )
+        if can_split:
             mid = len(items) // 2
             left = build_local_extraction_hints_batch(
                 items[:mid],

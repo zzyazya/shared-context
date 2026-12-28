@@ -67,7 +67,9 @@ class WorkspaceMaterialBuilder:
         llm_budget = llm_budget_config(load_runtime_config(self.paths))
         llm_attempt_limit = int(llm_budget["route1_calls_per_pass"])
         llm_limits_enabled = bool(llm_budget["enabled"])
-        llm_deadline = time.monotonic() + route1_llm_time_budget_seconds()
+        llm_budget_total = route1_llm_time_budget_seconds()
+        llm_deadline = time.monotonic() + llm_budget_total
+        llm_min_remaining_seconds = min(6.0, llm_budget_total * 0.25)
         defer_interactive_llm = source_event not in {
             "agent_window_long_silence_observed",
             "service_reconcile",
@@ -202,7 +204,7 @@ class WorkspaceMaterialBuilder:
             cycle_budget_blocked = bool(
                 defer_interactive_llm
                 or (llm_limits_enabled and llm_attempts >= llm_attempt_limit)
-                or remaining_llm_seconds <= 0
+                or remaining_llm_seconds < llm_min_remaining_seconds
             )
             allow_llm = not provider_blocked and not cycle_budget_blocked
             if (
@@ -602,10 +604,10 @@ def route1_llm_attempt_limit() -> int:
 def route1_llm_time_budget_seconds() -> float:
     try:
         configured = float(
-            os.environ.get("SHARED_CONTEXT_ROUTE1_LLM_TIME_BUDGET_SECONDS", "20")
+            os.environ.get("SHARED_CONTEXT_ROUTE1_LLM_TIME_BUDGET_SECONDS", "45")
         )
     except ValueError:
-        configured = 20.0
+        configured = 45.0
     return max(1.0, min(120.0, configured))
 
 

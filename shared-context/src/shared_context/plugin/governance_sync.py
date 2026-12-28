@@ -311,13 +311,41 @@ class GovernanceSyncService:
     ) -> dict[str, Any]:
         submitted = 0
         receipts = 0
+        rejected_invalid = 0
         remote_phases: dict[str, str] = {}
         for proposal in outbox.list_pending():
             status = outbox.get_status(proposal.proposal_id)
             if status is None or status.phase in {"queued", "retryable"}:
-                response = self.central.submit_generated_proposal(
-                    proposal_wire_payload(proposal)
-                )
+                try:
+                    response = self.central.submit_generated_proposal(
+                        proposal_wire_payload(proposal)
+                    )
+                except HTTPError as exc:
+                    if int(exc.code) == 400:
+                        _, reason = classify_sync_failure(exc)
+                        outbox.record_receipt(
+                            GeneratedProposalReceipt(
+                                proposal_id=proposal.proposal_id,
+                                proposal_payload_hash=proposal.proposal_payload_hash,
+                                route_scope=route_scope,
+                                outcome="rejected",
+                                engine_action="no_commit",
+                                route_decision_code="central_contract_rejected",
+                                binding_action="unchanged",
+                                owner_user_id=proposal.owner_user_id,
+                                origin_endpoint_id=proposal.origin_endpoint_id,
+                                local_resource_id=proposal.local_resource_id,
+                                local_revision=proposal.local_revision,
+                                local_content_hash=proposal.local_content_hash,
+                                reason=reason,
+                                completed_at=now_iso(),
+                            ),
+                            apply_binding=False,
+                        )
+                        rejected_invalid += 1
+                        receipts += 1
+                        continue
+                    raise
                 if response.get("status") in {"proposal_submitted", "terminal"}:
                     submitted += 1
             remote = self.central.generated_proposal_status(
@@ -396,6 +424,7 @@ class GovernanceSyncService:
         return {
             "submitted": submitted,
             "receipts": receipts,
+            "rejected_invalid": rejected_invalid,
             "catalog_reconciled": reconciled,
             "receipt_projections": projection_results,
             "projection_conflicts": conflicts,
