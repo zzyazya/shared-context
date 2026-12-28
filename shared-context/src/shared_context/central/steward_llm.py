@@ -14,10 +14,13 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from ..contracts.llm_transport import (
+    CODEMAKER_HUB_DEFAULT_ENDPOINT,
+    CODEMAKER_HUB_DEFAULT_MODEL,
     codex_cli_failure_code,
     codex_provider,
     compact_json,
     compose_cached_system_prompt,
+    http_llm_headers,
     int_env,
     invoke_codex_cli_structured_json,
     maybe_attach_prompt_cache_key,
@@ -522,7 +525,7 @@ class LLMConfig:
 
     @cached_property
     def api_key(self) -> str:
-        if self.api_protocol == "codex_cli":
+        if self.api_protocol in {"codex_cli", "codemaker_hub"}:
             return ""
         if self.key_source == "env":
             return os.environ.get(self.api_key_env, "").strip()
@@ -591,6 +594,26 @@ def load_llm_config() -> LLMConfig:
                 fast_model="",
                 _member_env_path=member_env_path,
             )
+        if protocol == "codemaker_hub":
+            member_endpoint_raw = values.get(PLUGIN_PREFIX + "ENDPOINT", "").strip()
+            member_model = values.get(PLUGIN_PREFIX + "MODEL", "").strip()
+            member_fast_model = values.get(PLUGIN_PREFIX + "FAST_MODEL", "").strip()
+            if member_endpoint_raw:
+                try:
+                    endpoint = validate_endpoint(member_endpoint_raw)
+                except ValueError:
+                    endpoint = ""
+            else:
+                endpoint = CODEMAKER_HUB_DEFAULT_ENDPOINT
+            return LLMConfig(
+                endpoint=endpoint,
+                model=member_model or CODEMAKER_HUB_DEFAULT_MODEL,
+                api_key_env=API_KEY_NAME,
+                key_source="member",
+                api_protocol="codemaker_hub",
+                fast_model=member_fast_model,
+                _member_env_path=member_env_path,
+            )
         if protocol not in HTTP_LLM_API_PROTOCOLS:
             return LLMConfig(
                 endpoint="",
@@ -655,6 +678,15 @@ def load_llm_config() -> LLMConfig:
             api_protocol="codex_cli",
             fast_model="",
         )
+    if protocol == "codemaker_hub":
+        return LLMConfig(
+            endpoint=env_endpoint or CODEMAKER_HUB_DEFAULT_ENDPOINT,
+            model=env_model or CODEMAKER_HUB_DEFAULT_MODEL,
+            api_key_env="",
+            key_source="env",
+            api_protocol="codemaker_hub",
+            fast_model=env_fast_model,
+        )
     api_key_env = os.environ.get(
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV",
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
@@ -678,7 +710,7 @@ def require_llm_configuration(config: LLMConfig) -> None:
         raise CentralStewardLLMUnavailable("invalid_api_protocol")
     if config.api_protocol == "codex_cli":
         return
-    if not config.has_api_key:
+    if config.api_protocol != "codemaker_hub" and not config.has_api_key:
         raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
     if not config.endpoint or not config.model:
         raise CentralStewardLLMUnavailable("central_llm_endpoint_or_model_missing")
@@ -742,10 +774,7 @@ def _dispatch_central_structured_json(
     req = request.Request(
         url,
         data=compact_json(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {config.api_key}",
-        },
+        headers=http_llm_headers(config.api_key),
         method="POST",
     )
     return request_structured_json(
@@ -757,6 +786,7 @@ def _dispatch_central_structured_json(
         tier=tier,
         model=model,
         transport=config.api_protocol,
+        expected_schema=schema if config.api_protocol == "codemaker_hub" else None,
     )
 
 
@@ -853,12 +883,13 @@ def central_background_timeout(config: LLMConfig, default: float) -> float:
 def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> dict:
     config = load_llm_config()
     is_cli = config.api_protocol == "codex_cli"
+    is_hub = config.api_protocol == "codemaker_hub"
     invalid_protocol = config.api_protocol not in LLM_API_PROTOCOLS
     if invalid_protocol:
         status = "invalid_configuration"
     elif is_cli:
         status = "ready"
-    elif not config.has_api_key:
+    elif not is_hub and not config.has_api_key:
         status = "missing_api_key"
     elif not config.endpoint or not config.model:
         status = "missing_configuration"
@@ -878,7 +909,7 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
         "endpoint": config.endpoint,
         "chat_completions_url": (
             chat_completions_url(config.endpoint)
-            if config.endpoint and config.api_protocol == "chat_completions"
+            if config.endpoint and config.api_protocol in {"chat_completions", "codemaker_hub"}
             else ""
         ),
         "request_url": (
@@ -899,6 +930,8 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
         "structured_outputs": (
             "codex_cli_output_schema"
             if is_cli
+            else "json_object_schema_validated"
+            if is_hub
             else "responses_json_schema_strict_required"
             if config.api_protocol == "responses"
             else structured_output_mode(config.endpoint)
@@ -933,7 +966,7 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
             except CentralStewardLLMError as exc:
                 payload["connection"] = {"status": "failed", "reason": str(exc)}
                 payload["status"] = "unreachable"
-        elif not config.has_api_key:
+        elif not is_hub and not config.has_api_key:
             payload["connection"] = {"status": "skipped", "reason": f"api_key_missing:{config.api_key_env}"}
         elif not config.endpoint or not config.model:
             payload["connection"] = {"status": "skipped", "reason": "central_llm_endpoint_or_model_missing"}

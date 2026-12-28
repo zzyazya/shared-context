@@ -3602,6 +3602,177 @@ class LocalArtifactRegistry:
             (local_artifact_id, claim.route_scope, claim.claim_type, _canonical_json(claim.metadata), claim_revision, now),
         )
 
+    def reconcile_same_digest_stale_bound_views(
+        self,
+        principal: ArtifactPrincipal,
+    ) -> dict[str, Any]:
+        """Advance bound active route views whose record_revision drifted without content change.
+
+        When another route updates its claim or file metadata (e.g. mtime_ns) bumps
+        ``artifact_records.record_revision`` while ``full_content_digest`` is unchanged,
+        previously bound views on other routes can remain pinned to the older
+        ``source_record_revision`` / ``accepted_local_record_revision``. Because their
+        owning route sees an unchanged content digest and skips re-extraction, Central
+        read-through would otherwise stay stuck in ``artifact_source_version_synchronizing``
+        forever. This helper deterministically advances the view revision and enqueues a
+        ``publish_manifest`` touch command carrying the identical manifest and digest.
+        """
+
+        if not str(principal.user_id or "").strip() or not str(principal.endpoint_id or "").strip():
+            raise ArtifactPermissionDenied("artifact_principal_required")
+        protected_keys = {
+            "operation",
+            "local_artifact_id",
+            "local_binding_id",
+            "local_record_revision",
+            "full_content_digest",
+            "canonical_resource_id",
+            "base_canonical_record_revision",
+            "base_canonical_content_digest",
+            "principal_user_id",
+            "principal_endpoint_id",
+        }
+        with self._connect() as db:
+            stale_rows = db.execute(
+                """SELECT r.local_artifact_id,
+                          r.record_revision,
+                          r.full_content_digest,
+                          b.binding_id,
+                          v.artifact_view_id,
+                          v.route_scope,
+                          v.scope_ref,
+                          v.view_json,
+                          v.view_revision,
+                          v.source_record_revision,
+                          c.accepted_local_record_revision
+                   FROM artifact_route_views v
+                   JOIN artifact_records r
+                     ON r.local_artifact_id = v.local_artifact_id
+                   JOIN artifact_bindings b
+                     ON b.local_artifact_id = r.local_artifact_id
+                    AND b.binding_status = 'active'
+                   JOIN artifact_canonical_views c
+                     ON c.artifact_view_id = v.artifact_view_id
+                    AND c.local_artifact_id = v.local_artifact_id
+                   WHERE r.principal_user_id = ?
+                     AND r.principal_endpoint_id = ?
+                     AND r.lifecycle_status = 'active'
+                     AND v.lifecycle_status = 'active'
+                     AND c.binding_status = 'bound'
+                     AND v.full_content_digest = r.full_content_digest
+                     AND c.canonical_content_digest = r.full_content_digest
+                     AND (
+                         v.source_record_revision < r.record_revision
+                         OR c.accepted_local_record_revision < r.record_revision
+                     )
+                   ORDER BY r.local_artifact_id, v.artifact_view_id""",
+                (principal.user_id, principal.endpoint_id),
+            ).fetchall()
+            if not stale_rows:
+                return {"checked": 0, "reconciled": 0, "skipped": 0}
+            candidates: list[dict[str, Any]] = []
+            for row in stale_rows:
+                local_artifact_id = str(row["local_artifact_id"])
+                artifact_view_id = str(row["artifact_view_id"])
+                record_revision = int(row["record_revision"])
+                digest = str(row["full_content_digest"])
+                cmd_rows = db.execute(
+                    """SELECT status, payload_json
+                       FROM artifact_commands
+                       WHERE local_artifact_id = ?
+                         AND operation = 'publish_manifest'
+                       ORDER BY command_sequence DESC""",
+                    (local_artifact_id,),
+                ).fetchall()
+                already_attempted = False
+                source_payload: dict[str, Any] | None = None
+                for cmd_row in cmd_rows:
+                    try:
+                        payload = json.loads(str(cmd_row["payload_json"]))
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    if str(payload.get("artifact_view_id", "")) != artifact_view_id:
+                        continue
+                    cmd_rev = int(payload.get("local_record_revision", 0) or 0)
+                    if cmd_rev >= record_revision:
+                        already_attempted = True
+                        break
+                    if (
+                        source_payload is None
+                        and str(cmd_row["status"]) == "completed"
+                        and str(payload.get("full_content_digest", "")) == digest
+                    ):
+                        source_payload = payload
+                if already_attempted or source_payload is None:
+                    continue
+                candidates.append(
+                    {
+                        "local_artifact_id": local_artifact_id,
+                        "record_revision": record_revision,
+                        "full_content_digest": digest,
+                        "binding_id": str(row["binding_id"]),
+                        "artifact_view_id": artifact_view_id,
+                        "route_scope": str(row["route_scope"]),
+                        "scope_ref": str(row["scope_ref"]),
+                        "view_json": str(row["view_json"]),
+                        "view_revision": int(row["view_revision"]),
+                        "source_record_revision": int(row["source_record_revision"]),
+                        "source_payload": source_payload,
+                    }
+                )
+
+        reconciled = 0
+        skipped = len(stale_rows) - len(candidates)
+        for item in candidates:
+            try:
+                handle = ArtifactHandle(
+                    item["local_artifact_id"],
+                    item["record_revision"],
+                    item["binding_id"],
+                    item["full_content_digest"],
+                    "unchanged",
+                )
+                view_revision = item["view_revision"]
+                if item["source_record_revision"] < item["record_revision"]:
+                    stored_view = self.upsert_route_view(
+                        handle,
+                        ArtifactRouteView(
+                            route_scope=item["route_scope"],
+                            scope_ref=item["scope_ref"],
+                            projection=json.loads(item["view_json"]),
+                        ),
+                    )
+                    view_revision = int(stored_view["view_revision"])
+                fresh_payload = {
+                    key: value
+                    for key, value in item["source_payload"].items()
+                    if key not in protected_keys
+                }
+                fresh_payload.update(
+                    {
+                        "artifact_view_id": item["artifact_view_id"],
+                        "artifact_view_revision": view_revision,
+                        "route_scope": item["route_scope"],
+                        "view_scope_ref": item["scope_ref"],
+                    }
+                )
+                self.enqueue_command(
+                    handle,
+                    "publish_manifest",
+                    principal,
+                    fresh_payload,
+                )
+                reconciled += 1
+            except (ArtifactRecordConflict, ArtifactPermissionDenied, ValueError, KeyError):
+                skipped += 1
+        return {
+            "checked": len(stale_rows),
+            "reconciled": reconciled,
+            "skipped": skipped,
+        }
+
     def _deactivate_stale_grants(
         self,
         db: sqlite3.Connection,

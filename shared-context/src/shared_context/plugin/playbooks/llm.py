@@ -20,6 +20,7 @@ from ...contracts.llm_transport import (
     codex_cli_failure_code,
     compact_json,
     compose_cached_system_prompt,
+    http_llm_headers,
     invoke_codex_cli_structured_json,
     maybe_attach_prompt_cache_key,
     request_structured_json,
@@ -423,10 +424,7 @@ def _invoke_playbook_llm(
         cache_key=cache_key,
     )
     body = prepare_structured_body(config.endpoint, body, config.api_protocol)
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {config.api_key}",
-    }
+    headers = http_llm_headers(config.api_key)
     req = request.Request(
         structured_api_url(config.endpoint, config.api_protocol),
         data=compact_json(body).encode("utf-8"),
@@ -445,6 +443,7 @@ def _invoke_playbook_llm(
                 tier="main",
                 model=config.model,
                 transport=config.api_protocol,
+                expected_schema=resolved_schema if config.api_protocol == "codemaker_hub" else None,
             )
     except HTTPError as exc:
         raise PluginLLMError(f"playbook_llm_http_error:{exc.code}") from exc

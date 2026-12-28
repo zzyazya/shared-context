@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from ..contracts.change_bundle import is_change_bundle_media
 from ..contracts.config import broker_url
-from ..contracts.llm_transport import codex_cli_status
+from ..contracts.llm_transport import codex_cli_status, codemaker_hub_status
 from ..contracts.llm_usage import usage_summary
 from ..contracts.utils import now_iso, to_plain
 from ..installer import (
@@ -66,6 +66,7 @@ from ..member_settings import (
     list_member_models,
     member_settings_status,
     probe_cli_inference,
+    probe_http_inference,
     save_member_settings,
 )
 from ..version import __version__
@@ -585,6 +586,12 @@ class DesktopControlApi:
         host_reg = _read_broker_host_registration()
         pending = self.sidecar.collaboration.store.list_notifications(pending_only=True)
         workspaces = [to_plain(w) for w in self.sidecar.state.list_workspaces()]
+        llm_settings = member_settings_status(self.paths.root)
+        hub_ep = (
+            llm_settings.get("endpoint")
+            if llm_settings.get("api_protocol") == "codemaker_hub" and llm_settings.get("endpoint")
+            else None
+        )
         return {
             "status": "ok",
             "version": __version__,
@@ -619,8 +626,13 @@ class DesktopControlApi:
                 else {"is_host": False}
             ),
             "policies": to_plain(policies),
-            "llm_settings": member_settings_status(self.paths.root),
+            "llm_settings": llm_settings,
             "codex_cli": codex_cli_status(),
+            "codemaker_hub": (
+                codemaker_hub_status(hub_ep, timeout=1.0)
+                if hub_ep
+                else codemaker_hub_status(timeout=1.0)
+            ),
             "agents": self.inspect_agents(),
             "workspaces": workspaces,
             "unread_notifications": len(pending),
@@ -1005,10 +1017,17 @@ class DesktopControlApi:
         }
 
     def get_llm_settings(self) -> dict[str, Any]:
+        settings = member_settings_status(self.paths.root)
+        hub_ep = (
+            settings.get("endpoint")
+            if settings.get("api_protocol") == "codemaker_hub" and settings.get("endpoint")
+            else None
+        )
         return {
             "status": "ok",
-            "settings": member_settings_status(self.paths.root),
+            "settings": settings,
             "codex_cli": codex_cli_status(),
+            "codemaker_hub": codemaker_hub_status(hub_ep) if hub_ep else codemaker_hub_status(),
             "local_llm_usage": usage_summary(self.paths.root, include_plugin=True, days=7),
         }
 
@@ -1017,12 +1036,15 @@ class DesktopControlApi:
         settings = body.get("settings") if isinstance(body.get("settings"), dict) else {}
         if action == "check_cli":
             return {"status": "ok", "codex_cli": codex_cli_status()}
+        if action == "check_hub":
+            ep = str(settings.get("endpoint") or "").strip()
+            return {"status": "ok", "codemaker_hub": codemaker_hub_status(ep) if ep else codemaker_hub_status()}
         if action == "models":
             return list_member_models(self.paths.root, settings)
         if action == "test_cli":
             return probe_cli_inference(settings)
         if action == "test_api":
-            return list_member_models(self.paths.root, settings)
+            return probe_http_inference(self.paths.root, settings)
         if action == "clear_key":
             res = save_member_settings(self.paths.root, {"clear_api_key": True})
             self.events.publish("state_changed", {"scope": "llm_settings"})

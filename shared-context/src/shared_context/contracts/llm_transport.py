@@ -36,6 +36,8 @@ from .utils import now_iso
 INTERNAL_LLM_CALL_ENV = "SHARED_CONTEXT_INTERNAL_LLM_CALL"
 INTERNAL_LLM_PROMPT_MARKER = "[shared-context-internal-llm]"
 CLI_SANDBOX_DIRNAME = "cli-sandbox"
+CODEMAKER_HUB_DEFAULT_ENDPOINT = "http://127.0.0.1:15721/v1"
+CODEMAKER_HUB_DEFAULT_MODEL = "deepseek-flash"
 _DESKTOP_CODEX_LOCK = threading.Lock()
 _desktop_codex_path = ""
 _desktop_codex_retry_at = 0.0
@@ -468,9 +470,86 @@ def record_llm_usage(
     return item
 
 
+def http_llm_headers(api_key: str = "") -> dict[str, str]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    token = str(api_key or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def codemaker_hub_status(
+    endpoint: str = CODEMAKER_HUB_DEFAULT_ENDPOINT,
+    timeout: float = 2.0,
+) -> dict[str, Any]:
+    """Probe the local CodeMaker Hub OpenAI-compatible proxy without needing an API key."""
+
+    base = str(endpoint or CODEMAKER_HUB_DEFAULT_ENDPOINT).strip().rstrip("/")
+    for suffix in ("/chat/completions", "/responses", "/models"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+            break
+    parsed = urlsplit(base)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return {
+            "status": "error",
+            "reason": "codemaker_hub_invalid_endpoint",
+            "endpoint": base,
+            "default_model": CODEMAKER_HUB_DEFAULT_MODEL,
+        }
+    req = request.Request(
+        base + "/models",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    started = time.monotonic()
+    try:
+        with request.urlopen(req, timeout=timeout) as response:
+            data = read_json_response(
+                response,
+                timeout_seconds=timeout,
+                started_monotonic=started,
+                max_bytes=1024 * 1024,
+            )
+    except Exception as exc:
+        return {
+            "status": "error",
+            "reason": "codemaker_hub_unreachable",
+            "error_type": type(exc).__name__,
+            "endpoint": base,
+            "default_model": CODEMAKER_HUB_DEFAULT_MODEL,
+        }
+    items = data.get("data") if isinstance(data, Mapping) else None
+    if not isinstance(items, list):
+        return {
+            "status": "error",
+            "reason": "codemaker_hub_invalid_response",
+            "endpoint": base,
+            "default_model": CODEMAKER_HUB_DEFAULT_MODEL,
+        }
+    model_ids = [
+        str(item.get("id", "")).strip()
+        for item in items
+        if isinstance(item, Mapping) and str(item.get("id", "")).strip()
+    ]
+    return {
+        "status": "ok",
+        "reason": "codemaker_hub_ready",
+        "endpoint": base,
+        "model_count": len(model_ids),
+        "default_model": (
+            CODEMAKER_HUB_DEFAULT_MODEL
+            if CODEMAKER_HUB_DEFAULT_MODEL in model_ids
+            else (model_ids[0] if model_ids else CODEMAKER_HUB_DEFAULT_MODEL)
+        ),
+        "latency_ms": round((time.monotonic() - started) * 1000),
+    }
+
+
 def request_structured_json(
     req: request.Request, body: Mapping[str, Any], timeout: float, *,
     task: str, model: str, tier: str, side: str = "plugin", transport: str = "chat_completions",
+    expected_schema: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     data = None
@@ -478,7 +557,11 @@ def request_structured_json(
     try:
         with request.urlopen(req, timeout=timeout) as response:
             data = read_json_response(response, timeout_seconds=timeout, started_monotonic=started)
-        result = structured_output_from_response(data, request_body=body)
+        result = structured_output_from_response(
+            data,
+            request_body=body,
+            expected_schema=expected_schema,
+        )
         status = "ok"
         return result
     finally:

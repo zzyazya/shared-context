@@ -893,3 +893,105 @@ def test_command_receipt_is_idempotent_and_operation_checked(tmp_path: Path) -> 
         "artifact_view_revision"
     ] == 1
     assert record["record_revision"] == handle.record_revision
+
+
+def test_reconcile_same_digest_stale_bound_views_recovers_cross_route_revision_drift(
+    tmp_path: Path,
+) -> None:
+    registry = LocalArtifactRegistry(tmp_path / "home")
+    source = tmp_path / "sand-design.md"
+    source.write_text("# Sand System\nstable content\n", encoding="utf-8")
+    version = stable_full_file_version(source)
+    principal = ArtifactPrincipal("gz1270", "endpoint-a")
+
+    # Route A (design_thinking) registers, creates a route view, publishes, and binds.
+    handle_v1 = registry.resolve_or_register(
+        observation(source),
+        version,
+        ArtifactRouteClaim("design_thinking", "artifact_member", {"role": "current_spec"}),
+    )
+    view_v1 = exact_route_view(
+        registry,
+        handle_v1,
+        route_scope="design_thinking",
+        scope_ref="scope:project-1",
+        title="Sand System",
+    )
+    cmd_v1 = registry.enqueue_command(
+        handle_v1,
+        "publish_manifest",
+        principal,
+        {
+            "operation": "publish_manifest",
+            "bytes_hashed": version.bytes_hashed,
+            "file_size": version.file_size,
+            "visibility": "project",
+            "scope_ref": "scope:project-1",
+            "canonical_key": "repo:test::sand-design.md",
+            "manifest": {"route_scope": "design_thinking", "title": "Sand System"},
+            "read_scopes": ["scope:project-1"],
+            "artifact_view_id": view_v1["artifact_view_id"],
+            "artifact_view_revision": view_v1["view_revision"],
+        },
+    )
+    registry.apply_terminal_receipt(
+        {
+            "command_id": cmd_v1.command_id,
+            "command_payload_hash": cmd_v1.command_payload_hash,
+            "terminal_status": "completed",
+            "action": "create",
+            "canonical_resource_id": "cart_sand",
+            "canonical_view_id": "cview_sand",
+            "accepted_canonical_view_revision": 1,
+            "artifact_view_id": view_v1["artifact_view_id"],
+            "accepted_artifact_view_revision": 1,
+            "route_scope": "design_thinking",
+            "view_scope_ref": "scope:project-1",
+            "accepted_canonical_record_revision": 1,
+            "accepted_full_content_digest": handle_v1.full_content_digest,
+            "local_artifact_id": handle_v1.local_artifact_id,
+            "local_binding_id": handle_v1.binding_id,
+            "accepted_local_record_revision": handle_v1.record_revision,
+            "source_binding_id": "sbind_sand",
+            "binding_revision": 1,
+            "read_grant_id": "agrant_sand",
+            "read_grant_revision": 1,
+            "read_grant_scope_ref": "scope:project-1",
+            "binding_action": "created",
+            "change_cursor": 1,
+            "completed_at": "2026-01-01T00:00:00Z",
+        }
+    )
+
+    # Route B claims the exact same file without changing content digest,
+    # bumping artifact_records.record_revision from 1 -> 2.
+    handle_v2 = registry.resolve_or_register(
+        observation(source),
+        version,
+        ArtifactRouteClaim("other_route", "reference", {"tag": "x"}),
+    )
+    assert handle_v2.record_revision == 2
+    before = registry.get_record(handle_v1.local_artifact_id)
+    assert before["route_views"][view_v1["artifact_view_id"]]["source_record_revision"] == 1
+
+    # Self-healing reconciliation advances the view and queues a fresh publish_manifest.
+    rec1 = registry.reconcile_same_digest_stale_bound_views(principal)
+    assert rec1 == {"checked": 1, "reconciled": 1, "skipped": 0}
+
+    after = registry.get_record(handle_v1.local_artifact_id)
+    updated_view = after["route_views"][view_v1["artifact_view_id"]]
+    assert updated_view["source_record_revision"] == 2
+    assert updated_view["view_revision"] == 2
+
+    pending = registry.list_commands(statuses=["queued"])
+    assert len(pending) == 1
+    assert pending[0]["operation"] == "publish_manifest"
+    assert pending[0]["payload"]["local_record_revision"] == 2
+    assert pending[0]["payload"]["artifact_view_revision"] == 2
+    assert pending[0]["payload"]["artifact_view_id"] == view_v1["artifact_view_id"]
+
+    # Running reconciliation again while the command is queued is an idempotent no-op.
+    rec2 = registry.reconcile_same_digest_stale_bound_views(principal)
+    assert rec2["reconciled"] == 0
+    assert len(registry.list_commands(statuses=["queued"])) == 1
+

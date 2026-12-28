@@ -197,6 +197,12 @@ pub async fn get_services_status() -> Value {
         .as_ref()
         .and_then(|h| h.get("service_pid").and_then(|p| p.as_u64()))
         .or_else(|| sidecar_record.as_ref().and_then(|r| r.get("pid").and_then(|p| p.as_u64())));
+    let sc_host = sidecar_record
+        .as_ref()
+        .and_then(|r| r.get("host").and_then(|s| s.as_str()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     let sc_started_at = sidecar_record
         .as_ref()
         .and_then(|r| r.get("started_at").and_then(|s| s.as_str()))
@@ -210,6 +216,7 @@ pub async fn get_services_status() -> Value {
             "stopped"
         },
         "pid": sc_pid,
+        "host": sc_host,
         "port": sc_port,
         "url": sc_port.map(|p| format!("http://127.0.0.1:{p}")).unwrap_or_default(),
         "started_at": sc_started_at,
@@ -277,6 +284,29 @@ pub async fn get_services_status() -> Value {
     })
 }
 
+fn read_sidecar_bind_host(ctx: &RuntimeContext) -> Option<String> {
+    let cfg = read_json_file(&ctx.home.join("config.json"))?;
+    let configured = cfg
+        .get("owner_endpoint")
+        .and_then(|o| o.get("host"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if configured.is_some() {
+        return configured;
+    }
+    let central_enabled = cfg
+        .get("central")
+        .and_then(|c| c.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if central_enabled {
+        Some("0.0.0.0".to_string())
+    } else {
+        None
+    }
+}
+
 pub async fn control_service(target: &str, action: &str) -> Result<Value, String> {
     let target_s = target.trim().to_lowercase();
     let action_s = action.trim().to_lowercase();
@@ -290,15 +320,32 @@ pub async fn control_service(target: &str, action: &str) -> Result<Value, String
                 .client_cmd
                 .as_ref()
                 .ok_or_else(|| "shared_context_client_not_found".to_string())?;
+            let bind_host = read_sidecar_bind_host(&ctx);
+            let start_sidecar = || -> Result<Value, String> {
+                if let Some(ref host) = bind_host {
+                    run_client_cli(cmd_spec, &ctx, &["service", "start", "sidecar", "--host", host.as_str()])
+                } else {
+                    run_client_cli(cmd_spec, &ctx, &["service", "start", "sidecar"])
+                }
+            };
             if action_s == "restart" {
                 let stopped = run_client_cli(cmd_spec, &ctx, &["service", "stop", "sidecar"]);
-                let started = run_client_cli(cmd_spec, &ctx, &["service", "start", "sidecar"])?;
+                let started = start_sidecar()?;
                 return Ok(json!({
                     "status": started.get("status").cloned().unwrap_or(json!("ok")),
                     "target": "sidecar",
                     "action": "restart",
                     "stop": stopped.ok(),
                     "start": started,
+                }));
+            }
+            if action_s == "start" {
+                let out = start_sidecar()?;
+                return Ok(json!({
+                    "status": out.get("status").cloned().unwrap_or(json!("ok")),
+                    "target": "sidecar",
+                    "action": action_s,
+                    "result": out,
                 }));
             }
             let out = run_client_cli(cmd_spec, &ctx, &["service", &action_s, "sidecar"])?;

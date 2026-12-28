@@ -21,8 +21,8 @@ class StructuredOutputIncomplete(StructuredOutputError):
     """The model stopped before a complete strict response was produced."""
 
 
-LLM_API_PROTOCOLS = frozenset({"chat_completions", "responses", "codex_cli"})
-HTTP_LLM_API_PROTOCOLS = frozenset({"chat_completions", "responses"})
+LLM_API_PROTOCOLS = frozenset({"codemaker_hub", "chat_completions", "responses", "codex_cli"})
+HTTP_LLM_API_PROTOCOLS = frozenset({"codemaker_hub", "chat_completions", "responses"})
 
 
 def structured_api_url(endpoint: str, protocol: str = "chat_completions") -> str:
@@ -31,12 +31,14 @@ def structured_api_url(endpoint: str, protocol: str = "chat_completions") -> str
     if protocol == "codex_cli":
         return "codex://exec"
     normalized = endpoint.rstrip("/")
-    for suffix in ("/chat/completions", "/responses"):
+    for suffix in ("/chat/completions", "/responses", "/models"):
         if normalized.endswith(suffix):
             normalized = normalized[:-len(suffix)]
             break
     if protocol == "responses":
         return f"{normalized}/responses"
+    if protocol == "codemaker_hub":
+        return f"{normalized}/chat/completions"
     return structured_chat_completions_url(normalized)
 
 
@@ -51,6 +53,8 @@ def prepare_structured_body(
         definition = body["response_format"]["json_schema"]
         validate_strict_schema(definition["schema"])
         return dict(body)
+    if protocol == "codemaker_hub":
+        return prepare_json_object_chat_body(body)
     if protocol == "chat_completions":
         return prepare_structured_chat_body(endpoint, body)
     definition = body["response_format"]["json_schema"]
@@ -71,9 +75,14 @@ def structured_output_from_response(
     data: Mapping[str, Any],
     *,
     request_body: Mapping[str, Any],
+    expected_schema: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if "input" not in request_body:
-        return structured_output_from_chat_completion(data, request_body=request_body)
+        return structured_output_from_chat_completion(
+            data,
+            request_body=request_body,
+            expected_schema=expected_schema,
+        )
     if data.get("status") == "incomplete":
         raise StructuredOutputIncomplete("structured_response_incomplete")
     if data.get("status") != "completed" or data.get("error"):
@@ -258,10 +267,44 @@ def prepare_structured_chat_body(
     return prepared
 
 
+def prepare_json_object_chat_body(
+    body: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Adapt strict json_schema requests to response_format=json_object + schema prompt.
+
+    Used by gateways such as CodeMaker Hub local proxy (127.0.0.1:15721/v1) whose
+    proxy/upstream rejects OpenAI's nested response_format.json_schema object while
+    supporting response_format={"type": "json_object"} cleanly across all vendors.
+    """
+
+    prepared = dict(body)
+    rf = prepared.get("response_format")
+    if isinstance(rf, Mapping) and isinstance(rf.get("json_schema"), Mapping):
+        definition = rf["json_schema"]
+        schema = definition["schema"]
+        validate_strict_schema(schema)
+        schema_json = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+        schema_instruction = (
+            "\n严格输出要求：仅输出一个合法的 JSON 对象（禁止 Markdown 代码块或任何解释文字），"
+            "且必须严格匹配以下 JSON Schema（所有 required 字段必填，禁止输出额外字段）："
+            + schema_json
+        )
+        raw_messages = list(prepared.get("messages", []))
+        messages = [dict(m) for m in raw_messages if isinstance(m, Mapping)]
+        if messages and str(messages[0].get("role", "")).strip().lower() == "system":
+            messages[0]["content"] = str(messages[0].get("content", "")) + schema_instruction
+        else:
+            messages.insert(0, {"role": "system", "content": schema_instruction.strip()})
+        prepared["messages"] = messages
+    prepared["response_format"] = {"type": "json_object"}
+    return prepared
+
+
 def structured_output_from_chat_completion(
     data: Mapping[str, Any],
     *,
     request_body: Mapping[str, Any] | None = None,
+    expected_schema: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Extract one strict JSON object and surface refusal/truncation explicitly."""
 
@@ -280,7 +323,7 @@ def structured_output_from_chat_completion(
         raise StructuredOutputIncomplete(
             f"structured_output_incomplete:{finish_reason}"
         )
-    function_schema = None
+    function_schema: Mapping[str, Any] | None = None
     if request_body is not None and "tools" in request_body:
         tool_calls = message.get("tool_calls")
         if (
@@ -305,18 +348,29 @@ def structured_output_from_chat_completion(
         content = message.get("content")
     if not isinstance(content, str) or not content.strip():
         raise StructuredOutputError("structured_output_content_required")
+    stripped_content = content.strip()
+    if stripped_content in {"请在agent中使用", "请在Agent中使用", "请使用流式调用"}:
+        if "流式" in stripped_content:
+            raise StructuredOutputError("provider_model_agent_only_or_streaming_required")
+        raise StructuredOutputError("provider_model_agent_only")
+    validation_schema = function_schema or expected_schema
+    candidate_text = stripped_content
+    if not candidate_text.startswith("{"):
+        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", candidate_text, flags=re.DOTALL)
+        if fenced:
+            candidate_text = fenced.group(1).strip()
     try:
-        parsed = json.loads(content)
+        parsed = json.loads(candidate_text)
     except json.JSONDecodeError as exc:
         # DeepSeek beta strict function calling occasionally emits a stray
         # trailing closing brace (e.g. "{...}}") or a duplicate JSON object
-        # back-to-back ("{...}{...}"). When we have a closed function_schema,
+        # back-to-back ("{...}{...}"). When we have a closed schema,
         # recover the first object only if it is a dict, passes strict schema
         # validation, and trailing bytes are purely stray braces or a second
         # JSON object.
         parsed = None
-        if function_schema is not None and exc.msg == "Extra data":
-            stripped = content.lstrip()
+        if validation_schema is not None and exc.msg == "Extra data":
+            stripped = candidate_text.lstrip()
             try:
                 candidate, end_pos = json.JSONDecoder().raw_decode(stripped)
                 trailing = stripped[end_pos:].strip()
@@ -324,7 +378,7 @@ def structured_output_from_chat_completion(
                 if isinstance(candidate, dict) and (
                     is_stray_brace or trailing.startswith("{")
                 ):
-                    Draft202012Validator(function_schema).validate(candidate)
+                    Draft202012Validator(validation_schema).validate(candidate)
                     parsed = candidate
             except (json.JSONDecodeError, ValidationError):
                 parsed = None
@@ -332,9 +386,9 @@ def structured_output_from_chat_completion(
             raise StructuredOutputError("structured_output_json_invalid") from exc
     if not isinstance(parsed, dict):
         raise StructuredOutputError("structured_output_object_required")
-    if function_schema is not None:
+    if validation_schema is not None:
         try:
-            Draft202012Validator(function_schema).validate(parsed)
+            Draft202012Validator(validation_schema).validate(parsed)
         except ValidationError as exc:
             raise StructuredOutputError("structured_output_schema_invalid") from exc
     return parsed

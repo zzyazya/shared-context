@@ -11,11 +11,14 @@ from shared_context.central.steward_llm import (
     central_user_knowledge_response_schema,
 )
 from shared_context.contracts.structured_outputs import (
+    StructuredOutputError,
     StructuredOutputIncomplete,
     StructuredOutputRefusal,
+    prepare_structured_body,
     strict_object,
     strict_response_format,
     string_schema,
+    structured_api_url,
     structured_output_from_chat_completion,
     validate_strict_schema,
 )
@@ -24,13 +27,12 @@ from shared_context.plugin.design_thinking.llm import (
     design_artifact_item_response_schema,
     design_note_response_schema,
 )
+from shared_context.plugin.playbooks.llm import (
+    playbook_batch_distill_schema,
+    playbook_distill_schema,
+)
 from shared_context.plugin.plugin_llm import (
     local_extraction_response_schema,
-)
-from shared_context.plugin.user_distillation.llm import (
-    admission_schema,
-    deep_schema,
-    owner_draft_schema,
 )
 
 
@@ -56,9 +58,8 @@ def test_response_format_is_json_schema_strict() -> None:
         design_admission_response_schema(),
         design_note_response_schema(),
         design_artifact_item_response_schema(),
-        admission_schema(),
-        deep_schema(),
-        owner_draft_schema(),
+        playbook_distill_schema(),
+        playbook_batch_distill_schema(),
         central_steward_response_schema("classify_resource", {}),
         central_steward_response_schema(
             "classify_resources_batch",
@@ -158,3 +159,76 @@ def test_structured_output_recovers_deepseek_stray_closing_brace_only_when_schem
         request_body=request_body,
     )
     assert recovered == {"status": "ok"}
+
+
+def test_codemaker_hub_uses_json_object_with_schema_prompt_and_local_validation() -> None:
+    schema = strict_object({"answer": string_schema()})
+    raw_body = {
+        "model": "deepseek-flash",
+        "messages": [
+            {"role": "system", "content": "You are a calculator."},
+            {"role": "user", "content": "17+25"},
+        ],
+        "temperature": 0.0,
+        "response_format": strict_response_format("calc", schema),
+    }
+    prepared = prepare_structured_body("http://127.0.0.1:15721/v1", raw_body, "codemaker_hub")
+    assert structured_api_url("http://127.0.0.1:15721/v1", "codemaker_hub") == "http://127.0.0.1:15721/v1/chat/completions"
+    assert prepared["response_format"] == {"type": "json_object"}
+    assert "JSON Schema" in prepared["messages"][0]["content"]
+    assert '"answer"' in prepared["messages"][0]["content"]
+
+    parsed = structured_output_from_chat_completion(
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": "```json\n{\"answer\": \"42\"}\n```", "refusal": None},
+                }
+            ]
+        },
+        request_body=prepared,
+        expected_schema=schema,
+    )
+    assert parsed == {"answer": "42"}
+
+    # Missing required key fails strict local schema validation
+    with pytest.raises(StructuredOutputError, match="structured_output_schema_invalid"):
+        structured_output_from_chat_completion(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "{\"wrong\": \"42\"}", "refusal": None},
+                    }
+                ]
+            },
+            request_body=prepared,
+            expected_schema=schema,
+        )
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_code"),
+    [
+        ("请在agent中使用", "provider_model_agent_only"),
+        ("请使用流式调用", "provider_model_agent_only_or_streaming_required"),
+    ],
+)
+def test_codemaker_hub_agent_only_messages_raise_explicit_error(
+    content: str, expected_code: str
+) -> None:
+    schema = strict_object({"answer": string_schema()})
+    with pytest.raises(StructuredOutputError, match=expected_code):
+        structured_output_from_chat_completion(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": content, "refusal": None},
+                    }
+                ]
+            },
+            expected_schema=schema,
+        )
+

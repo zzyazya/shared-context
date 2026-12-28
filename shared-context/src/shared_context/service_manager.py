@@ -395,6 +395,18 @@ def preferred_sidecar_port(paths: ContextPaths) -> int:
     return int(owner.get("port", DEFAULT_SIDECAR_PORT) or DEFAULT_SIDECAR_PORT)
 
 
+def preferred_sidecar_host(paths: ContextPaths) -> str:
+    config = load_local_config(paths)
+    owner = config.get("owner_endpoint", {})
+    configured = str(owner.get("host", "") or "").strip()
+    if configured and (
+        paths.config.exists()
+        or bool(config.get("central", {}).get("enabled", False))
+    ):
+        return configured
+    return "127.0.0.1"
+
+
 def persist_sidecar_port(paths: ContextPaths, port: int) -> dict[str, Any]:
     store = JsonStore(paths)
     config = load_local_config(paths)
@@ -414,7 +426,7 @@ def persist_sidecar_port(paths: ContextPaths, port: int) -> dict[str, Any]:
 
 def start_service(
     mode: str,
-    host: str = "127.0.0.1",
+    host: str | None = None,
     port: int | None = None,
     token: str = "",
     home: Path | None = None,
@@ -423,6 +435,9 @@ def start_service(
 ) -> dict[str, Any]:
     mode = normalize_mode(mode)
     paths = ContextPaths(home, team_home)
+    resolved_host = str(host or "").strip() or (
+        preferred_sidecar_host(paths) if mode == "sidecar" else "127.0.0.1"
+    )
     try:
         with process_file_lock(
             service_launch_lock_path(paths, mode),
@@ -430,7 +445,7 @@ def start_service(
         ):
             return _start_service_owned(
                 mode,
-                host=host,
+                host=resolved_host,
                 port=port,
                 token=token,
                 paths=paths,
@@ -612,6 +627,7 @@ def _start_service_owned(
         "status": "started",
         "mode": mode,
         "pid": process.pid,
+        "host": host,
         "port": selected_port,
         "preferred_port": preferred_port,
         "port_changed": port_changed,
@@ -974,7 +990,7 @@ def _stop_service_owned(
 
 
 def start_all(
-    host: str = "127.0.0.1",
+    host: str | None = None,
     broker_port: int = DEFAULT_BROKER_PORT,
     sidecar_port: int = DEFAULT_SIDECAR_PORT,
     token: str = "",
@@ -984,7 +1000,7 @@ def start_all(
 ) -> dict[str, Any]:
     broker = start_service(
         "broker",
-        host=host,
+        host=host or "127.0.0.1",
         port=broker_port,
         token=token,
         home=home,

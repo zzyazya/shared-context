@@ -12,8 +12,11 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from ..contracts.llm_transport import (
+    CODEMAKER_HUB_DEFAULT_ENDPOINT,
+    CODEMAKER_HUB_DEFAULT_MODEL,
     compact_json,
     compose_cached_system_prompt,
+    http_llm_headers,
     int_env,
     invoke_codex_cli_structured_json,
     maybe_attach_prompt_cache_key,
@@ -73,7 +76,7 @@ class PluginLLMConfig:
 
     @property
     def api_key(self) -> str:
-        if self.api_protocol == "codex_cli":
+        if self.api_protocol in {"codex_cli", "codemaker_hub"}:
             return ""
         values = managed_plugin_values()
         return values.get(
@@ -95,6 +98,8 @@ class PluginLLMConfig:
             return True
         if not self.endpoint or not self.model:
             return False
+        if self.api_protocol == "codemaker_hub":
+            return True
         if value in {"1", "true", "on", "yes", "enabled", "auto"}:
             return self.has_api_key
         return self.has_api_key
@@ -167,6 +172,21 @@ def load_plugin_llm_config() -> PluginLLMConfig:
             enabled=values.get("SHARED_CONTEXT_PLUGIN_LLM_ENABLED", "auto"),
             timeout_seconds=120.0,
         )
+    if protocol == "codemaker_hub":
+        timeout = parse_float(values.get("SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS"), 30.0)
+        return PluginLLMConfig(
+            endpoint=values.get("SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT", "").strip() or CODEMAKER_HUB_DEFAULT_ENDPOINT,
+            model=values.get("SHARED_CONTEXT_PLUGIN_LLM_MODEL", "").strip() or CODEMAKER_HUB_DEFAULT_MODEL,
+            api_key_env=values.get(
+                "SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV",
+                "SHARED_CONTEXT_PLUGIN_LLM_API_KEY",
+            ),
+            enabled=values.get("SHARED_CONTEXT_PLUGIN_LLM_ENABLED", "auto"),
+            timeout_seconds=timeout,
+            api_protocol=protocol,
+            fast_model=values.get("SHARED_CONTEXT_PLUGIN_LLM_FAST_MODEL", "").strip(),
+            deep_model=values.get("SHARED_CONTEXT_USER_DISTILLATION_DEEP_MODEL", "").strip(),
+        )
     timeout = parse_float(values.get("SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS"), 8.0)
     return PluginLLMConfig(
         endpoint=values.get("SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT", "").strip(),
@@ -185,13 +205,20 @@ def load_plugin_llm_config() -> PluginLLMConfig:
 
 def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
     config = load_plugin_llm_config()
-    status = "ready" if config.should_try else ("missing_api_key" if not config.has_api_key else "disabled")
-    if config.api_protocol == "codex_cli" and not config.should_try:
-        status = "disabled"
-    if config.has_api_key and (not config.endpoint or not config.model):
-        status = "missing_configuration"
     if config.api_protocol not in LLM_API_PROTOCOLS:
         status = "invalid_configuration"
+    elif config.should_try:
+        status = "ready"
+    elif config.api_protocol == "codex_cli":
+        status = "disabled"
+    elif config.api_protocol == "codemaker_hub":
+        status = "missing_configuration" if (not config.endpoint or not config.model) else "disabled"
+    elif not config.has_api_key:
+        status = "missing_api_key"
+    elif not config.endpoint or not config.model:
+        status = "missing_configuration"
+    else:
+        status = "disabled"
     payload: dict[str, Any] = {
         "required": False,
         "required_for": {"project_context_enrichment": False, "design_evolution_governance": True},
@@ -200,7 +227,7 @@ def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
         "endpoint": config.endpoint,
         "chat_completions_url": (
             structured_api_url(config.endpoint, config.api_protocol)
-            if config.endpoint and config.api_protocol == "chat_completions" else ""
+            if config.endpoint and config.api_protocol in {"chat_completions", "codemaker_hub"} else ""
         ),
         "api_protocol": config.api_protocol,
         "request_url": (
@@ -215,6 +242,7 @@ def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
         "role": "client_side_extraction_and_design_governance",
         "structured_outputs": (
             "codex_cli_output_schema" if config.api_protocol == "codex_cli"
+            else "json_object_schema_validated" if config.api_protocol == "codemaker_hub"
             else "responses_json_schema_strict_required" if config.api_protocol == "responses"
             else structured_output_mode(config.endpoint)
         ),
@@ -545,7 +573,7 @@ def plugin_extraction_batch_json(
 ) -> dict[str, Any]:
     config = load_plugin_llm_config()
     if config.api_protocol != "codex_cli":
-        if not config.has_api_key:
+        if config.api_protocol != "codemaker_hub" and not config.has_api_key:
             raise PluginLLMError(f"api_key_missing:{config.api_key_env}")
         if not config.endpoint or not config.model:
             raise PluginLLMError("plugin_llm_endpoint_or_model_missing")
@@ -613,10 +641,7 @@ def plugin_extraction_batch_json(
     req = request.Request(
         structured_api_url(config.endpoint, config.api_protocol),
         data=compact_json(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {config.api_key}",
-        },
+        headers=http_llm_headers(config.api_key),
         method="POST",
     )
     try:
@@ -625,6 +650,7 @@ def plugin_extraction_batch_json(
             request_timeout = active_llm_timeout(configured_timeout)
             return request_structured_json(
                 req, body, request_timeout, task=task, tier="fast", model=model, transport=config.api_protocol,
+                expected_schema=schema if config.api_protocol == "codemaker_hub" else None,
             )
     except (
         LLMQuotaExceeded,
@@ -650,7 +676,7 @@ def plugin_extraction_batch_json(
 def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
     config = load_plugin_llm_config()
     if config.api_protocol != "codex_cli":
-        if not config.has_api_key:
+        if config.api_protocol != "codemaker_hub" and not config.has_api_key:
             raise PluginLLMError(f"api_key_missing:{config.api_key_env}")
         if not config.endpoint or not config.model:
             raise PluginLLMError("plugin_llm_endpoint_or_model_missing")
@@ -727,7 +753,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
     req = request.Request(
         structured_api_url(config.endpoint, config.api_protocol),
         data=compact_json(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"},
+        headers=http_llm_headers(config.api_key),
         method="POST",
     )
     try:
@@ -739,6 +765,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
             request_timeout = active_llm_timeout(configured_timeout)
             return request_structured_json(
                 req, body, request_timeout, task=task, tier="fast", model=model, transport=config.api_protocol,
+                expected_schema=schema if config.api_protocol == "codemaker_hub" else None,
             )
     except (
         LLMQuotaExceeded,

@@ -1434,3 +1434,84 @@ def test_stale_reused_pid_is_treated_as_stopped_and_cleaned_up(
     assert stopped["status"] == "stopped"
     assert stopped["reason"] == "not_running"
     assert not record_path.exists()
+
+
+def test_sidecar_start_honors_configured_owner_endpoint_host_and_cli_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import cli, service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    # Without config.json, isolated default remains loopback.
+    assert service_manager.preferred_sidecar_host(paths) == "127.0.0.1"
+
+    # With team config.json specifying owner_endpoint.host = 0.0.0.0,
+    # default start_service and `cli service start sidecar` must bind 0.0.0.0
+    # so Broker owner-read callbacks reach the LAN endpoint.
+    JsonStore(paths).write_json(
+        paths.config,
+        {
+            "version": 1,
+            "central": {"enabled": True, "url": "http://127.0.0.1:8766", "token": "t"},
+            "owner_endpoint": {
+                "auto_register": True,
+                "url": "http://10.0.0.2:18765",
+                "token": "ot",
+                "host": "0.0.0.0",
+                "port": 18765,
+                "advertise_host": "10.0.0.2",
+            },
+        },
+    )
+    assert service_manager.preferred_sidecar_host(paths) == "0.0.0.0"
+
+    launched: list[list[str]] = []
+
+    class DummyProc:
+        pid = 61234
+
+    def fake_popen(cmd, **_kwargs):
+        launched.append(list(cmd))
+        return DummyProc()
+
+    monkeypatch.setattr(service_manager.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(service_manager, "port_available", lambda *_args: True)
+    monkeypatch.setattr(
+        service_manager,
+        "wait_for_service_ready",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(service_manager, "process_alive", lambda _pid: False)
+
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        ["--home", str(paths.root), "--team-home", str(paths.team_root), "service", "start", "sidecar"]
+    )
+    res = cli.dispatch_sidecar_independent(args, paths=paths)
+    assert res["status"] == "started"
+    assert res["host"] == "0.0.0.0"
+    assert launched and launched[-1][launched[-1].index("--host") + 1] == "0.0.0.0"
+    record = JsonStore(paths).read_json(service_record_path(paths, "sidecar"), {})
+    assert record["host"] == "0.0.0.0"
+
+    # Explicit --host 127.0.0.1 must still override config.json.
+    service_record_path(paths, "sidecar").unlink()
+    args_explicit = parser.parse_args(
+        [
+            "--home",
+            str(paths.root),
+            "--team-home",
+            str(paths.team_root),
+            "service",
+            "start",
+            "sidecar",
+            "--host",
+            "127.0.0.1",
+        ]
+    )
+    res2 = cli.dispatch_sidecar_independent(args_explicit, paths=paths)
+    assert res2["status"] == "started"
+    assert res2["host"] == "127.0.0.1"
+    assert launched[-1][launched[-1].index("--host") + 1] == "127.0.0.1"
+

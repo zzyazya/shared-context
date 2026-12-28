@@ -17,7 +17,7 @@ from ..contracts.http_client import (
 from ..contracts.models import Identity
 from ..contracts.models import LocalPolicies
 from ..contracts.utils import now_iso, stable_id
-from .artifact_registry import ArtifactHandle, LocalArtifactRegistry
+from .artifact_registry import ArtifactHandle, ArtifactPrincipal, LocalArtifactRegistry
 from .generated_assets import (
     GeneratedChangeFeedGapError,
     GeneratedChangeProposal,
@@ -448,6 +448,15 @@ class GovernanceSyncService:
         submitted = 0
         receipts = 0
         if target_command_ids is None:
+            reconcile_fn = getattr(
+                self.artifact_registry,
+                "reconcile_same_digest_stale_bound_views",
+                None,
+            )
+            if callable(reconcile_fn):
+                reconcile_fn(
+                    ArtifactPrincipal(principal.user_id, principal.endpoint_id)
+                )
             target_commands: list[dict[str, Any]] | None = None
             commands = self.artifact_registry.list_commands(
                 statuses=sorted(_ARTIFACT_NON_TERMINAL_STATUSES)

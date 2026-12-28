@@ -560,3 +560,94 @@ def test_central_codex_cli_covers_all_extraction_paths_and_doctor(tmp_path, monk
     assert failed_doctor["status"] == "unreachable"
     assert failed_doctor["connection"]["status"] == "failed"
     assert "codex_cli_auth_failed" in failed_doctor["connection"]["reason"]
+
+
+def test_codemaker_hub_is_default_keyless_protocol_for_plugin_and_central(tmp_path, monkeypatch):
+    from shared_context.central import steward_llm
+    from shared_context.plugin.plugin_llm import plugin_llm_doctor
+
+    monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path))
+    monkeypatch.setenv("SHARED_CONTEXT_ENV_FILE", str(tmp_path / "member.env"))
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "member")
+    monkeypatch.delenv("SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL", raising=False)
+    monkeypatch.delenv("SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT", raising=False)
+    monkeypatch.delenv("SHARED_CONTEXT_PLUGIN_LLM_MODEL", raising=False)
+    monkeypatch.delenv("SHARED_CONTEXT_PLUGIN_LLM_API_KEY", raising=False)
+
+    # Fresh install defaults to codemaker_hub without creating files
+    fresh = member_settings.member_settings_status(tmp_path)
+    assert fresh["api_protocol"] == "codemaker_hub"
+    assert fresh["endpoint_defaults"]["codemaker_hub"] == "http://127.0.0.1:15721/v1"
+    assert fresh["model_defaults"]["codemaker_hub"] == "deepseek-flash"
+
+    # Switching from a keyed OpenAI endpoint to codemaker_hub succeeds without requiring a new API key
+    member_settings.save_member_settings(tmp_path, {
+        "api_protocol": "chat_completions",
+        "endpoint": "https://api.deepseek.com",
+        "model": "deepseek-v4-pro",
+        "api_key": "old-deepseek-key",
+    })
+    switched = member_settings.save_member_settings(tmp_path, {
+        "api_protocol": "codemaker_hub",
+    })
+    assert switched["status"] == "ok"
+    assert switched["api_protocol"] == "codemaker_hub"
+    assert switched["endpoint"] == "http://127.0.0.1:15721/v1"
+    assert switched["model"] == "deepseek-flash"
+
+    plugin_cfg = load_plugin_llm_config()
+    assert plugin_cfg.api_protocol == "codemaker_hub"
+    assert plugin_cfg.endpoint == "http://127.0.0.1:15721/v1"
+    assert plugin_cfg.model == "deepseek-flash"
+    assert plugin_cfg.api_key == ""
+    assert plugin_cfg.should_try
+    p_doc = plugin_llm_doctor()
+    assert p_doc["status"] == "ready"
+    assert p_doc["structured_outputs"] == "json_object_schema_validated"
+    assert p_doc["request_url"] == "http://127.0.0.1:15721/v1/chat/completions"
+
+    central_cfg = steward_llm.load_llm_config()
+    assert central_cfg.api_protocol == "codemaker_hub"
+    assert central_cfg.endpoint == "http://127.0.0.1:15721/v1"
+    assert central_cfg.model == "deepseek-flash"
+    assert central_cfg.api_key == ""
+    steward_llm.require_llm_configuration(central_cfg)
+    c_doc = steward_llm.llm_doctor()
+    assert c_doc["status"] == "ready"
+    assert c_doc["structured_outputs"] == "json_object_schema_validated"
+    assert c_doc["request_url"] == "http://127.0.0.1:15721/v1/chat/completions"
+
+    # Central request sends no Authorization header and passes expected_schema
+    captured: dict[str, object] = {}
+
+    def fake_request_structured(req, body, timeout, **kwargs):
+        captured["url"] = req.full_url
+        captured["auth"] = req.headers.get("Authorization")
+        captured["body"] = body
+        captured["kwargs"] = kwargs
+        return {
+            "schema_version": "central_steward.v2",
+            "summary": "hub ok",
+            "tags": [],
+            "intents": [],
+            "examples": [],
+            "view_route": "capabilities",
+            "reason": "ok",
+            "recommend_reason": "ok",
+            "applicability": [],
+            "anti_applicability": [],
+            "risk_flags": [],
+            "confidence": 0.9,
+            "maintenance_actions": [],
+            "duplicate_hint": {"resource_ids": [], "confidence": 0.0, "reason": ""},
+        }
+
+    monkeypatch.setattr(steward_llm, "request_structured_json", fake_request_structured)
+    res = steward_llm.central_steward_json("classify_resource", {"resource": {"resource_id": "r1"}})
+    assert res["summary"] == "hub ok"
+    assert captured["url"] == "http://127.0.0.1:15721/v1/chat/completions"
+    assert captured["auth"] is None
+    assert captured["body"]["response_format"] == {"type": "json_object"}
+    assert captured["kwargs"]["transport"] == "codemaker_hub"
+    assert isinstance(captured["kwargs"]["expected_schema"], dict)
+

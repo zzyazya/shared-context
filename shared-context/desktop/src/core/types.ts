@@ -79,6 +79,8 @@ export interface LlmSettingsData {
   fast_model?: string;
   deep_model?: string;
   endpoint_defaults?: Record<string, string>;
+  model_defaults?: Record<string, string>;
+  recommended_codemaker_hub_models?: string[];
   enabled: string;
   api_key_present: boolean;
 }
@@ -88,6 +90,16 @@ export interface CodexCliStatus {
   reason?: string;
   executable?: string;
   default_model?: string;
+}
+
+export interface CodemakerHubStatus {
+  status: string;
+  reason?: string;
+  endpoint?: string;
+  model_count?: number;
+  default_model?: string;
+  latency_ms?: number;
+  http_status?: number;
 }
 
 export interface LlmUsageSummary {
@@ -125,6 +137,7 @@ export interface BootstrapSnapshot {
   policies: LocalPolicies;
   llm_settings: LlmSettingsData;
   codex_cli: CodexCliStatus;
+  codemaker_hub?: CodemakerHubStatus;
   agents: AgentInfo[];
   workspaces: WorkspaceRecord[];
   unread_notifications: number;
@@ -135,6 +148,7 @@ export interface SidecarServiceState {
   running: boolean;
   status: string;
   pid?: number | null;
+  host?: string;
   port?: number | null;
   url?: string;
   started_at?: string;

@@ -549,7 +549,11 @@ def build_parser() -> argparse.ArgumentParser:
     service_sub = service.add_subparsers(dest="service_command", required=True)
     service_start = service_sub.add_parser("start")
     service_start.add_argument("mode", choices=["all", "central", "broker", "sidecar"])
-    service_start.add_argument("--host", default="127.0.0.1")
+    service_start.add_argument(
+        "--host",
+        default="",
+        help="Bind host (sidecar defaults to config owner_endpoint.host, else 127.0.0.1)",
+    )
     service_start.add_argument("--broker-port", type=int, default=8766)
     service_start.add_argument("--sidecar-port", type=int, default=8765, help="Preferred sidecar port; auto-falls back if occupied")
     service_start.add_argument("--port", type=int, default=0, help="Preferred port for single-mode start")
@@ -1021,9 +1025,10 @@ def dispatch_sidecar_independent(
     if command == "service":
         if args.service_command == "start":
             auto_port = not bool(getattr(args, "no_auto_port", False))
+            explicit_host = str(args.host or "").strip() or None
             if args.mode == "all":
                 return start_all(
-                    host=args.host,
+                    host=explicit_host,
                     broker_port=args.broker_port,
                     sidecar_port=args.sidecar_port,
                     token=args.token,
@@ -1038,7 +1043,7 @@ def dispatch_sidecar_independent(
             )
             return start_service(
                 args.mode,
-                host=args.host,
+                host=explicit_host,
                 port=port,
                 token=args.token,
                 home=home,

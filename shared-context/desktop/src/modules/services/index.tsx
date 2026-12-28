@@ -164,9 +164,9 @@ function ServicesView() {
             </div>
           </div>
           <div>
-            <div className="text-xs text-[var(--text-muted)]">本地监听地址</div>
+            <div className="text-xs text-[var(--text-muted)]">监听地址</div>
             <div className="font-mono text-[15px] font-semibold mt-1 text-[var(--text)] selectable">
-              {sc?.port ? `127.0.0.1:${sc.port}` : "—"}
+              {sc?.port ? `${sc.host || "127.0.0.1"}:${sc.port}` : "—"}
             </div>
           </div>
           <div>
