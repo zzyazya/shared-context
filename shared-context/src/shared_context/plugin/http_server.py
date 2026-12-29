@@ -341,6 +341,31 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             except Exception:
                 continue
 
+    def run_client_auto_update_worker() -> None:
+        if os.environ.get("SHARED_CONTEXT_DISABLE_CLIENT_AUTO_UPDATE", "").strip() in {"1", "true", "yes"}:
+            return
+        from .client_auto_updater import (
+            CLIENT_AUTO_UPDATE_INTERVAL_SECONDS,
+            CLIENT_AUTO_UPDATE_STARTUP_DELAY_SECONDS,
+            check_and_apply_client_auto_update,
+        )
+
+        # Wait briefly on startup so Workbench (if open) leads; thereafter poll every 3 min
+        if server.maintenance_stop_event.wait(CLIENT_AUTO_UPDATE_STARTUP_DELAY_SECONDS):
+            return
+        while not server.maintenance_stop_event.is_set():
+            try:
+                res = check_and_apply_client_auto_update(
+                    home=sidecar.state.paths.home,
+                    team_home=sidecar.state.paths.team_root,
+                )
+                if res.get("status") == "restarting":
+                    return
+            except Exception:
+                pass
+            if server.maintenance_stop_event.wait(CLIENT_AUTO_UPDATE_INTERVAL_SECONDS):
+                return
+
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/desktop" or path.startswith("/desktop/"):
             return desktop_api.handle_get(path)
@@ -723,6 +748,11 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             threading.Thread(
                 target=run_collaboration_poll_worker,
                 name="shared-context-collaboration-poll",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=run_client_auto_update_worker,
+                name="shared-context-client-auto-updater",
                 daemon=True,
             ),
         )

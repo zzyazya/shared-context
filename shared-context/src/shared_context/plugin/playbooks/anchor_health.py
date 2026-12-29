@@ -31,6 +31,13 @@ ANCHOR_HEALTH_INTERVAL_SECONDS = 6 * 3600.0
 _GIT_LS_TREE_TIMEOUT = 8.0
 _SCRIPT_EXTS = frozenset({".py", ".ps1", ".bat", ".sh", ".js", ".ts", ".lua", ".cs", ".cmd"})
 _SKILL_RULE_EXTS = frozenset({".md", ".mdc", ".txt", ".yaml", ".yml", ".json"})
+_GLOBAL_AGENT_DIR_PREFIXES = (
+    ".agents/",
+    ".codex/",
+    ".cursor/",
+    ".claude/",
+    ".gemini/",
+)
 _ALLOWED_EXPORT_PREFIXES = (
     ".agents/skills/",
     ".cursor/rules/",
@@ -105,6 +112,65 @@ def _run_git_stdout(repo_root: Path, args: list[str]) -> tuple[int, str]:
         return -1, ""
 
 
+def _path_in_tree(anchor_lower: str, tree_paths: set[str]) -> bool:
+    """Match exact repo-relative path or full path-segment suffix (for monorepo/sub-package commands)."""
+    if not anchor_lower or not tree_paths:
+        return False
+    if anchor_lower in tree_paths:
+        return True
+    suffix = "/" + anchor_lower
+    return any(p.endswith(suffix) for p in tree_paths)
+
+
+def _is_user_global_skill_anchor(anchor: str, user_home: Path | None) -> bool:
+    """Return True when ``anchor`` resolves to a user-global agent skill/rule outside the repo."""
+    if user_home is None:
+        return False
+    lowered = anchor.casefold()
+    if not lowered.startswith(_GLOBAL_AGENT_DIR_PREFIXES):
+        return False
+    try:
+        candidate = (user_home / Path(*anchor.split("/"))).resolve()
+        return candidate.is_relative_to(user_home.resolve()) and candidate.is_file()
+    except OSError:
+        return False
+
+
+def _is_untracked_local_file(repo_root: Path, anchor: str, head_paths: set[str]) -> bool:
+    """Return True when ``anchor`` is a brand-new local file not yet committed to HEAD."""
+    anchor_lower = anchor.casefold()
+    if _path_in_tree(anchor_lower, head_paths):
+        return False
+    try:
+        candidate = (repo_root / Path(*anchor.split("/"))).resolve()
+        if candidate.is_relative_to(repo_root) and candidate.is_file():
+            return True
+    except OSError:
+        pass
+    # Also check one-level subdirectories for nested packages (e.g. shared-context/scripts/foo.py)
+    try:
+        for child in repo_root.iterdir():
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            nested = (child / Path(*anchor.split("/"))).resolve()
+            if nested.is_relative_to(repo_root) and nested.is_file():
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _list_tree_paths_for_ref(repo_root: Path, ref_name: str) -> set[str]:
+    rc, tree_out = _run_git_stdout(repo_root, ["ls-tree", "-r", "--name-only", ref_name])
+    if rc != 0:
+        return set()
+    return {
+        line.strip().replace("\\", "/").strip("/").casefold()
+        for line in tree_out.splitlines()
+        if line.strip()
+    }
+
+
 def list_git_tree_paths(repo_root: Path) -> tuple[str, set[str]]:
     """Return ``(ref_name, casefolded_posix_paths)`` from ``origin/HEAD`` or ``HEAD``."""
     root = Path(repo_root).expanduser().resolve()
@@ -120,23 +186,30 @@ def list_git_tree_paths(repo_root: Path) -> tuple[str, set[str]]:
     if not chosen_ref:
         return "", set()
 
-    rc, tree_out = _run_git_stdout(root, ["ls-tree", "-r", "--name-only", chosen_ref])
-    if rc != 0:
+    paths = _list_tree_paths_for_ref(root, chosen_ref)
+    if not paths:
         return "", set()
-    paths = {
-        line.strip().replace("\\", "/").strip("/").casefold()
-        for line in tree_out.splitlines()
-        if line.strip()
-    }
     return chosen_ref, paths
 
 
 def evaluate_playbooks_anchor_health(
     repo_root: Path,
     playbooks: Sequence[Mapping[str, Any]],
+    *,
+    user_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Compare all repo-relative anchors in ``playbooks`` against ``origin/HEAD`` (0 LLM)."""
-    ref_name, tree_paths = list_git_tree_paths(repo_root)
+    """Compare all repo-relative anchors in ``playbooks`` against ``origin/HEAD`` (0 LLM).
+
+    Avoids false positives while staying immune to stale local checkouts:
+    - Matches exact repo paths AND full segment suffixes (e.g. ``scripts/foo.py``
+      executed inside ``shared-context/`` matches ``shared-context/scripts/foo.py``).
+    - Skips user-global skills installed under ``~/.agents/``, ``~/.codex/``, etc.
+    - Skips brand-new untracked files or files added in local commits strictly ahead
+      of ``origin/HEAD`` (``git merge-base --is-ancestor <origin_ref> HEAD``), while
+      still flagging anchors deleted on ``origin/HEAD`` on a stale local branch.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    ref_name, tree_paths = list_git_tree_paths(root)
     if not ref_name or not tree_paths:
         return {
             "status": "skipped",
@@ -145,9 +218,21 @@ def evaluate_playbooks_anchor_health(
             "reports": [],
         }
 
+    resolved_home = (
+        Path(user_home).expanduser()
+        if user_home is not None
+        else Path.home()
+    )
+    head_paths: set[str] = tree_paths if ref_name == "HEAD" else _list_tree_paths_for_ref(root, "HEAD")
+    local_ahead_of_origin = False
+    if ref_name != "HEAD":
+        rc_anc, _ = _run_git_stdout(root, ["merge-base", "--is-ancestor", ref_name, "HEAD"])
+        local_ahead_of_origin = rc_anc == 0
+
     reports: list[dict[str, Any]] = []
     missing_total = 0
     present_total = 0
+    skipped_total = 0
     for pb in playbooks:
         if not isinstance(pb, Mapping):
             continue
@@ -160,21 +245,27 @@ def evaluate_playbooks_anchor_health(
         missing: list[str] = []
         present: list[str] = []
         for anchor in anchors:
-            if anchor.casefold() in tree_paths:
+            anchor_lower = anchor.casefold()
+            if _path_in_tree(anchor_lower, tree_paths):
                 present.append(anchor)
                 present_total += 1
+            elif _is_user_global_skill_anchor(anchor, resolved_home):
+                skipped_total += 1
+            elif local_ahead_of_origin and _path_in_tree(anchor_lower, head_paths):
+                skipped_total += 1
+            elif _is_untracked_local_file(root, anchor, head_paths):
+                skipped_total += 1
             else:
                 missing.append(anchor)
                 missing_total += 1
-        if missing or present:
-            reports.append(
-                {
-                    "playbook_id": pb_id,
-                    "ref_name": ref_name,
-                    "missing_anchors": missing,
-                    "present_anchors": present,
-                }
-            )
+        reports.append(
+            {
+                "playbook_id": pb_id,
+                "ref_name": ref_name,
+                "missing_anchors": missing,
+                "present_anchors": present,
+            }
+        )
 
     return {
         "status": "ok",
@@ -183,6 +274,7 @@ def evaluate_playbooks_anchor_health(
         "evaluated_playbooks": len(reports),
         "missing_total": missing_total,
         "present_total": present_total,
+        "skipped_total": skipped_total,
         "reports": reports,
     }
 

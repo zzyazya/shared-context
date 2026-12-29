@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AutoUpdateEventPayload,
   BootstrapSnapshot,
   BundlePreviewData,
   BundleProbeData,
@@ -115,6 +116,11 @@ export async function runHostBrokerAction(
 
 export async function setCloseToTray(enabled: boolean): Promise<Record<string, unknown>> {
   return invoke("set_close_to_tray", { enabled });
+}
+
+export async function setAutoUpdate(enabled: boolean): Promise<Record<string, unknown>> {
+  if (!isTauriRuntime()) return { status: "browser_preview", auto_update: enabled };
+  return invoke("set_auto_update", { enabled });
 }
 
 export async function setWindowTheme(theme: "dark" | "light"): Promise<void> {
@@ -253,6 +259,7 @@ export async function subscribeTauriEvents(handlers: {
   onNavigate?: (payload: { moduleId: string; params?: Record<string, string> }) => void;
   onUnityProjectHint?: (payload: { projectPath: string }) => void;
   onUpdateProgress?: (payload: UpdateProgressPayload) => void;
+  onAutoUpdateEvent?: (payload: AutoUpdateEventPayload) => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const unlisteners: UnlistenFn[] = [];
@@ -270,6 +277,9 @@ export async function subscribeTauriEvents(handlers: {
   }
   if (handlers.onUpdateProgress) {
     unlisteners.push(await listen("update-progress", (ev) => handlers.onUpdateProgress?.(ev.payload as never)));
+  }
+  if (handlers.onAutoUpdateEvent) {
+    unlisteners.push(await listen("auto-update-event", (ev) => handlers.onAutoUpdateEvent?.(ev.payload as never)));
   }
   return () => {
     for (const un of unlisteners) un();

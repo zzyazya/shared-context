@@ -8,13 +8,215 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
+
+const AUTO_UPDATE_STARTUP_DELAY_SECS: u64 = 2;
+const AUTO_UPDATE_POLL_INTERVAL_SECS: u64 = 120;
+const AUTO_UPDATE_COOLDOWN_SECS: u64 = 600;
+const AUTO_UPDATE_MAX_CONSECUTIVE_ATTEMPTS: u64 = 2;
+const HOT_UPDATE_LOCK_STALE_SECS: u64 = 600;
+
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct UpdateProgressGuard;
+
+impl UpdateProgressGuard {
+    fn try_acquire() -> Option<Self> {
+        if UPDATE_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for UpdateProgressGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+struct HotUpdateFileLock {
+    path: PathBuf,
+}
+
+impl HotUpdateFileLock {
+    fn try_acquire(mcp_root: &Path) -> Option<Self> {
+        let _ = fs::create_dir_all(mcp_root);
+        let path = mcp_root.join("hot-update.lock");
+        if let Ok(meta) = fs::metadata(&path) {
+            let is_stale = meta
+                .modified()
+                .ok()
+                .and_then(|m| SystemTime::now().duration_since(m).ok())
+                .map(|d| d.as_secs() >= HOT_UPDATE_LOCK_STALE_SECS)
+                .unwrap_or(true);
+            if is_stale {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        let now_secs = now_unix_secs();
+        let _ = write!(
+            file,
+            "{{\"owner\":\"workbench\",\"pid\":{},\"epoch\":{}}}\n",
+            std::process::id(),
+            now_secs
+        );
+        Some(Self { path })
+    }
+}
+
+impl Drop for HotUpdateFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn auto_update_state_path(mcp_root: &Path) -> PathBuf {
+    mcp_root.join("auto-update-state.json")
+}
+
+fn attempt_key_from_check(check: &Value) -> String {
+    let remote = check.get("remote");
+    let build = remote
+        .and_then(|r| r.get("build_number"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let wb_sha: String = remote
+        .and_then(|r| r.get("artifacts"))
+        .and_then(|a| a.get("workbench"))
+        .and_then(|w| w.get("sha256"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(12)
+        .collect();
+    let cli_sha: String = remote
+        .and_then(|r| r.get("artifacts"))
+        .and_then(|a| a.get("client"))
+        .and_then(|c| c.get("sha256"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(12)
+        .collect();
+    format!("workbench:b{build}:{wb_sha}:{cli_sha}")
+}
+
+fn is_loop_guard_tripped(mcp_root: &Path, key: &str) -> (bool, bool) {
+    let Some(state) = read_json_file(&auto_update_state_path(mcp_root)) else {
+        return (false, false);
+    };
+    let last_key = state
+        .get("last_attempt_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if last_key != key {
+        return (false, false);
+    }
+    let attempts = state
+        .get("consecutive_attempts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let last_epoch = state
+        .get("last_attempt_epoch")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let paused = attempts >= AUTO_UPDATE_MAX_CONSECUTIVE_ATTEMPTS;
+    let in_cooldown = now_unix_secs().saturating_sub(last_epoch) < AUTO_UPDATE_COOLDOWN_SECS;
+    (paused, in_cooldown)
+}
+
+fn record_auto_update_attempt(mcp_root: &Path, key: &str) {
+    let path = auto_update_state_path(mcp_root);
+    let mut obj = read_json_file(&path)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let prev_key = obj
+        .get("last_attempt_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let prev_attempts = if prev_key == key {
+        obj.get("consecutive_attempts")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    obj.insert("last_attempt_key".into(), json!(key));
+    obj.insert("consecutive_attempts".into(), json!(prev_attempts + 1));
+    obj.insert("last_attempt_epoch".into(), json!(now_unix_secs()));
+    let _ = write_json_atomic(&path, &Value::Object(obj));
+}
+
+fn record_auto_update_synced(mcp_root: &Path, build_number: u64) {
+    let path = auto_update_state_path(mcp_root);
+    let mut obj = read_json_file(&path)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let had_attempts = obj
+        .get("consecutive_attempts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        > 0;
+    let prev_build = obj
+        .get("last_synced_build")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if !had_attempts && prev_build == build_number {
+        return;
+    }
+    obj.insert("consecutive_attempts".into(), json!(0));
+    obj.insert("last_attempt_key".into(), json!(""));
+    obj.insert("last_error".into(), json!(""));
+    if build_number > 0 {
+        obj.insert("last_synced_build".into(), json!(build_number));
+    }
+    let _ = write_json_atomic(&path, &Value::Object(obj));
+}
+
+fn record_auto_update_error(mcp_root: &Path, err: &str) {
+    let path = auto_update_state_path(mcp_root);
+    let mut obj = read_json_file(&path)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("last_error".into(), json!(err));
+    obj.insert("last_error_epoch".into(), json!(now_unix_secs()));
+    let _ = write_json_atomic(&path, &Value::Object(obj));
+}
+
+pub fn reset_auto_update_loop_guard() {
+    let ctx = resolve_runtime();
+    let path = auto_update_state_path(&ctx.mcp_root);
+    if let Some(mut obj) = read_json_file(&path).and_then(|v| v.as_object().cloned()) {
+        obj.insert("consecutive_attempts".into(), json!(0));
+        obj.insert("last_attempt_key".into(), json!(""));
+        obj.insert("last_error".into(), json!(""));
+        let _ = write_json_atomic(&path, &Value::Object(obj));
+    }
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -425,10 +627,12 @@ pub async fn check_for_updates() -> Value {
     let ctx = resolve_runtime();
     let local = local_installed_state(&ctx);
     let storage = get_storage_stats_for(&ctx.mcp_root);
+    let auto_update = services::read_auto_update(&ctx);
     let Some((central_url, token)) = resolve_central_connection(&ctx) else {
         return json!({
             "status": "not_configured",
             "update_available": false,
+            "auto_update": auto_update,
             "reason": "central_not_configured",
             "local": local,
             "storage": storage,
@@ -573,16 +777,32 @@ pub async fn check_for_updates() -> Value {
         }
     }
 
-    json!({
+    let auto_update = services::read_auto_update(&ctx);
+    let update_available = wb_needs_update || cli_needs_update;
+    let mut result = json!({
         "status": "ok",
-        "update_available": wb_needs_update || cli_needs_update,
+        "update_available": update_available,
         "workbench_needs_update": wb_needs_update,
         "client_needs_update": cli_needs_update,
         "download_bytes": download_bytes,
+        "auto_update": auto_update,
         "local": local_enriched,
         "remote": release,
         "storage": storage,
-    })
+    });
+    if !update_available {
+        record_auto_update_synced(&ctx.mcp_root, remote_build);
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("auto_update_paused".into(), json!(false));
+        }
+    } else {
+        let key = attempt_key_from_check(&result);
+        let (paused, _cooldown) = is_loop_guard_tripped(&ctx.mcp_root, &key);
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("auto_update_paused".into(), json!(paused));
+        }
+    }
+    result
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: &str, percent: u8) {
@@ -703,6 +923,7 @@ fn swap_and_relaunch_workbench(
     mcp_root: &Path,
     build_number: u64,
     release_id: &str,
+    start_hidden: bool,
 ) -> Result<(), String> {
     let stable_dir = target_exe
         .parent()
@@ -739,9 +960,11 @@ fn swap_and_relaunch_workbench(
     // Spawn the newly activated workbench binary directly; it waits for current_pid
     // before initializing Tauri single-instance and deletes shared-context-workbench.old.exe.
     let mut cmd = Command::new(target_exe);
-    cmd.arg("--wait-pid")
-        .arg(current_pid.to_string())
-        .current_dir(stable_dir)
+    cmd.arg("--wait-pid").arg(current_pid.to_string());
+    if start_hidden {
+        cmd.arg("--start-hidden");
+    }
+    cmd.current_dir(stable_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -759,11 +982,25 @@ fn swap_and_relaunch_workbench(
     _mcp_root: &Path,
     _build_number: u64,
     _release_id: &str,
+    _start_hidden: bool,
 ) -> Result<(), String> {
     Err("hot_update_windows_only".into())
 }
 
 pub async fn apply_hot_update(app: AppHandle) -> Result<Value, String> {
+    reset_auto_update_loop_guard();
+    apply_hot_update_inner(app, false).await
+}
+
+async fn apply_hot_update_inner(app: AppHandle, auto_mode: bool) -> Result<Value, String> {
+    let Some(_mem_guard) = UpdateProgressGuard::try_acquire() else {
+        return Ok(json!({ "status": "already_updating", "message": "已有更新任务正在进行中" }));
+    };
+    let ctx = resolve_runtime();
+    let Some(_file_lock) = HotUpdateFileLock::try_acquire(&ctx.mcp_root) else {
+        return Ok(json!({ "status": "already_updating", "message": "另一进程正在执行热更" }));
+    };
+
     emit_progress(&app, "checking", "正在核对中央服最新版本…", 5);
     let check = check_for_updates().await;
     if check.get("status").and_then(|v| v.as_str()) != Some("ok") {
@@ -777,7 +1014,33 @@ pub async fn apply_hot_update(app: AppHandle) -> Result<Value, String> {
         return Ok(json!({ "status": "up_to_date", "message": "当前已是最新版本" }));
     }
 
-    let ctx = resolve_runtime();
+    let attempt_key = attempt_key_from_check(&check);
+    if auto_mode {
+        let (paused, in_cooldown) = is_loop_guard_tripped(&ctx.mcp_root, &attempt_key);
+        if paused {
+            let _ = app.emit(
+                "auto-update-event",
+                json!({
+                    "status": "paused_loop_guard",
+                    "build_number": check["remote"]["build_number"],
+                }),
+            );
+            return Ok(json!({ "status": "skipped_loop_guard" }));
+        }
+        if in_cooldown {
+            return Ok(json!({ "status": "skipped_cooldown" }));
+        }
+        record_auto_update_attempt(&ctx.mcp_root, &attempt_key);
+        let _ = app.emit(
+            "auto-update-event",
+            json!({
+                "status": "started",
+                "build_number": check["remote"]["build_number"],
+                "workbench_needs_update": check["workbench_needs_update"],
+                "client_needs_update": check["client_needs_update"],
+            }),
+        );
+    }
     let (central_url, token) =
         resolve_central_connection(&ctx).ok_or_else(|| "central_not_configured".to_string())?;
     let remote = check
@@ -990,7 +1253,25 @@ pub async fn apply_hot_update(app: AppHandle) -> Result<Value, String> {
             }),
         );
 
+        let start_hidden = auto_mode
+            && !app
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(true);
+
         emit_progress(&app, "relaunching", "校验通过，正在切换并重启工作台…", 96);
+        if auto_mode {
+            let _ = app.emit(
+                "auto-update-event",
+                json!({
+                    "status": "relaunching",
+                    "build_number": build_number,
+                    "version": version,
+                    "workbench_updated": true,
+                    "client_updated": client_updated,
+                }),
+            );
+        }
         swap_and_relaunch_workbench(
             std::process::id(),
             &new_exe,
@@ -998,11 +1279,12 @@ pub async fn apply_hot_update(app: AppHandle) -> Result<Value, String> {
             &ctx.mcp_root,
             build_number,
             &release_id,
+            start_hidden,
         )?;
 
         let app_exit = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
             crate::APP_EXITING.store(true, Ordering::SeqCst);
             app_exit.exit(0);
         });
@@ -1016,7 +1298,20 @@ pub async fn apply_hot_update(app: AppHandle) -> Result<Value, String> {
         }));
     }
 
+    record_auto_update_synced(&ctx.mcp_root, build_number);
     emit_progress(&app, "done", "热更完成！", 100);
+    if auto_mode {
+        let _ = app.emit(
+            "auto-update-event",
+            json!({
+                "status": "updated",
+                "build_number": build_number,
+                "version": version,
+                "workbench_updated": false,
+                "client_updated": client_updated,
+            }),
+        );
+    }
     Ok(json!({
         "status": "ok",
         "workbench_updated": false,
@@ -1024,4 +1319,40 @@ pub async fn apply_hot_update(app: AppHandle) -> Result<Value, String> {
         "build_number": build_number,
         "version": version,
     }))
+}
+
+pub fn spawn_auto_update_loop(app: AppHandle) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(AUTO_UPDATE_STARTUP_DELAY_SECS)).await;
+        loop {
+            if crate::APP_EXITING.load(Ordering::SeqCst) {
+                break;
+            }
+            let ctx = resolve_runtime();
+            if services::read_auto_update(&ctx) && !UPDATE_IN_PROGRESS.load(Ordering::SeqCst) {
+                let check = check_for_updates().await;
+                if check.get("status").and_then(|v| v.as_str()) == Some("ok")
+                    && check.get("update_available").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    if let Err(err) = apply_hot_update_inner(app.clone(), true).await {
+                        record_auto_update_error(&ctx.mcp_root, &err);
+                        let _ = app.emit(
+                            "auto-update-event",
+                            json!({
+                                "status": "error",
+                                "reason": err,
+                            }),
+                        );
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(AUTO_UPDATE_POLL_INTERVAL_SECS)).await;
+        }
+    });
 }

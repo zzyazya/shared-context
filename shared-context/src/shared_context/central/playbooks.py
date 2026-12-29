@@ -178,6 +178,7 @@ class CentralPlaybooksService:
         now = time.time() if now_epoch is None else float(now_epoch)
         accepted = 0
         touched_ids: set[str] = set()
+        submitted_ids: set[str] = set()
         rows_to_write: list[tuple[str, str, str, int, int, str, float]] = []
 
         for item in list(reports or [])[:200]:
@@ -195,6 +196,7 @@ class CentralPlaybooksService:
                 continue
             if not self._can_read_meta(principal, doc.frontmatter, authorized_projects):
                 continue
+            submitted_ids.add(pb_id)
             doc_proj = str(doc.frontmatter.get("project_id") or "")
             is_maint = int(bool(is_admin or (doc_proj and doc_proj in maint_set)))
             ref_name = str(item.get("ref_name") or "origin/HEAD").strip()[:64]
@@ -211,22 +213,28 @@ class CentralPlaybooksService:
                     accepted += 1
                     touched_ids.add(pb_id)
 
-        if rows_to_write:
+        if submitted_ids:
             with runtime_sqlite_transaction(self.anchor_health_db_path) as db:
                 db.executemany(
-                    """
-                    INSERT OR REPLACE INTO playbook_anchor_reports(
-                        playbook_id, anchor_path, reporter_user_id, is_maintainer, missing, ref_name, updated_at_epoch
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows_to_write,
+                    "DELETE FROM playbook_anchor_reports WHERE playbook_id=? AND reporter_user_id=?",
+                    [(pb_id, principal.user_id) for pb_id in sorted(submitted_ids)],
                 )
+                if rows_to_write:
+                    db.executemany(
+                        """
+                        INSERT OR REPLACE INTO playbook_anchor_reports(
+                            playbook_id, anchor_path, reporter_user_id, is_maintainer, missing, ref_name, updated_at_epoch
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows_to_write,
+                    )
 
-        stale_map = self._stale_anchors_map(sorted(touched_ids)) if touched_ids else {}
+        eval_ids = sorted(submitted_ids | touched_ids)
+        stale_map = self._stale_anchors_map(eval_ids) if eval_ids else {}
         return {
             "status": "ok",
             "accepted_reports": accepted,
-            "playbooks_evaluated": len(touched_ids),
+            "playbooks_evaluated": len(eval_ids),
             "confirmed_stale_playbooks": len(stale_map),
             "stale_anchors_by_playbook": stale_map,
         }
@@ -639,10 +647,8 @@ class CentralPlaybooksService:
         stale_map = self._stale_anchors_map([str(i["id"]) for i in items]) if items else {}
         for item in items:
             item["is_owner"] = str(item.get("owner_user_id") or "") == principal.user_id
-            stale = stale_map.get(str(item["id"]), [])
-            item["stale_anchors"] = stale
-            if stale:
-                item["needs_review"] = True
+            item["stale_anchors"] = stale_map.get(str(item["id"]), [])
+            item.setdefault("needs_review", False)
         return {
             "status": "ok",
             "count": len(items),

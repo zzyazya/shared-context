@@ -400,6 +400,9 @@ function MethodsView({ tab }: ModuleViewProps) {
             const pbKind = item.playbook_kind || "workflow";
             const toolsCount = (item.tools_used || []).length;
             const skillsCount = (item.skills_used || []).length;
+            const itemNegVotes = (item.feedback?.outdated || 0) + (item.feedback?.inaccurate || 0);
+            const itemHelpfulVotes = item.feedback?.helpful || 0;
+            const itemDownvoted = itemNegVotes >= 2 && itemNegVotes > itemHelpfulVotes;
             return (
               <button
                 key={item.id}
@@ -425,7 +428,7 @@ function MethodsView({ tab }: ModuleViewProps) {
                   </span>
                   <span className="font-mono shrink-0">{item.date.slice(5)}</span>
                 </div>
-                {(toolsCount > 0 || skillsCount > 0 || item.needs_review || (item.stale_anchors?.length || 0) > 0 || (item.error_signatures?.length || 0) > 0) && (
+                {(toolsCount > 0 || skillsCount > 0 || itemDownvoted || (item.stale_anchors?.length || 0) > 0 || (item.error_signatures?.length || 0) > 0) && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                     {skillsCount > 0 && <span>Skill ×{skillsCount}</span>}
                     {toolsCount > 0 && <span>工具 ×{toolsCount}</span>}
@@ -435,8 +438,8 @@ function MethodsView({ tab }: ModuleViewProps) {
                     {(item.stale_anchors?.length || 0) > 0 && (
                       <span className="text-[var(--danger)] font-medium">· 锚点失效</span>
                     )}
-                    {item.needs_review && !(item.stale_anchors?.length || 0) && (
-                      <span className="text-[var(--warning)] font-medium">· 建议复核</span>
+                    {itemDownvoted && (
+                      <span className="text-[var(--warning)] font-medium">· 多人标过时</span>
                     )}
                   </div>
                 )}
@@ -450,6 +453,9 @@ function MethodsView({ tab }: ModuleViewProps) {
 
   const visInfo = VISIBILITY_LABELS[selected?.visibility || "project"] || VISIBILITY_LABELS.project;
   const VisIcon = visInfo.icon;
+  const selectedNegVotes = (selected?.feedback?.outdated || 0) + (selected?.feedback?.inaccurate || 0);
+  const selectedHelpfulVotes = selected?.feedback?.helpful || 0;
+  const selectedDownvoted = selectedNegVotes >= 2 && selectedNegVotes > selectedHelpfulVotes;
 
   const rightPane = !selected ? (
     <EmptyState icon={<Sparkles className="w-8 h-8" />} title="选择一条实战流程查看或审阅" />
@@ -467,9 +473,9 @@ function MethodsView({ tab }: ModuleViewProps) {
               <Badge tone="neutral">
                 <VisIcon className="w-3 h-3" /> {visInfo.label}
               </Badge>
-              {selected.needs_review && (
+              {selectedDownvoted && (
                 <Badge tone="danger">
-                  <AlertTriangle className="w-3 h-3" /> 多人标为过时/废话
+                  <AlertTriangle className="w-3 h-3" /> 多人标为过时/废话 ({selectedNegVotes})
                 </Badge>
               )}
               {(selected.stale_anchors?.length || 0) > 0 && (

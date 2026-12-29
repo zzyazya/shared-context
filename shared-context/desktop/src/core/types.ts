@@ -483,12 +483,25 @@ export interface UpdateProgressPayload {
   percent: number;
 }
 
+export interface AutoUpdateEventPayload {
+  status: "started" | "updated" | "relaunching" | "error" | "paused_loop_guard" | string;
+  build_number?: number;
+  version?: string;
+  workbench_updated?: boolean;
+  client_updated?: boolean;
+  workbench_needs_update?: boolean;
+  client_needs_update?: boolean;
+  reason?: string;
+}
+
 export interface UpdateCheckResult {
   status: string;
   update_available: boolean;
   workbench_needs_update?: boolean;
   client_needs_update?: boolean;
   download_bytes?: number;
+  auto_update?: boolean;
+  auto_update_paused?: boolean;
   reason?: string;
   local?: {
     workbench_exe: string;

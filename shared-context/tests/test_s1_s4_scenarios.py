@@ -611,3 +611,89 @@ def test_s4_consensus_stale_anchor_and_promote_to_repo_skill(tmp_path: Path) -> 
     rendered_mdc = render_playbook_as_repo_skill(pb_dict, target_format="cursor_mdc")
     assert rendered_mdc["suggested_rel_path"].startswith(".cursor/rules/")
     assert "Assets/Config/Combat/*.xlsx" in rendered_mdc["content"]
+
+
+def test_s4_anchor_health_false_positive_guards_and_needs_review_separation(tmp_path: Path) -> None:
+    bare = tmp_path / "origin_monorepo.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare")
+
+    work = _init_git_repo(
+        tmp_path / "monorepo",
+        origin_url=str(bare),
+        files={
+            "docs/07-guide.md": "# guide\n",
+            "shared-context/scripts/publish_release.py": "print('publish')\n",
+            "shared-context/scripts/build_member.py": "print('member')\n",
+            "shared-context/scripts/deleted_script.py": "print('bye')\n",
+        },
+    )
+    _git(work, "push", "-u", "origin", "main")
+    # Simulate an unpushed local commit adding a new script AND an untracked local script
+    (work / "shared-context" / "scripts" / "unpushed_local.py").write_text("print('ahead')\n", encoding="utf-8")
+    _git(work, "add", "shared-context/scripts/unpushed_local.py")
+    _git(work, "commit", "-m", "local ahead commit")
+    (work / "shared-context" / "scripts" / "brand_new_untracked.py").write_text("print('untracked')\n", encoding="utf-8")
+
+    # Simulate user-global skill installed under ~/.agents/skills/popo-doc/SKILL.md
+    fake_home = tmp_path / "fake_user_home"
+    global_skill = fake_home / ".agents" / "skills" / "popo-doc" / "SKILL.md"
+    global_skill.parent.mkdir(parents=True, exist_ok=True)
+    global_skill.write_text("# popo-doc\n", encoding="utf-8")
+
+    pb_dict = {
+        "id": "pb_monorepo_01",
+        "title": "发包与文档协作流程",
+        "summary": "子目录脚本 + 全局 Skill + 未推送脚本 + 真缺失脚本",
+        "skills_used": [
+            "docs/07-guide.md",
+            ".agents/skills/popo-doc/SKILL.md",
+        ],
+        "tools_used": [
+            "cmd:python scripts/publish_release.py",
+            "cmd:python scripts/build_member.py",
+            "cmd:python scripts/unpushed_local.py",
+            "cmd:python scripts/brand_new_untracked.py",
+            "cmd:python scripts/truly_nonexistent.py",
+        ],
+    }
+
+    ev = evaluate_playbooks_anchor_health(work, [pb_dict], user_home=fake_home)
+    assert ev["status"] == "ok"
+    assert len(ev["reports"]) == 1
+    rep = ev["reports"][0]
+    # Subdirectory scripts match shared-context/scripts/* in origin/main!
+    assert "scripts/publish_release.py" in rep["present_anchors"]
+    assert "scripts/build_member.py" in rep["present_anchors"]
+    assert "docs/07-guide.md" in rep["present_anchors"]
+    # Global skill, ahead-of-origin commit, and untracked local file are NOT flagged missing!
+    assert rep["missing_anchors"] == ["scripts/truly_nonexistent.py"]
+    assert ev["skipped_total"] == 3
+
+    # Verify Central: stale_anchors does NOT overload needs_review when negative votes == 0,
+    # and re-reporting with empty missing_anchors clears previous stale rows for that reporter!
+    scopes = _MemScopes({"gz1001": {"proj_m"}})
+    svc = CentralPlaybooksService(tmp_path / "central_s4_fp", scope_directory=scopes)
+    p1 = AuthenticatedPrincipal(team_id="team-1", user_id="gz1001", endpoint_id="ep1", roles=("member",))
+    svc.route_permissions.set_enabled(p1, True)
+    up = svc.upsert(p1, {**pb_dict, "project_id": "proj_m", "kind": "workflow", "body": "## 步骤\n1. 发布。"})
+    pb_id = up["playbook_id"]
+
+    svc.report_anchor_health(
+        p1,
+        [{"playbook_id": pb_id, "ref_name": "origin/main", "missing_anchors": ["scripts/truly_nonexistent.py"], "present_anchors": ["docs/07-guide.md"]}],
+        maintainer_project_ids={"proj_m"},
+    )
+    listed = svc.list_playbooks(p1, project_id="proj_m")["playbooks"][0]
+    assert listed["stale_anchors"] == ["scripts/truly_nonexistent.py"]
+    assert listed["needs_review"] is False
+
+    # Re-report clean -> purges old reporter rows so stale_anchors self-heals to []
+    svc.report_anchor_health(
+        p1,
+        [{"playbook_id": pb_id, "ref_name": "origin/main", "missing_anchors": [], "present_anchors": ["docs/07-guide.md"]}],
+        maintainer_project_ids={"proj_m"},
+    )
+    listed_after = svc.list_playbooks(p1, project_id="proj_m")["playbooks"][0]
+    assert listed_after["stale_anchors"] == []
+

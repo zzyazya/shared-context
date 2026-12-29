@@ -104,6 +104,7 @@ def build(
                 "--hidden-import", "shared_context.contracts.change_bundle",
                 "--hidden-import", "shared_context.plugin.desktop_api",
                 "--hidden-import", "shared_context.plugin.desktop_projections",
+                "--hidden-import", "shared_context.plugin.client_auto_updater",
                 "--hidden-import", "shared_context.contracts.playbooks",
                 "--hidden-import", "shared_context.plugin.playbooks",
                 "--hidden-import", "shared_context.plugin.playbooks.engine",

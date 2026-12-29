@@ -46,6 +46,12 @@ pub fn read_close_to_tray(ctx: &RuntimeContext) -> bool {
         .unwrap_or(true)
 }
 
+pub fn read_auto_update(ctx: &RuntimeContext) -> bool {
+    read_json_file(&workbench_prefs_path(ctx))
+        .and_then(|v| v.get("auto_update")?.as_bool())
+        .unwrap_or(true)
+}
+
 pub fn set_workbench_pref(key: &str, value: Value) -> Result<Value, String> {
     let ctx = resolve_runtime();
     let path = workbench_prefs_path(&ctx);

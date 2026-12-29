@@ -445,14 +445,14 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     setUpdateBannerDismissed(true);
   }, []);
 
-  // Check Central Broker release feed shortly after startup and every 30 min
+  // Check Central Broker release feed shortly after startup and every 5 min (UI state sync; Rust handles silent auto-update every 2 min)
   useEffect(() => {
     const initial = window.setTimeout(() => {
       void checkUpdates(false);
     }, 2500);
     const interval = window.setInterval(() => {
       void checkUpdates(false);
-    }, 30 * 60 * 1000);
+    }, 5 * 60 * 1000);
     return () => {
       window.clearTimeout(initial);
       window.clearInterval(interval);
@@ -552,6 +552,25 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       onUpdateProgress: (payload) => {
         if (!disposed) setUpdateProgress(payload);
       },
+      onAutoUpdateEvent: (payload) => {
+        if (disposed) return;
+        if (payload.status === "started") {
+          setUpdating(true);
+        } else if (payload.status === "relaunching") {
+          const bn = payload.build_number ? `Build #${payload.build_number}` : "新版";
+          notify(`已自动下载 ${bn}，正在平滑切换并重启工作台…`, "info");
+        } else if (payload.status === "updated") {
+          setUpdating(false);
+          setUpdateProgress(null);
+          const bn = payload.build_number ? `Build #${payload.build_number}` : "最新版本";
+          notify(`已自动静默热更本机客户端至 ${bn}`, "success");
+          void Promise.all([refreshAll(), checkUpdates(false)]);
+        } else if (payload.status === "error" || payload.status === "paused_loop_guard") {
+          setUpdating(false);
+          setUpdateProgress(null);
+          void checkUpdates(false);
+        }
+      },
     }).then((fn) => {
       cleanup = fn;
     });
@@ -559,7 +578,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       disposed = true;
       cleanup?.();
     };
-  }, [notify, openTab, refreshAll, refreshBootstrap, refreshInbox, refreshNotifications, refreshServices]);
+  }, [checkUpdates, notify, openTab, refreshAll, refreshBootstrap, refreshInbox, refreshNotifications, refreshServices]);
 
   // Global keyboard shortcuts (Ctrl+K, Ctrl+W)
   useEffect(() => {

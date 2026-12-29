@@ -8,9 +8,9 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
-import { Badge, Button, Card } from "@/components/ui/primitives";
+import { Badge, Button, Card, Switch } from "@/components/ui/primitives";
 import { SettingPage, SettingRow, SettingSection } from "@/components/workbench/SettingSection";
-import { getStorageStats, openLocalPath, pruneLocalReleases } from "@/core/api";
+import { getStorageStats, openLocalPath, pruneLocalReleases, setAutoUpdate } from "@/core/api";
 import type { WorkbenchModule } from "@/core/module-types";
 import type { LocalStorageStats } from "@/core/types";
 import { useWorkbench } from "@/core/workbench-context";
@@ -37,6 +37,26 @@ function UpdatesSettingsView() {
     updateInfo?.storage || null,
   );
   const [pruning, setPruning] = useState(false);
+  const [togglingAutoUpdate, setTogglingAutoUpdate] = useState(false);
+  const autoUpdateEnabled = updateInfo?.auto_update !== false;
+
+  const handleToggleAutoUpdate = async (enabled: boolean) => {
+    setTogglingAutoUpdate(true);
+    try {
+      await setAutoUpdate(enabled);
+      notify(
+        enabled
+          ? "已开启静默自动热更：启动时及每 2 分钟自动检查并静默升级"
+          : "已暂停自动热更，你仍可随时点击「一键热更」手动更新",
+        "success",
+      );
+      await checkUpdates(false);
+    } catch (err) {
+      notify(`保存失败：${err instanceof Error ? err.message : String(err)}`, "danger");
+    } finally {
+      setTogglingAutoUpdate(false);
+    }
+  };
 
   const loadStorage = useCallback(async () => {
     try {
@@ -134,6 +154,24 @@ function UpdatesSettingsView() {
             </div>
           </div>
         )}
+
+        {updateInfo?.auto_update_paused && updateInfo?.update_available && (
+          <div className="px-5 py-3 bg-amber-500/10 border-b border-amber-500/30 text-xs text-amber-300">
+            自动热更检测到连续重试已触发防循环保护，请点击右上角「一键热更」手动重试一次。
+          </div>
+        )}
+
+        <SettingRow
+          label="静默自动热更"
+          description="启动时立即比对中央服版本号，运行与托盘后台期间每 2 分钟自动检测；有新版本时静默下载校验并自动完成更新（托盘状态下重启不弹窗打扰）。"
+          control={
+            <Switch
+              checked={autoUpdateEnabled}
+              disabled={togglingAutoUpdate}
+              onChange={(next) => void handleToggleAutoUpdate(next)}
+            />
+          }
+        />
 
         <SettingRow
           label="中央服最新版本"

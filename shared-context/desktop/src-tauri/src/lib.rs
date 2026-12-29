@@ -105,6 +105,19 @@ async fn set_close_to_tray(enabled: bool) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn set_auto_update(enabled: bool) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let res = services::set_workbench_pref("auto_update", json!(enabled))?;
+        if enabled {
+            updater::reset_auto_update_loop_guard();
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("task_join_failed: {e}"))?
+}
+
+#[tauri::command]
 async fn open_local_path(path: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || services::open_local_path(&path))
         .await
@@ -490,6 +503,7 @@ pub fn run() {
         }))
         .setup(|app| {
             let cli_args: Vec<String> = std::env::args().collect();
+            let start_hidden = cli_args.iter().any(|a| a == "--start-hidden");
             let (module_id, selected_id, _unity_project, test_popup) = parse_nav_args(&cli_args);
             if let Some(mod_id) = module_id {
                 if let Ok(mut guard) = initial_nav_slot().lock() {
@@ -497,15 +511,19 @@ pub fn run() {
                 }
             }
 
-            #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
                 apply_windows_titlebar_theme(&window, true);
+                if start_hidden {
+                    let _ = window.hide();
+                }
             }
             setup_tray(app.handle())?;
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 services::ensure_autostart_services().await;
                 let _ = handle.emit("sidecar-event", json!({ "event": "service_changed", "data": {} }));
+                updater::spawn_auto_update_loop(handle);
             });
             bridge::spawn_sse_bridge(app.handle().clone());
 
@@ -549,6 +567,7 @@ pub fn run() {
             service_logs,
             host_broker_action,
             set_close_to_tray,
+            set_auto_update,
             set_window_theme,
             open_local_path,
             create_desktop_shortcut,
