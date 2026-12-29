@@ -10,7 +10,10 @@ from typing import Any
 from ..agent_identity import canonical_agent_name
 from ..contracts.models import Identity, WorkspaceRecord
 from ..contracts.utils import now_iso, sha256_text, stable_id, utf8_safe_text
-from .antigravity_transcript import antigravity_turn
+from .antigravity_transcript import (
+    antigravity_turn,
+    antigravity_turn_artifact_observations,
+)
 from .artifact_provenance import transcript_artifact_observations
 from .conversation_attribution import is_quoted_or_forwarded_text
 from .conversation_identity import native_transcript_ref_id
@@ -394,10 +397,19 @@ class ConversationInbox:
         if native_hook_event.casefold() != "stop" or raw_input.get("fullyIdle") is not True:
             skipped = {"status": "not_applicable", "captured_count": 0}
             return skipped, skipped
+        session_id = first_scalar(raw_input, ["session_id", "conversationId"])
+        locator = first_scalar(raw_input, ["transcriptPath"])
+        prompt = first_text(raw_input, ["lastUserInput"])
         turn_ref, reply = antigravity_turn(
-            session_id=first_scalar(raw_input, ["session_id", "conversationId"]),
-            locator=first_scalar(raw_input, ["transcriptPath"]),
-            prompt=first_text(raw_input, ["lastUserInput"]),
+            session_id=session_id,
+            locator=locator,
+            prompt=prompt,
+        )
+        artifact_observations = antigravity_turn_artifact_observations(
+            session_id=session_id,
+            locator=locator,
+            prompt=prompt,
+            workspace_root=Path(workspace.root_path),
         )
         turn_fields = {"turn_id": turn_ref, "timestamp": now_iso()}
         prompt_capture = self.capture(
@@ -406,12 +418,17 @@ class ConversationInbox:
             workspace, safe_refs, identity,
         )
         if not reply:
-            return prompt_capture, {"status": "assistant_transcript_unavailable", "captured_count": 0}
+            return prompt_capture, {
+                "status": "assistant_transcript_unavailable",
+                "captured_count": 0,
+                "artifact_observations": artifact_observations,
+            }
         reply_capture = self.capture(
             "antigravity", "afterAgentResponse",
             {"last_agent_message": reply, **turn_fields},
             workspace, safe_refs, identity,
         )
+        reply_capture["artifact_observations"] = artifact_observations
         return prompt_capture, reply_capture
 
     def capture_transcript_delta(

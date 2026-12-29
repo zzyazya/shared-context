@@ -13,6 +13,8 @@ machinery with ``MarkdownVault``:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -128,6 +130,83 @@ class GeneratedRouteStrategy(Protocol):
         receipt: Mapping[str, Any],
         principal: AuthenticatedPrincipal,
     ) -> None: ...
+
+
+def _derive_receipt_cursor(
+    raw: Mapping[str, Any],
+    prop: Mapping[str, Any],
+    default_cursor: int = 0,
+) -> int:
+    explicit = int(raw.get("receipt_cursor", default_cursor) or 0)
+    if explicit > 0:
+        return explicit
+    completed_str = str(raw.get("completed_at") or "")
+    base_us = 0
+    if completed_str:
+        try:
+            dt = datetime.fromisoformat(completed_str.replace("Z", "+00:00"))
+            base_us = int(dt.timestamp() * 1_000_000)
+        except ValueError:
+            base_us = 0
+    if base_us <= 0:
+        base_us = int(time.time_ns() // 1000)
+    local_rev = int(raw.get("local_revision", prop.get("local_revision", 0)) or 0)
+    pid = str(raw.get("proposal_id") or prop.get("proposal_id") or "")
+    tie = int(hashlib.sha256(pid.encode("utf-8")).hexdigest()[:6], 16) % 997
+    return max(1, base_us + (local_rev * 1000) + tie)
+
+
+def _complete_receipt(
+    raw: Mapping[str, Any],
+    proposal: Mapping[str, Any] | None = None,
+    *,
+    default_cursor: int = 0,
+) -> dict[str, Any]:
+    """Ensure Central receipts always satisfy client GeneratedProposalReceipt contract."""
+
+    prop = proposal if isinstance(proposal, Mapping) else {}
+    accepted_rev = int(raw.get("accepted_canonical_revision", 0) or 0)
+    return {
+        "proposal_id": str(raw.get("proposal_id") or prop.get("proposal_id") or ""),
+        "proposal_payload_hash": str(
+            raw.get("proposal_payload_hash") or prop.get("proposal_payload_hash") or ""
+        ),
+        "route_scope": str(raw.get("route_scope") or prop.get("route_scope") or "design_thinking"),
+        "outcome": str(raw.get("outcome") or "rejected"),
+        "engine_action": str(raw.get("engine_action") or "no_commit"),
+        "route_decision_code": str(raw.get("route_decision_code") or "central_failed"),
+        "binding_action": str(raw.get("binding_action") or "unchanged"),
+        "owner_user_id": str(raw.get("owner_user_id") or prop.get("owner_user_id") or ""),
+        "origin_endpoint_id": str(
+            raw.get("origin_endpoint_id") or prop.get("origin_endpoint_id") or ""
+        ),
+        "local_resource_id": str(
+            raw.get("local_resource_id") or prop.get("local_resource_id") or ""
+        ),
+        "local_revision": int(raw.get("local_revision", prop.get("local_revision", 0)) or 0),
+        "local_content_hash": str(
+            raw.get("local_content_hash") or prop.get("local_content_hash") or ""
+        ),
+        "canonical_resource_id": str(raw.get("canonical_resource_id") or ""),
+        "accepted_canonical_revision": accepted_rev,
+        "accepted_canonical_content_hash": str(
+            raw.get("accepted_canonical_content_hash") or ""
+        ),
+        "input_base_revision": int(
+            raw.get("input_base_revision", prop.get("base_canonical_revision", 0)) or 0
+        ),
+        "input_base_content_hash": str(
+            raw.get("input_base_content_hash")
+            or prop.get("base_canonical_content_hash")
+            or ""
+        ),
+        "actual_committed_parent": int(
+            raw.get("actual_committed_parent", accepted_rev) or 0
+        ),
+        "reason": str(raw.get("reason") or ""),
+        "receipt_cursor": _derive_receipt_cursor(raw, prop, default_cursor),
+        "completed_at": str(raw.get("completed_at") or now_iso()),
+    }
 
 
 def _json_clone(value: Any) -> Any:
@@ -377,6 +456,13 @@ class CentralDesignVaultRepository:
                 {"high_watermark": cursor, "events": events},
             )
             return cursor
+
+    def feed_high_watermark(self) -> int:
+        feed = self.store.read_json(
+            self._feed_path,
+            {"high_watermark": 0, "events": []},
+        )
+        return int(feed.get("high_watermark", 0) or 0)
 
     # ------------------------------------------------------------------
     # Compatibility surface for design_strategy / design_canonical / http_server
@@ -1111,7 +1197,10 @@ class DesignProposalEngine:
         with self._lock:
             rpath = self._receipt_path(proposal_id)
             if rpath.is_file():
-                existing_receipt = json.loads(rpath.read_text(encoding="utf-8"))
+                existing_receipt = _complete_receipt(
+                    json.loads(rpath.read_text(encoding="utf-8")),
+                    proposal,
+                )
                 return {
                     "status": existing_receipt.get("outcome", "completed"),
                     "proposal_id": proposal_id,
@@ -1157,7 +1246,7 @@ class DesignProposalEngine:
         del principal, route_scope, proposal_payload_hash
         rpath = self._receipt_path(proposal_id)
         if rpath.is_file():
-            receipt = json.loads(rpath.read_text(encoding="utf-8"))
+            receipt = _complete_receipt(json.loads(rpath.read_text(encoding="utf-8")))
             return {
                 "status": receipt.get("outcome", "completed"),
                 "proposal_id": proposal_id,
@@ -1185,7 +1274,7 @@ class DesignProposalEngine:
         rpath = self._receipt_path(proposal_id)
         if not rpath.is_file():
             return None
-        return json.loads(rpath.read_text(encoding="utf-8"))
+        return _complete_receipt(json.loads(rpath.read_text(encoding="utf-8")))
 
     def claim(
         self,
@@ -1294,25 +1383,34 @@ class DesignProposalEngine:
             outcome = "review_required"
             binding_action = "conflict"
 
-        receipt = {
-            "proposal_id": proposal_id,
-            "proposal_payload_hash": payload_hash,
-            "route_scope": route_scope,
-            "owner_user_id": principal.user_id,
-            "origin_endpoint_id": str(proposal.get("origin_endpoint_id") or ""),
-            "local_resource_id": str(proposal.get("local_resource_id") or ""),
-            "local_revision": int(proposal.get("local_revision", 1) or 1),
-            "local_content_hash": str(proposal.get("local_content_hash") or ""),
-            "outcome": outcome,
-            "engine_action": decision.engine_action,
-            "route_decision_code": decision.route_decision_code,
-            "binding_action": binding_action,
-            "canonical_resource_id": accepted_cid,
-            "accepted_canonical_revision": accepted_rev,
-            "accepted_canonical_content_hash": accepted_hash,
-            "reason": decision.reason,
-            "completed_at": now_iso(),
-        }
+        receipt = _complete_receipt(
+            {
+                "proposal_id": proposal_id,
+                "proposal_payload_hash": payload_hash,
+                "route_scope": route_scope,
+                "owner_user_id": principal.user_id,
+                "origin_endpoint_id": str(proposal.get("origin_endpoint_id") or ""),
+                "local_resource_id": str(proposal.get("local_resource_id") or ""),
+                "local_revision": int(proposal.get("local_revision", 1) or 1),
+                "local_content_hash": str(proposal.get("local_content_hash") or ""),
+                "outcome": outcome,
+                "engine_action": decision.engine_action,
+                "route_decision_code": decision.route_decision_code,
+                "binding_action": binding_action,
+                "canonical_resource_id": accepted_cid,
+                "accepted_canonical_revision": accepted_rev,
+                "accepted_canonical_content_hash": accepted_hash,
+                "input_base_revision": int(proposal.get("base_canonical_revision", 0) or 0),
+                "input_base_content_hash": str(
+                    proposal.get("base_canonical_content_hash") or ""
+                ),
+                "actual_committed_parent": int(accepted_rev),
+                "reason": decision.reason,
+                "receipt_cursor": int(time.time_ns() // 1000),
+                "completed_at": now_iso(),
+            },
+            proposal,
+        )
         with self._lock:
             atomic_write_bytes(
                 self._receipt_path(proposal_id),
@@ -1342,14 +1440,21 @@ class DesignProposalEngine:
             if not ppath.is_file():
                 return
             record = json.loads(ppath.read_text(encoding="utf-8"))
-            receipt = {
-                "proposal_id": proposal_id,
-                "proposal_payload_hash": str(record.get("proposal_payload_hash") or ""),
-                "route_scope": str(record.get("route_scope") or "design_thinking"),
-                "outcome": "rejected",
-                "reason": str(reason or "failed")[:400],
-                "completed_at": now_iso(),
-            }
+            receipt = _complete_receipt(
+                {
+                    "proposal_id": proposal_id,
+                    "proposal_payload_hash": str(record.get("proposal_payload_hash") or ""),
+                    "route_scope": str(record.get("route_scope") or "design_thinking"),
+                    "outcome": "rejected",
+                    "engine_action": "no_commit",
+                    "route_decision_code": "central_failed",
+                    "binding_action": "unchanged",
+                    "reason": str(reason or "failed")[:400],
+                    "receipt_cursor": int(time.time_ns() // 1000),
+                    "completed_at": now_iso(),
+                },
+                record.get("proposal") if isinstance(record.get("proposal"), Mapping) else None,
+            )
             atomic_write_bytes(
                 self._receipt_path(proposal_id),
                 json.dumps(receipt, ensure_ascii=False, indent=2).encode("utf-8"),

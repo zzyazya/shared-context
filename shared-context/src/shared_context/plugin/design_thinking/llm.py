@@ -315,8 +315,8 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
             "子系统对象回答局部职责与稳定接口。它们应通过 parent_object_key 建立 Product→Architecture→Subsystem 层级，"
             "不能因为共享产品名或共同提到若干模块就合并；反过来，同一层级、同一未来问题且没有独立边界的近义对象必须匹配既有对象。"
             "先判断对象是否在本次任务结束后仍会被维护，再判断其独立检索价值、信息半衰期和上层设计影响。"
-            "source workspace、session cwd、repo fingerprint 和讨论稿保存路径只说明材料从哪里读取或在哪里孵化，不能证明对象属于该 workspace。"
-            "只有材料中明确的产品/项目归属陈述、已有 Note、真实受治理 artifact 或稳定模块 identity 才能 bound；主题相似不能建立归属。"
+            "source workspace、session cwd、repo fingerprint 和讨论稿保存路径只说明材料从哪里读取或在哪里孵化，不能单独证明对象属于该 workspace；"
+            "只有材料中明确的产品/项目归属陈述、已有 Note、真实受治理 artifact 或稳定模块 identity（如讨论当前项目特有的具体业务模块/类名/玩法系统/双端状态机与协议边界，且无通用/跨项目反向声明）才能 bound；主题相似不能建立归属。"
             "如果材料明确说对象是通用能力、适用于任何项目、不要求具体项目、属于另一个产品，必须输出 cross_scope + unbound；"
             "当前 workspace、repo 或临时 plan 文档不能覆盖这种反向证据。"
             "归属不明但对象和设计价值明确时输出 unbound，不要猜 project。不要生成完整 Note，不要输出隐藏思维链。只能输出严格 JSON。"
@@ -329,7 +329,7 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
             "standalone_gate": "bound/unbound 正式候选必须 object_level 不是 child_detail 且 standalone_value=high；局部功能返回 rejected + insufficient + parent_object_key。",
             "value_half_life": "低频但跨模块且高影响的稳定契约可通过；开发完成后查询价值很低的边缘功能拒绝。热门的一次性内容仍应拒绝。",
             "binding": "bound 必须选择 allowed_governed_scopes，给出 current_scope 或 existing_scope，并引用对象级 allowed_binding_evidence_refs；cwd/repo/source workspace 本身不是证据。",
-            "binding_basis": "新对象只有 explicit_scope_statement、governed_artifact、stable_module_identity 可建立当前 scope；已有对象只能以 existing_note 延续原 scope。",
+            "binding_basis": "新对象只有 explicit_scope_statement、governed_artifact、stable_module_identity 可建立当前 scope；当材料明确涉及当前项目具体业务模块/类/玩法规则/双端状态机且无通用或跨项目反向声明时，应使用 stable_module_identity + source 引用正常 bound，不要无故打入 unbound；已有对象只能以 existing_note 延续原 scope。",
             "domain_kind_contract": "product 只允许 product/feature；technology 只允许 system/framework/module/protocol/data_model；art 只允许 visual_style/asset_system。无法满足时直接 rejected。",
             "new_cross_scope_object": "没有 existing_note 的新对象不能直接绑定非当前且非 owner-private 的 scope；对象有价值时必须 unbound，等待对象级归属证据。",
             "negative_scope_evidence": "通用、跨项目、任何项目均可用、不属于当前项目等明确表述优先级最高，必须 cross_scope + unbound。",

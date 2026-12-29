@@ -754,6 +754,7 @@ def discover_workspace_transcript_files(
     )
     candidates: list[tuple[float, str, Path]] = []
     seen: set[str] = set()
+    seen_antigravity_dirs: set[str] = set()
     for src in inventory.sources:
         raw_path = str(getattr(src, "locator", "") or getattr(src, "path", "") or "").strip()
         if not raw_path:
@@ -765,11 +766,14 @@ def discover_workspace_transcript_files(
         if key in seen:
             continue
         seen.add(key)
+        agent_val = str(getattr(src, "agent_name", "codex") or "codex")
+        if agent_val == "antigravity" and p.name in {"transcript.jsonl", "transcript_full.jsonl"}:
+            seen_antigravity_dirs.add(str(p.parent.resolve()).casefold())
         try:
             mtime = p.stat().st_mtime
         except OSError:
             mtime = 0.0
-        candidates.append((mtime, str(getattr(src, "agent_name", "codex") or "codex"), p))
+        candidates.append((mtime, agent_val, p))
 
     # Also include Antigravity native transcripts matching this workspace
     for mtime, p in _discover_antigravity_transcripts(
@@ -778,9 +782,11 @@ def discover_workspace_transcript_files(
         limit=max(1, int(limit)),
     ):
         key = str(p.resolve()).casefold()
-        if key in seen:
+        dir_key = str(p.parent.resolve()).casefold()
+        if key in seen or dir_key in seen_antigravity_dirs:
             continue
         seen.add(key)
+        seen_antigravity_dirs.add(dir_key)
         candidates.append((mtime, "antigravity", p))
 
     candidates.sort(key=lambda item: item[0], reverse=True)

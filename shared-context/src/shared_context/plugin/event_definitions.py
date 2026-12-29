@@ -132,7 +132,7 @@ DEFAULT_EVENT_DEFINITIONS = [
     event_definition("workspace_enabled", "workspace", "local_sidecar"),
     event_definition("index_workspace", "workspace", "cli_or_generic_emit"),
     event_definition("explicit_refresh", "trigger", "mcp_cli_http"),
-    event_definition("service_reconcile", "trigger", "sidecar_startup_or_manual", 3600),
+    event_definition("service_reconcile", "trigger", "sidecar_startup_or_manual", 900),
     event_definition(
         "agent_window_long_silence_observed",
         "observation",

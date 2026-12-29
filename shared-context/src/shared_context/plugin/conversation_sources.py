@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
+import sqlite3
 import stat as stat_module
 import threading
 import time
@@ -23,6 +25,7 @@ from ..contracts.llm_transport import (
 )
 from ..contracts.models import WorkspaceRecord
 from ..contracts.utils import sha256_text, stable_id
+from .antigravity_transcript import visible_prompt as antigravity_visible_prompt
 from .artifact_provenance import normalize_observation_path, record_artifact_observations
 from .conversation_attribution import is_quoted_or_forwarded_text
 from .conversation_inbox import INBOX_SCHEMA_VERSION
@@ -295,7 +298,7 @@ class JsonlAgentResolver:
                 workspace_root=Path(workspace.root_path),
                 execution_guard=execution_guard,
             )
-            if self.agent_name in {"codex", "claude-code"}
+            if self.agent_name in {"codex", "claude-code", "antigravity"}
             else []
         )
         conversation_identity_refs = (
@@ -304,7 +307,7 @@ class JsonlAgentResolver:
                 self.agent_name,
                 execution_guard=execution_guard,
             )
-            if self.agent_name in {"codex", "claude-code"}
+            if self.agent_name in {"codex", "claude-code", "antigravity"}
             else {}
         )
         current = path.stat()
@@ -1493,6 +1496,215 @@ class ClaudeHistoryResolver(JsonlAgentResolver):
             )
 
 
+class AntigravityHistoryResolver(JsonlAgentResolver):
+    agent_name = "antigravity"
+    projection_version = "antigravity_native_window.v1"
+
+    def _summary_workspace_map(
+        self,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, tuple[list[str], str]] | None:
+        execution_guard()
+        db_path = self.root / "conversation_summaries.db"
+        if not db_path.is_file():
+            return None
+        mapping: dict[str, tuple[list[str], str]] = {}
+        try:
+            with closing(
+                sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            ) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT conversation_id, workspace_uris, title
+                    FROM conversation_summaries
+                    WHERE COALESCE(nesting_depth, 0) = 0
+                      AND COALESCE(parent_conversation_id, '') = ''
+                    """
+                ).fetchall()
+                for cid, raw_uris, title in rows:
+                    execution_guard()
+                    if not isinstance(cid, str) or not cid.strip():
+                        continue
+                    try:
+                        uris = json.loads(raw_uris) if isinstance(raw_uris, str) and raw_uris.strip() else []
+                    except ValueError:
+                        uris = []
+                    if isinstance(uris, list):
+                        mapping[cid.strip()] = (
+                            [str(u) for u in uris if isinstance(u, str) and u.strip()],
+                            str(title or "").strip(),
+                        )
+        except sqlite3.Error:
+            return None
+        return mapping
+
+    def _preferred_transcript_for_session(self, session_id: str) -> Path | None:
+        if not session_id or "/" in session_id or "\\" in session_id or session_id in {".", ".."}:
+            return None
+        logs_dir = self.root / "brain" / session_id / ".system_generated" / "logs"
+        for filename in ("transcript_full.jsonl", "transcript.jsonl"):
+            candidate = logs_dir / filename
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def candidate_files(
+        self,
+        workspace: WorkspaceRecord,
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> Iterable[Path]:
+        guard = execution_guard or noop_execution_guard
+        guard()
+        if not self.root.exists():
+            return
+        workspace_root = Path(workspace.root_path).resolve()
+        summary_map = self._summary_workspace_map(execution_guard=guard)
+        if summary_map is not None:
+            for session_id, (uris, _title) in sorted(summary_map.items()):
+                guard()
+                if any(paths_bind(path_from_uri(uri), workspace_root) for uri in uris):
+                    candidate = self._preferred_transcript_for_session(session_id)
+                    if candidate is not None:
+                        yield candidate
+            guard()
+            return
+        brain_root = self.root / "brain"
+        if not brain_root.is_dir():
+            return
+        for session_dir in sorted(brain_root.iterdir()):
+            guard()
+            if not session_dir.is_dir():
+                continue
+            candidate = self._preferred_transcript_for_session(session_dir.name)
+            if candidate is not None:
+                yield candidate
+        guard()
+
+    def binding_evidence(
+        self,
+        path: Path,
+        workspace: WorkspaceRecord,
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> list[str]:
+        guard = execution_guard or noop_execution_guard
+        guard()
+        session_id = _antigravity_session_id_from_path(path)
+        if not session_id:
+            return []
+        for record in iter_jsonl(path, limit=30, execution_guard=guard):
+            guard()
+            if record.get("type") == "USER_INPUT":
+                text = str(record.get("content") or "")
+                if antigravity_visible_prompt(text).lstrip().startswith(INTERNAL_LLM_PROMPT_MARKER):
+                    return []
+                break
+        workspace_root = Path(workspace.root_path).resolve()
+        summary_map = self._summary_workspace_map(execution_guard=guard)
+        if summary_map is not None:
+            entry = summary_map.get(session_id)
+            if entry is not None:
+                uris, _title = entry
+                if any(paths_bind(path_from_uri(uri), workspace_root) for uri in uris):
+                    return ["antigravity_summary_workspace_uri"]
+            return []
+        evidence = super().binding_evidence(path, workspace, execution_guard=guard)
+        if evidence:
+            return ["antigravity_transcript_cwd", *evidence]
+        for record in iter_jsonl(path, limit=80, execution_guard=guard):
+            guard()
+            for obs in record_artifact_observations(record, self.agent_name):
+                raw_fp = str(obs.get("file_path") or "").strip()
+                if raw_fp and paths_bind(Path(raw_fp), workspace_root):
+                    return ["antigravity_transcript_workspace_path"]
+        return []
+
+    def iter_messages(
+        self,
+        path: Path,
+        history_since_at: str = "",
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> Iterable[TranscriptMessage]:
+        guard = execution_guard or noop_execution_guard
+        guard()
+        projected: list[tuple[str, str, str]] = []
+        pending_users: list[tuple[str, str]] = []
+        last_assistant: tuple[str, str] | None = None
+
+        def flush_turn() -> None:
+            nonlocal last_assistant
+            guard()
+            for text, timestamp in pending_users:
+                guard()
+                projected.append(("user", text, timestamp))
+            pending_users.clear()
+            if last_assistant is not None:
+                projected.append(("assistant", last_assistant[0], last_assistant[1]))
+                last_assistant = None
+
+        for record in iter_jsonl(path, execution_guard=guard):
+            guard()
+            record_type = str(record.get("type", ""))
+            source = str(record.get("source", ""))
+            timestamp = str(record.get("created_at") or record.get("timestamp") or "")
+            if record_type == "USER_INPUT" and source == "USER_EXPLICIT":
+                raw_text = str(record.get("content") or "")
+                if raw_text.lstrip().startswith("<CONTEXT_SUMMARY>") and "</CONTEXT_SUMMARY>" in raw_text:
+                    if pending_users or last_assistant is not None:
+                        flush_turn()
+                    summary_body = raw_text.split("<CONTEXT_SUMMARY>", 1)[1].split("</CONTEXT_SUMMARY>", 1)[0]
+                    cleaned_summary = clean_message_text(summary_body)
+                    if cleaned_summary and timestamp_in_window(timestamp, history_since_at):
+                        projected.append(("summary", cleaned_summary, timestamp))
+                    continue
+                cleaned = clean_message_text(antigravity_visible_prompt(raw_text))
+                if (
+                    not cleaned
+                    or is_runtime_injected_message("user", cleaned)
+                    or not timestamp_in_window(timestamp, history_since_at)
+                ):
+                    continue
+                if pending_users and last_assistant is not None:
+                    flush_turn()
+                if not pending_users or pending_users[-1][0] != cleaned:
+                    pending_users.append((cleaned, timestamp))
+            elif record_type == "PLANNER_RESPONSE" and source == "MODEL":
+                if record.get("tool_calls") or record.get("status", "DONE") != "DONE":
+                    continue
+                cleaned = clean_message_text(str(record.get("content") or ""))
+                if (
+                    not cleaned
+                    or is_runtime_injected_message("assistant", cleaned)
+                    or not timestamp_in_window(timestamp, history_since_at)
+                ):
+                    continue
+                last_assistant = (cleaned, timestamp)
+
+        if pending_users or last_assistant is not None:
+            flush_turn()
+
+        cursor = 0
+        last_hash = ""
+        for role, text, timestamp in projected:
+            guard()
+            digest = sha256_text(f"{role}:{text}")
+            if digest == last_hash:
+                continue
+            last_hash = digest
+            cursor += 1
+            yield TranscriptMessage(
+                cursor=cursor,
+                role=role,
+                text=text,
+                content_hash=digest,
+                timestamp=timestamp,
+                quoted_or_forwarded=role == "user" and is_quoted_or_forwarded_text(text),
+            )
+
+
 class CursorHistoryResolver(JsonlAgentResolver):
     agent_name = "cursor"
 
@@ -1891,6 +2103,7 @@ class AgentHistoryResolverRegistry:
         codex_root: Path | None = None,
         claude_root: Path | None = None,
         cursor_root: Path | None = None,
+        antigravity_root: Path | None = None,
         resolvers: list[AgentHistoryResolver] | None = None,
     ):
         if resolvers is not None:
@@ -1900,6 +2113,7 @@ class AgentHistoryResolverRegistry:
                 CodexHistoryResolver(codex_root or env_path("SHARED_CONTEXT_CODEX_SESSIONS_ROOT", Path.home() / ".codex" / "sessions")),
                 ClaudeHistoryResolver(claude_root or env_path("SHARED_CONTEXT_CLAUDE_PROJECTS_ROOT", Path.home() / ".claude" / "projects")),
                 CursorHistoryResolver(cursor_root or env_path("SHARED_CONTEXT_CURSOR_WORKSPACE_STORAGE_ROOT", default_cursor_root())),
+                AntigravityHistoryResolver(antigravity_root or env_path("SHARED_CONTEXT_ANTIGRAVITY_DATA_ROOT", Path.home() / ".gemini" / "antigravity")),
             ]
         self._by_name = {resolver.agent_name: resolver for resolver in self.resolvers}
         if len(self._by_name) != len(self.resolvers):
@@ -2431,6 +2645,24 @@ def iter_jsonl(
     guard()
 
 
+def _antigravity_session_id_from_path(path: Path) -> str:
+    try:
+        parts = path.parts
+        if (
+            len(parts) >= 5
+            and parts[-1] in {"transcript.jsonl", "transcript_full.jsonl"}
+            and parts[-2] == "logs"
+            and parts[-3] == ".system_generated"
+            and parts[-5] == "brain"
+        ):
+            sid = str(parts[-4]).strip()
+            if sid and sid not in {".", ".."}:
+                return sid
+    except (IndexError, AttributeError):
+        pass
+    return ""
+
+
 def native_conversation_identity_refs(
     path: Path,
     agent_name: str,
@@ -2452,6 +2684,12 @@ def native_conversation_identity_refs(
     session_values: set[str] = set()
     window_values: set[str] = set()
     normalized_agent = str(agent_name).strip().lower()
+    if normalized_agent == "antigravity":
+        agy_sid = _antigravity_session_id_from_path(path)
+        if agy_sid:
+            refs["session"] = session_ref_id(agent_name, agy_sid)
+            refs["window"] = window_ref_id(agent_name, agy_sid)
+        return refs
     for record in iter_jsonl(path, limit=100, execution_guard=guard):
         guard()
         record_type = str(record.get("type", "")).lower()

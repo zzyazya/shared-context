@@ -21,6 +21,11 @@ MUTATING_TOOL_NAMES = frozenset(
         "deletefile",
         "movefile",
         "renamefile",
+        "writefile",
+        "editfile",
+        "writetofile",
+        "replacefilecontent",
+        "multireplacefilecontent",
     }
 )
 
@@ -61,20 +66,28 @@ def transcript_artifact_observations(
 
 def record_artifact_observations(record: dict[str, Any], agent_name: str, timestamp: str = "") -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
-    provenance = "codex_transcript" if canonical_agent_name(agent_name) == "codex" else "claude_tool_history"
+    canonical_agent = canonical_agent_name(agent_name)
+    provenance = (
+        "codex_transcript"
+        if canonical_agent == "codex"
+        else "antigravity_transcript"
+        if canonical_agent == "antigravity"
+        else "claude_tool_history"
+    )
 
     for value in find_values(record, {"modified_files", "file_paths"}):
         if isinstance(value, list):
             for path in value:
-                if isinstance(path, str) and is_design_document_path(path):
-                    result.append(observation(path, "modified", provenance, timestamp, agent_name))
+                cleaned = clean_tool_path(path)
+                if cleaned and is_design_document_path(cleaned):
+                    result.append(observation(cleaned, "modified", provenance, timestamp, agent_name))
 
     for node in walk_dicts(record):
         tool_name = compact_tool_name(node.get("name") or node.get("tool_name") or node.get("toolName"))
         node_type = str(node.get("type", "")).casefold()
         if tool_name not in MUTATING_TOOL_NAMES and node_type not in {"tool_use", "tooluse"}:
             continue
-        tool_input = node.get("input") or node.get("tool_input") or node.get("arguments")
+        tool_input = node.get("input") or node.get("tool_input") or node.get("arguments") or node.get("args")
         if isinstance(tool_input, str):
             parsed = parse_json_object(tool_input)
             if parsed:
@@ -89,16 +102,17 @@ def record_artifact_observations(record: dict[str, Any], agent_name: str, timest
             result.extend(patch_observations(patch_text, provenance, timestamp, agent_name))
             continue
         if isinstance(tool_input, dict):
-            for key in ["file_path", "path", "new_path", "destination"]:
-                value = tool_input.get(key)
-                if isinstance(value, str) and is_design_document_path(value):
-                    result.append(observation(value, tool_change_kind(effective_name), provenance, timestamp, agent_name))
+            for key in ["file_path", "path", "Path", "TargetFile", "target_file", "AbsolutePath", "new_path", "destination"]:
+                cleaned = clean_tool_path(tool_input.get(key))
+                if cleaned and is_design_document_path(cleaned):
+                    result.append(observation(cleaned, tool_change_kind(effective_name), provenance, timestamp, agent_name))
             for key in ["file_paths", "modified_files", "files"]:
                 values = tool_input.get(key)
                 if isinstance(values, list):
                     for value in values:
-                        if isinstance(value, str) and is_design_document_path(value):
-                            result.append(observation(value, tool_change_kind(effective_name), provenance, timestamp, agent_name))
+                        cleaned = clean_tool_path(value)
+                        if cleaned and is_design_document_path(cleaned):
+                            result.append(observation(cleaned, tool_change_kind(effective_name), provenance, timestamp, agent_name))
 
     payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
     payload_name = compact_tool_name(payload.get("name") or payload.get("tool_name"))
@@ -198,8 +212,22 @@ def compact_tool_name(value: Any) -> str:
     return "".join(ch for ch in str(value or "").casefold() if ch.isalnum())
 
 
+def clean_tool_path(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip()
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        try:
+            decoded = json.loads(raw)
+            if isinstance(decoded, str):
+                raw = decoded.strip()
+        except ValueError:
+            raw = raw.strip('"')
+    return raw.strip("'").strip()
+
+
 def tool_change_kind(tool_name: str) -> str:
-    if tool_name in {"write", "createfile"}:
+    if tool_name in {"write", "createfile", "writefile", "writetofile"}:
         return "created"
     if tool_name == "deletefile":
         return "deleted"
