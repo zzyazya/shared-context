@@ -109,6 +109,7 @@ def build(
                 "--hidden-import", "shared_context.plugin.playbooks.engine",
                 "--hidden-import", "shared_context.plugin.playbooks.llm",
                 "--hidden-import", "shared_context.plugin.playbooks.trace_extractor",
+                "--hidden-import", "shared_context.plugin.playbooks.anchor_health",
                 "--collect-data", "jsonschema_specifications",
                 "--copy-metadata", "mcp", "--copy-metadata", "mcp-types",
                 "--exclude-module", "shared_context.central",

@@ -1224,7 +1224,7 @@ def build_v2_tools(
                 "workspace_path": _str("Repo path.", default="."),
                 "target_files": _str_list("Target files."),
                 "peers": _str_list("Peer IDs/names."),
-                "exchange_mode": _str("Mode.", default="auto", enum=["auto", "patch", "ask_ai"]),
+                "exchange_mode": _str("Mode.", default="auto", enum=["auto", "patch", "excel_diff", "ask_ai"]),
                 "goal": _str("Edit goal.", default=""),
                 "review_id": _str("Review ID.", default=""),
                 "wait_seconds": _int("Wait sec.", default=30, minimum=0, maximum=120),

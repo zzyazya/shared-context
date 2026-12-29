@@ -1417,6 +1417,23 @@ class HttpTeamBrokerClient:
             {"playbook_id": str(playbook_id)},
         )
 
+    def report_playbook_anchor_health(self, reports: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/playbooks/anchor-health",
+            {"reports": list(reports or [])},
+        )
+
+    def playbook_stale_summary(
+        self,
+        *,
+        project_id: str = "",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/playbooks/stale-summary",
+            {"project_id": str(project_id or ""), "limit": int(limit or 10)},
+        )
+
     def list_designs_v4(
         self,
         *,

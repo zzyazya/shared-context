@@ -20,12 +20,183 @@ from typing import Any, Iterable, Mapping
 
 from ...agent_identity import canonical_agent_name
 from ...contracts.models import WorkspaceRecord
-from ...contracts.playbooks import SessionWorkflowTrace, scrub_sensitive_text
+from ...contracts.playbooks import (
+    SessionWorkflowTrace,
+    clean_error_signatures,
+    normalize_error_signature,
+    scrub_sensitive_text,
+)
 from ...contracts.utils import now_iso, sha256_text
 from ..conversation_sources import AgentHistoryResolverRegistry
 
 
 INTERNAL_LLM_MARKER = "[shared-context-internal-llm]"
+TOOL_RESULT_MAX_SCAN_CHARS = 2048
+
+# ---------------------------------------------------------------------------
+# S3 Pitfall Immunity Funnel: Whitelist / Blacklist & Normalized Signatures
+# ---------------------------------------------------------------------------
+_EXIT_CODE_NONZERO_RE = re.compile(
+    r"(?i)(?:command\s+exited\s+with\s+code|exit\s+code|returncode|exit\s+status)\s*[:=]?\s*([1-9]\d*)"
+)
+_EXIT_CODE_ZERO_RE = re.compile(
+    r"(?i)(?:command\s+exited\s+with\s+code|exit\s+code|returncode|exit\s+status)\s*[:=]?\s*0\b"
+)
+_PITFALL_BLACKLIST_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:SyntaxError|IndentationError|TabError|NameError)\b|"
+    r"\bCS(?:1002|1003|1513|1519|1525)\b|"
+    r"unexpected\s+symbol\s+near|expected\s+['\";}]|"
+    r"\bAssertionError\b|^\s*FAILED\s+tests?/|^\s*E\s+assert\b|"
+    r"\b(?:TimeoutError|ReadTimeout|ConnectTimeout|ConnectionResetError|ConnectionRefusedError)\b|"
+    r"\bHTTP\s*(?:429|502|503|504)\b|status\s+code\s+(?:429|502|503|504)|rate\s*limit|"
+    r"\b401\s+Unauthorized\b|token\s+expired"
+    r")",
+    re.MULTILINE,
+)
+_PITFALL_ENV_SYSTEM_RE = re.compile(
+    r"(?i)(?:"
+    r"WinError\s*(?:3|5|32|206)\b|\bMAX_PATH\b|"
+    r"\b(?:UnicodeDecodeError|UnicodeEncodeError)\b|codec\s+can['’]t\s+(?:decode|encode)|"
+    r"\bPermissionError\b|\bModuleNotFoundError\b|No\s+module\s+named\s+['\"]?[A-Za-z0-9_.-]+|"
+    r"LF\s+will\s+be\s+replaced\s+by\s+CRLF|git-lfs|submodule\s+error"
+    r")"
+)
+_PITFALL_ENGINE_MCP_RE = re.compile(
+    r"(?i)(?:"
+    r"\bUnityException\b|\bMissingReferenceException\b|\bNullReferenceException\b|"
+    r"\bAssetBundle\b.*\b(?:error|fail|missing|conflict)\b|Shader\s+error\b|"
+    r"\bCS(?:0246|0117|0103|0029|1061|0234|0535)\b|"
+    r"\b(?:xlrd|openpyxl|BadZipFile)\b|luac\s*:.*error"
+    r")"
+)
+_PITFALL_PROJECT_SCRIPT_TOOL_RE = re.compile(
+    r"(?i)^cmd:(?:python(?:3(?:\.\d+)?)?|py|node|pnpm|npm|dotnet|unity|luac|lua|cmake|msbuild|cargo|popo-cli|powershell|pwsh|bash|sh)\b.*"
+    r"(?:\.py\b|\.ps1\b|\.sh\b|\.bat\b|export|build|pack|bundle|config|table|excel|luac|unity|msbuild|cmake|validate|check)",
+)
+_PITFALL_ERROR_CLASS_RE = re.compile(
+    r"\b(CS\d{4}|WinError\s*\d+|HTTP\s*\d{3}|"
+    r"(?:Key|Value|Type|Attribute|Import|ModuleNotFound|Permission|UnicodeDecode|UnicodeEncode|Runtime|FileNotFound|OSError|IO|JSONDecode|BadZipFile|Unity|MissingReference|NullReference)[A-Za-z]*Error|"
+    r"[A-Z][A-Za-z0-9]+Exception|Shader\s+error|AssetBundle\s+\w+)\b"
+)
+_PITFALL_KEY_DETAIL_RE = re.compile(
+    r"(?:No\s+module\s+named\s+['\"]?([A-Za-z0-9_.-]+)['\"]?|"
+    r"KeyError\s*:\s*['\"]?([A-Za-z0-9_.-]{2,40})['\"]?|"
+    r"(?:CS\d{4})\s*:\s*([^\n]{6,64})|"
+    r"(?:Error|Exception)\s*:\s*([^\n]{6,64}))",
+    re.IGNORECASE,
+)
+
+
+def _pitfall_tool_family(tool_label: str) -> str:
+    text = " ".join(str(tool_label or "").split()).strip()
+    if not text:
+        return ""
+    if text.startswith("cmd:"):
+        parts = text[4:].strip().split()
+        if not parts:
+            return "cmd"
+        # Keep executable + primary script/subcommand (up to 2 stable tokens)
+        exe = Path(parts[0].strip("'\"")).name
+        script = ""
+        for tok in parts[1:]:
+            if tok.startswith("-") and tok not in {"-m"}:
+                continue
+            if tok == "-m":
+                continue
+            script = Path(tok.strip("'\"")).name
+            break
+        return f"cmd:{exe} {script}".strip()
+    return text.split("(", 1)[0].strip()[:48]
+
+
+def _classify_tool_error_for_pitfall(
+    tool_label: str,
+    output_text: str,
+    *,
+    explicit_is_error: bool = False,
+) -> tuple[str, str, str, str]:
+    """Classify one bounded tool output for S3 pitfall extraction.
+
+    Returns ``(status, category, signature, short_excerpt)`` where ``status`` is one of:
+    ``"success"``, ``"blacklisted"``, ``"not_whitelisted"``, or ``"whitelisted"``.
+    """
+    snippet = str(output_text or "")[:TOOL_RESULT_MAX_SCAN_CHARS]
+    if not snippet.strip():
+        return ("not_whitelisted", "", "", "") if explicit_is_error else ("success", "", "", "")
+
+    nonzero_m = _EXIT_CODE_NONZERO_RE.search(snippet)
+    zero_m = _EXIT_CODE_ZERO_RE.search(snippet)
+    looks_error = bool(
+        explicit_is_error
+        or nonzero_m
+        or (
+            not zero_m
+            and (
+                "traceback (most recent call last)" in snippet.casefold()
+                or _PITFALL_ENV_SYSTEM_RE.search(snippet)
+                or _PITFALL_ENGINE_MCP_RE.search(snippet)
+                or re.search(r'(?i)"status"\s*:\s*"(?:error|failed)"', snippet)
+            )
+        )
+    )
+    if not looks_error:
+        return "success", "", "", ""
+
+    # Gate 1a: Blacklist drops ordinary syntax/assertion/transient noise immediately
+    if _PITFALL_BLACKLIST_RE.search(snippet) and not _PITFALL_ENV_SYSTEM_RE.search(snippet):
+        return "blacklisted", "", "", ""
+
+    family = _pitfall_tool_family(tool_label)
+    lowered_label = str(tool_label or "").casefold()
+    category = ""
+    if _PITFALL_ENV_SYSTEM_RE.search(snippet):
+        category = "env_system"
+    elif (
+        lowered_label.startswith(("unitymcp:", "qz_gateway:", "unitymenu:"))
+        or _PITFALL_ENGINE_MCP_RE.search(snippet)
+    ):
+        category = "engine_mcp"
+    elif _PITFALL_PROJECT_SCRIPT_TOOL_RE.search(str(tool_label or "")):
+        category = "project_script"
+    else:
+        return "not_whitelisted", "", "", ""
+
+    err_cls_m = _PITFALL_ERROR_CLASS_RE.search(snippet)
+    err_class = err_cls_m.group(1) if err_cls_m else (
+        f"exit_{nonzero_m.group(1)}" if nonzero_m else "tool_error"
+    )
+    detail = ""
+    det_m = _PITFALL_KEY_DETAIL_RE.search(snippet)
+    if det_m:
+        detail = next((g for g in det_m.groups() if g), "")
+    elif nonzero_m:
+        # Grab the most informative last non-empty error line
+        lines = [ln.strip() for ln in snippet.splitlines() if ln.strip()]
+        for ln in reversed(lines[-8:]):
+            if not _EXIT_CODE_NONZERO_RE.search(ln) and len(ln) >= 6:
+                detail = ln[:64]
+                break
+
+    raw_sig = f"{family or category}|{err_class}" + (f"|{detail}" if detail else "")
+    sig = normalize_error_signature(raw_sig)
+    if not sig:
+        return "not_whitelisted", "", "", ""
+
+    # Pick compact scrubbed excerpt (first matching error line)
+    excerpt = ""
+    for ln in snippet.splitlines():
+        s = ln.strip()
+        if s and (
+            err_class.casefold() in s.casefold()
+            or "error" in s.casefold()
+            or "exception" in s.casefold()
+        ):
+            excerpt = scrub_sensitive_text(s)[:180]
+            break
+    if not excerpt:
+        excerpt = scrub_sensitive_text(" ".join(snippet.split()))[:180]
+    return "whitelisted", category, sig, excerpt
 
 _SKILL_OR_RULE_PATH_RE = re.compile(
     r"(?i)(?:^|/)("
@@ -435,7 +606,25 @@ def _add_unique(target: list[str], value: str, *, limit: int = 32) -> None:
         target.append(cleaned)
 
 
-def extract_trace_from_jsonl(
+def _extract_output_text_from_node(node: Mapping[str, Any]) -> str:
+    for key in ("output", "content", "result", "response", "error"):
+        val = node.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            return val[:TOOL_RESULT_MAX_SCAN_CHARS]
+        if isinstance(val, (list, dict)):
+            txt = _extract_text_from_content(val)
+            if txt:
+                return txt[:TOOL_RESULT_MAX_SCAN_CHARS]
+            try:
+                return json.dumps(val, ensure_ascii=False)[:TOOL_RESULT_MAX_SCAN_CHARS]
+            except (TypeError, ValueError):
+                return str(val)[:TOOL_RESULT_MAX_SCAN_CHARS]
+    return ""
+
+
+def _parse_jsonl_with_funnel(
     path: Path,
     *,
     agent_name: str,
@@ -443,19 +632,40 @@ def extract_trace_from_jsonl(
     project_id: str,
     workspace_root: Path | None = None,
     max_lines: int = 4000,
-) -> SessionWorkflowTrace | None:
-    """Parse one JSONL transcript (Codex / Claude / Cursor) into a privacy-safe Workflow Trace."""
+) -> tuple[SessionWorkflowTrace | None, dict[str, Any]]:
+    """Parse one JSONL transcript and return ``(trace_or_none, pitfall_funnel_stats)``."""
 
     user_turns: list[str] = []
     skills_read: list[str] = []
     tools_invoked: list[str] = []
     touched_patterns: list[str] = []
     human_corrections: list[str] = []
+    correction_turns: list[int] = []
     user_directives: list[str] = []
     verification_signals: list[str] = []
     key_exchanges: list[str] = []
     latest_ts = ""
     turn_count = 0
+
+    # S3 pitfall funnel state (strictly bounded per session)
+    call_id_to_tool: dict[str, tuple[str, int]] = {}
+    last_tool_label = ""
+    raw_tool_failures = 0
+    blacklisted_failures = 0
+    not_whitelisted_failures = 0
+    whitelisted_failures = 0
+    pitfall_records: dict[str, dict[str, Any]] = {}
+    active_by_family: dict[str, set[str]] = {}
+
+    empty_stats = {
+        "raw_tool_failures": 0,
+        "blacklisted_failures": 0,
+        "not_whitelisted_failures": 0,
+        "whitelisted_failures": 0,
+        "pain_passed": 0,
+        "resolved_passed": 0,
+        "pitfalls": [],
+    }
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -463,7 +673,7 @@ def extract_trace_from_jsonl(
                 if line_no > max_lines:
                     break
                 if INTERNAL_LLM_MARKER in raw_line:
-                    return None
+                    return None, empty_stats
                 try:
                     record = json.loads(raw_line)
                 except json.JSONDecodeError:
@@ -505,11 +715,10 @@ def extract_trace_from_jsonl(
                     text = _extract_text_from_content(record.get("content") or record.get("text"))
 
                 if INTERNAL_LLM_MARKER in text:
-                    return None
+                    return None, empty_stats
 
                 raw_trimmed = text.strip()
                 if role == "user" and any(raw_trimmed.startswith(p) for p in _SYSTEM_USER_PREFIXES):
-                    # Still mine any Skill paths injected into Codex skill/system blocks? No, ignore bootstrap boilerplate.
                     raw_trimmed = ""
 
                 cleaned_text = scrub_sensitive_text(" ".join(raw_trimmed.split())).strip()
@@ -520,6 +729,7 @@ def extract_trace_from_jsonl(
                         _add_unique(user_directives, cleaned_text[:300], limit=12)
                     if len(cleaned_text) >= 12 and _CORRECTION_RE.search(cleaned_text):
                         _add_unique(human_corrections, cleaned_text[:360], limit=12)
+                        correction_turns.append(turn_count)
                     if _VERIFICATION_USER_RE.search(cleaned_text):
                         _add_unique(verification_signals, f"user_confirm:{cleaned_text[:180]}", limit=12)
                     if len(key_exchanges) < 12:
@@ -528,9 +738,70 @@ def extract_trace_from_jsonl(
                     if len(key_exchanges) < 12 and len(cleaned_text) >= 24:
                         key_exchanges.append(f"AI: {cleaned_text[:320]}")
 
-                # 2. Extract tool calls & file references anywhere inside the record
+                # 2. Extract tool calls, bounded tool outputs (S3), & file references
                 for node in _walk_dicts(record):
                     ntype = str(node.get("type") or "").casefold()
+
+                    # 2a. Bounded tool_result / function_call_output handling (S3 Pitfall Funnel)
+                    if ntype in {
+                        "function_call_output",
+                        "custom_tool_call_output",
+                        "tool_result",
+                        "tool_output",
+                        "function_response",
+                    }:
+                        call_ref = str(
+                            node.get("call_id")
+                            or node.get("tool_use_id")
+                            or node.get("tool_call_id")
+                            or ""
+                        ).strip()
+                        orig_label, orig_turn = call_id_to_tool.get(call_ref, ("", turn_count))
+                        if not orig_label:
+                            raw_n = str(node.get("name") or node.get("tool_name") or "").strip()
+                            orig_label = raw_n or last_tool_label
+                        if orig_label:
+                            out_text = _extract_output_text_from_node(node)
+                            explicit_err = bool(node.get("is_error") or node.get("isError"))
+                            status, category, sig, excerpt = _classify_tool_error_for_pitfall(
+                                orig_label, out_text, explicit_is_error=explicit_err
+                            )
+                            family = _pitfall_tool_family(orig_label)
+                            if status == "success":
+                                for pending_sig in list(active_by_family.get(family, ())):
+                                    rec = pitfall_records.get(pending_sig)
+                                    if rec is not None:
+                                        rec["resolved"] = True
+                                        rec["resolved_turn"] = turn_count
+                                active_by_family.pop(family, None)
+                            else:
+                                raw_tool_failures += 1
+                                if status == "blacklisted":
+                                    blacklisted_failures += 1
+                                elif status == "not_whitelisted":
+                                    not_whitelisted_failures += 1
+                                elif status == "whitelisted" and sig:
+                                    whitelisted_failures += 1
+                                    existing_rec = pitfall_records.get(sig)
+                                    if existing_rec is None and len(pitfall_records) < 32:
+                                        pitfall_records[sig] = {
+                                            "signature": sig,
+                                            "category": category,
+                                            "tool_family": family,
+                                            "fail_count": 1,
+                                            "first_turn": orig_turn,
+                                            "last_turn": turn_count,
+                                            "resolved": False,
+                                            "resolved_turn": -1,
+                                            "excerpt": excerpt,
+                                        }
+                                    elif existing_rec is not None:
+                                        existing_rec["fail_count"] = int(existing_rec["fail_count"]) + 1
+                                        existing_rec["last_turn"] = turn_count
+                                    if family and sig in pitfall_records:
+                                        active_by_family.setdefault(family, set()).add(sig)
+                        continue
+
                     tname = str(
                         node.get("name") or node.get("tool_name") or node.get("toolName") or ""
                     ).strip()
@@ -560,6 +831,15 @@ def extract_trace_from_jsonl(
                     )
                     if label:
                         _add_unique(tools_invoked, label, limit=32)
+                        last_tool_label = label
+                        cid = str(
+                            node.get("call_id")
+                            or node.get("id")
+                            or node.get("tool_call_id")
+                            or ""
+                        ).strip()
+                        if cid and len(call_id_to_tool) < 256:
+                            call_id_to_tool[cid] = (label, turn_count)
                         if is_verify:
                             _add_unique(verification_signals, label, limit=12)
                     for sr in s_reads:
@@ -569,17 +849,61 @@ def extract_trace_from_jsonl(
                         if pat:
                             _add_unique(touched_patterns, pat, limit=24)
     except OSError:
-        return None
+        return None, empty_stats
+
+    # Apply Gate 2 (Pain Threshold) and Gate 3 (Resolved-Only Gate)
+    pain_passed = 0
+    resolved_pitfalls: list[dict[str, Any]] = []
+    has_user_confirm = any(v.startswith("user_confirm:") for v in verification_signals)
+    for rec in pitfall_records.values():
+        fail_count = int(rec.get("fail_count", 1) or 1)
+        first_turn = int(rec.get("first_turn", 0) or 0)
+        last_turn = int(rec.get("last_turn", first_turn) or first_turn)
+        resolved_turn = int(rec.get("resolved_turn", -1))
+        spanned_turns = max(last_turn, resolved_turn) - first_turn
+        upper_turn = resolved_turn if resolved_turn >= first_turn else turn_count
+        had_scoped_correction = any(first_turn < ct <= upper_turn for ct in correction_turns)
+        pain_ok = (
+            fail_count >= 2
+            or spanned_turns >= 2
+            or (had_scoped_correction and fail_count >= 1)
+        )
+        if not pain_ok:
+            continue
+        pain_passed += 1
+        resolved_ok = bool(rec.get("resolved")) or has_user_confirm
+        if not resolved_ok:
+            continue
+        resolved_pitfalls.append(
+            {
+                "signature": rec["signature"],
+                "category": rec["category"],
+                "tool_family": rec["tool_family"],
+                "fail_count": fail_count,
+                "excerpt": rec["excerpt"],
+            }
+        )
+
+    error_signatures = clean_error_signatures([p["signature"] for p in resolved_pitfalls])
+    funnel_stats = {
+        "raw_tool_failures": raw_tool_failures,
+        "blacklisted_failures": blacklisted_failures,
+        "not_whitelisted_failures": not_whitelisted_failures,
+        "whitelisted_failures": whitelisted_failures,
+        "pain_passed": pain_passed,
+        "resolved_passed": len(resolved_pitfalls),
+        "pitfalls": resolved_pitfalls,
+    }
 
     if not user_turns and not tools_invoked:
-        return None
+        return None, funnel_stats
 
     goal_parts = user_turns[:2]
     if len(user_turns) > 2:
         goal_parts.append(user_turns[-1])
     user_goal = " | ".join(goal_parts)[:1200]
 
-    return SessionWorkflowTrace(
+    trace = SessionWorkflowTrace(
         session_key=sha256_text(f"{agent_name}:{path.name}:{user_goal[:120]}")[-16:],
         workspace_id=workspace_id,
         project_id=project_id,
@@ -593,9 +917,60 @@ def extract_trace_from_jsonl(
         user_directives=user_directives,
         verification_signals=verification_signals,
         key_exchanges=key_exchanges,
+        error_signatures=error_signatures,
+        resolved_pitfalls=resolved_pitfalls[:6],
         turn_count=turn_count,
         source_path_hash=sha256_text(str(path))[-16:],
     )
+    return trace, funnel_stats
+
+
+def extract_trace_from_jsonl(
+    path: Path,
+    *,
+    agent_name: str,
+    workspace_id: str,
+    project_id: str,
+    workspace_root: Path | None = None,
+    max_lines: int = 4000,
+) -> SessionWorkflowTrace | None:
+    """Parse one JSONL transcript (Codex / Claude / Cursor / Antigravity) into a privacy-safe Workflow Trace."""
+    trace, _stats = _parse_jsonl_with_funnel(
+        path,
+        agent_name=agent_name,
+        workspace_id=workspace_id,
+        project_id=project_id,
+        workspace_root=workspace_root,
+        max_lines=max_lines,
+    )
+    return trace
+
+
+def inspect_jsonl_pitfall_funnel(
+    path: Path,
+    *,
+    agent_name: str = "codex",
+    workspace_id: str = "",
+    project_id: str = "",
+    workspace_root: Path | None = None,
+    max_lines: int = 4000,
+) -> dict[str, Any]:
+    """Read-only diagnostic running the exact S3 pitfall funnel on one JSONL transcript."""
+    trace, stats = _parse_jsonl_with_funnel(
+        path,
+        agent_name=agent_name,
+        workspace_id=workspace_id,
+        project_id=project_id,
+        workspace_root=workspace_root,
+        max_lines=max_lines,
+    )
+    return {
+        "path": str(path),
+        "agent_name": agent_name,
+        "turn_count": trace.turn_count if trace else 0,
+        "error_signatures": list(trace.error_signatures) if trace else [],
+        **stats,
+    }
 
 
 def extract_trace_from_inbox_events(
@@ -614,6 +989,7 @@ def extract_trace_from_inbox_events(
     tools_invoked: list[str] = []
     touched_patterns: list[str] = []
     human_corrections: list[str] = []
+    correction_turns: list[int] = []
     user_directives: list[str] = []
     verification_signals: list[str] = []
     key_exchanges: list[str] = []
@@ -795,7 +1171,9 @@ def discover_workspace_transcript_files(
 
 __all__ = [
     "INTERNAL_LLM_MARKER",
+    "TOOL_RESULT_MAX_SCAN_CHARS",
     "discover_workspace_transcript_files",
     "extract_trace_from_inbox_events",
     "extract_trace_from_jsonl",
+    "inspect_jsonl_pitfall_funnel",
 ]

@@ -31,10 +31,12 @@ from ..contracts.playbooks import (
     DESIGNS_SEARCH_PATH,
     DESIGNS_UPSERT_PATH,
     PLAYBOOKS_ACTION_PATH,
+    PLAYBOOKS_ANCHOR_HEALTH_PATH,
     PLAYBOOKS_DELETE_PATH,
     PLAYBOOKS_LIST_PATH,
     PLAYBOOKS_READ_PATH,
     PLAYBOOKS_SEARCH_PATH,
+    PLAYBOOKS_STALE_SUMMARY_PATH,
     PLAYBOOKS_UPSERT_PATH,
 )
 from ..contracts.governance import (
@@ -1092,7 +1094,9 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         # ------------------------------------------------------------------
         if path == PLAYBOOKS_UPSERT_PATH:
             pb_payload = dict(payload.get("playbook") or payload)
-            return governance.playbooks.upsert(principal, pb_payload)
+            return governance.playbooks.upsert(
+                principal, pb_payload, feedback_store=feedback_store()
+            )
         if path == PLAYBOOKS_LIST_PATH:
             return governance.playbooks.list_playbooks(
                 principal,
@@ -1160,6 +1164,32 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 return {"status": "not_found"}
             except PlaybookAuthorizationError as exc:
                 raise PermissionError(str(exc)) from exc
+        if path == PLAYBOOKS_ANCHOR_HEALTH_PATH:
+            maintainer_project_ids = {
+                str(proj.project_id)
+                for proj in broker.list_projects()
+                if any(
+                    str(getattr(m, "user_id", "")) == principal.user_id
+                    for m in (getattr(proj, "maintainers", None) or ())
+                )
+            }
+            admin_ids = set(broker.team_admin_user_ids())
+            is_admin = "admin" in set(principal.roles) or (
+                bool(admin_ids) and principal.user_id in admin_ids
+            )
+            return governance.playbooks.report_anchor_health(
+                principal,
+                list(payload.get("reports") or []),
+                maintainer_project_ids=maintainer_project_ids,
+                is_admin=is_admin,
+            )
+        if path == PLAYBOOKS_STALE_SUMMARY_PATH:
+            return governance.playbooks.stale_summary(
+                principal,
+                project_id=str(payload.get("project_id") or ""),
+                limit=int(payload.get("limit", 10) or 10),
+                feedback_store=feedback_store(),
+            )
 
         # ------------------------------------------------------------------
         # v4 MD-First Direct Designs API
@@ -1599,9 +1629,12 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 query_value,
                 query_plan,
             )
+            artifact_search_principal = governance.artifact_principal(
+                principal, "search"
+            )
             try:
                 artifacts = governance.artifact_registry.search_resources(
-                    governance.artifact_principal(principal, "search"),
+                    artifact_search_principal,
                     query=query_value,
                     scope=requested_scope,
                     limit=internal_design_limit,
@@ -1778,20 +1811,90 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     if (group_items[0].get("exact_selector") or {}).get("plane") != "generated":
                         group_items.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
                     primary = dict(group_items[0])
-                    primary_plane = (primary.get("exact_selector") or {}).get("plane")
+                    primary_sel = primary.get("exact_selector") or {}
+                    primary_plane = primary_sel.get("plane")
                     primary_meta = (primary.get("source") or {}).get("metadata") or {}
+                    primary_sref = str(
+                        primary_sel.get("scope_ref")
+                        or primary_meta.get("governed_scope_ref")
+                        or ""
+                    ).strip()
+                    primary_obj_key = str(
+                        primary_meta.get("design_object_key") or ""
+                    ).strip()
                     folded_members: list[dict[str, Any]] = []
                     seen_view_ids: set[str] = set()
+                    parent_view_ids: set[str] = set()
+                    primary_vid = str(
+                        primary_sel.get("canonical_view_id")
+                        or primary_meta.get("canonical_view_id")
+                        or ""
+                    )
+                    if primary_plane == "artifact" and primary_vid:
+                        seen_view_ids.add(primary_vid)
+                        parent_view_ids.add(primary_vid)
 
-                    def _add_member(entry: dict[str, Any]) -> None:
-                        vid = str(entry.get("canonical_view_id") or "")
+                    def _member_title(raw_title: Any, binding_disp: str) -> str:
+                        cleaned = str(raw_title or "").strip()
+                        if cleaned:
+                            return cleaned
+                        return Path(binding_disp).name if binding_disp else "子文档"
+
+                    def _normalize_member(entry: Mapping[str, Any]) -> dict[str, Any]:
+                        ref = dict(entry.get("artifact_ref") or {})
+                        bdisp = str(entry.get("binding_display") or "")
+                        vid = str(
+                            entry.get("canonical_view_id")
+                            or ref.get("artifact_view_id")
+                            or (entry.get("exact_selector") or {}).get("canonical_view_id")
+                            or ""
+                        )
+                        rid = str(
+                            entry.get("canonical_resource_id")
+                            or ref.get("artifact_id")
+                            or (entry.get("exact_selector") or {}).get("canonical_resource_id")
+                            or ""
+                        )
+                        digest = str(
+                            entry.get("full_version_digest")
+                            or (entry.get("exact_selector") or {}).get("content_digest")
+                            or ""
+                        )
+                        sref_val = str(
+                            entry.get("governed_scope_ref")
+                            or (entry.get("exact_selector") or {}).get("scope_ref")
+                            or primary_sref
+                        )
+                        normalized: dict[str, Any] = {
+                            "title": _member_title(entry.get("title"), bdisp),
+                            "binding_display": bdisp,
+                            "summary": str(entry.get("summary") or ""),
+                            "document_role": str(entry.get("document_role") or "unknown"),
+                            "canonical_resource_id": rid,
+                            "canonical_view_id": vid,
+                            "full_version_digest": digest,
+                            "governed_scope_ref": sref_val,
+                        }
+                        if primary_plane != "generated":
+                            if isinstance(entry.get("exact_selector"), Mapping):
+                                normalized["exact_selector"] = dict(entry["exact_selector"])
+                            if entry.get("allowed_read_operations"):
+                                normalized["allowed_read_operations"] = list(
+                                    entry["allowed_read_operations"]
+                                )
+                        return normalized
+
+                    def _add_member(entry: Mapping[str, Any]) -> None:
+                        normalized = _normalize_member(entry)
+                        vid = str(normalized.get("canonical_view_id") or "")
                         if vid and vid in seen_view_ids:
                             return
                         if vid:
                             seen_view_ids.add(vid)
-                        folded_members.append(entry)
+                        folded_members.append(normalized)
 
                     # First include sibling artifact resources from the same group
+                    # (and any child design_artifact_members attached to them).
                     for sib in group_items[1:]:
                         sib_sel = sib.get("exact_selector") or {}
                         if sib_sel.get("plane") != "artifact":
@@ -1799,56 +1902,69 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                         sib_src = sib.get("source") or {}
                         sib_meta = sib_src.get("metadata") or {}
                         binding_disp = str(sib_src.get("path_display") or sib_meta.get("binding_display") or "")
-                        fname = Path(binding_disp).name if binding_disp else str(sib.get("title") or "子文档")
+                        sib_vid = str(sib_sel.get("canonical_view_id") or sib_meta.get("canonical_view_id") or "")
+                        if sib_vid:
+                            parent_view_ids.add(sib_vid)
                         summary_txt = str(sib.get("summary") or sib.get("description") or "")
-                        if primary_plane == "generated":
-                            _add_member(
-                                {
-                                    "title": fname,
-                                    "binding_display": binding_disp,
-                                    "summary": summary_txt,
-                                    "canonical_resource_id": str(sib_sel.get("canonical_resource_id") or sib_meta.get("canonical_resource_id") or ""),
-                                    "canonical_view_id": str(sib_sel.get("canonical_view_id") or sib_meta.get("canonical_view_id") or ""),
-                                    "full_version_digest": str(sib_sel.get("content_digest") or sib_meta.get("full_content_digest") or ""),
-                                    "governed_scope_ref": str(sib_sel.get("scope_ref") or sib_meta.get("governed_scope_ref") or ""),
-                                }
-                            )
-                        else:
-                            _add_member(
-                                {
-                                    "title": fname,
-                                    "binding_display": binding_disp,
-                                    "summary": summary_txt,
-                                    "exact_selector": sib_sel,
-                                    "allowed_read_operations": ["full_text"],
-                                    "canonical_view_id": str(sib_sel.get("canonical_view_id") or ""),
-                                }
-                            )
+                        _add_member(
+                            {
+                                "title": _member_title(sib.get("title"), binding_disp),
+                                "binding_display": binding_disp,
+                                "summary": summary_txt,
+                                "document_role": str(sib_meta.get("document_role") or "unknown"),
+                                "canonical_resource_id": str(sib_sel.get("canonical_resource_id") or sib_meta.get("canonical_resource_id") or ""),
+                                "canonical_view_id": sib_vid,
+                                "full_version_digest": str(sib_sel.get("content_digest") or sib_meta.get("full_content_digest") or ""),
+                                "governed_scope_ref": str(sib_sel.get("scope_ref") or sib_meta.get("governed_scope_ref") or ""),
+                                "exact_selector": sib_sel,
+                                "allowed_read_operations": ["full_text"],
+                            }
+                        )
+                        for sib_child in sib.get("design_artifact_members") or []:
+                            if isinstance(sib_child, Mapping):
+                                _add_member(sib_child)
 
-                    # Also preserve any pre-existing design_artifact_members / metadata.artifact_members
+                    # Preserve any pre-existing design_artifact_members / metadata.artifact_members
                     existing_members = list(primary.get("design_artifact_members") or [])
-                    if not existing_members and primary_plane == "generated":
+                    if primary_plane == "generated":
                         for m in primary_meta.get("artifact_members") or []:
                             if not isinstance(m, Mapping):
                                 continue
                             ref = dict(m.get("artifact_ref") or {})
-                            bdisp = str(m.get("binding_display") or "")
-                            fname = Path(bdisp).name if bdisp else str(m.get("title") or "")
-                            existing_members.append(
-                                {
-                                    "title": fname or str(m.get("title") or ""),
-                                    "binding_display": bdisp,
-                                    "canonical_resource_id": str(m.get("canonical_resource_id") or ref.get("artifact_id") or ""),
-                                    "canonical_view_id": str(m.get("canonical_view_id") or ref.get("artifact_view_id") or ""),
-                                    "full_version_digest": str(m.get("full_version_digest") or ""),
-                                    "governed_scope_ref": str(m.get("governed_scope_ref") or ""),
-                                }
-                            )
+                            m_vid = str(m.get("canonical_view_id") or ref.get("artifact_view_id") or "")
+                            if m_vid:
+                                parent_view_ids.add(m_vid)
+                            existing_members.append(dict(m))
                     for m in existing_members:
                         if isinstance(m, Mapping):
-                            _add_member(dict(m))
+                            _add_member(m)
+
+                    # Expand authorized child design_artifact_member views linked via
+                    # artifact_design_memberships or matching parent_object_key.
+                    if primary_sref and (primary_obj_key or parent_view_ids):
+                        try:
+                            expanded_children = (
+                                governance.artifact_registry.list_design_members_for_parent(
+                                    artifact_search_principal,
+                                    governed_scope_ref=primary_sref,
+                                    parent_object_key=primary_obj_key,
+                                    parent_canonical_view_ids=sorted(parent_view_ids),
+                                )
+                            )
+                        except Exception:
+                            expanded_children = []
+                        for child in expanded_children:
+                            if isinstance(child, Mapping):
+                                _add_member(child)
 
                     if folded_members:
+                        def _member_sort_key(item: Mapping[str, Any]) -> tuple[int, str, str]:
+                            bdisp = str(item.get("binding_display") or "").replace("\\", "/")
+                            fname = Path(bdisp).name.casefold() if bdisp else ""
+                            is_overview = 0 if fname in {"readme.md", "index.md", "proposal.md"} else 1
+                            return (is_overview, bdisp.casefold(), str(item.get("title") or "").casefold())
+
+                        folded_members.sort(key=_member_sort_key)
                         primary["design_artifact_members"] = folded_members
                     designs.append(primary)
                 designs.extend(ungrouped_designs)

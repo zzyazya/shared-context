@@ -362,8 +362,17 @@ function ChangesView() {
         response_mode: responseMode,
       });
       if (res.status === "ok") {
-        notify("已响应冲突预审请求", "success");
+        notify(
+          responseMode === "excel_diff"
+            ? "已零模型秒发 Excel 结构化差异"
+            : responseMode === "ai_summary"
+              ? "已拉起本机 AI 查验并回传摘要"
+              : "已响应冲突预审请求",
+          "success",
+        );
         await refreshNotifications();
+      } else if (res.status === "fallback_required") {
+        notify(String(res.hint || "表格超限或无法直解，请改用「本机 AI 查验」"), "warning");
       } else {
         notify(String(res.reason || res.error || "响应失败"), "warning");
       }
@@ -690,27 +699,38 @@ function ChangesView() {
                     <div className="font-mono text-xs text-[var(--text-muted)]">{overlap.join("、")}</div>
                   )}
                   <div className="flex flex-wrap gap-2 pt-1">
-                    <Button
-                      size="xs"
-                      variant="primary"
-                      loading={mutating}
-                      onClick={() => void handleConflictRespond(item.event_key, n, "patch")}
-                    >
-                      发送本地 Diff 补丁
-                    </Button>
+                    {Boolean(n.has_excel) || String(n.recommended_mode || "") === "excel_diff" ? (
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        loading={mutating}
+                        onClick={() => void handleConflictRespond(item.event_key, n, "excel_diff")}
+                      >
+                        秒发 Excel 差异（零模型）
+                      </Button>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        loading={mutating}
+                        onClick={() => void handleConflictRespond(item.event_key, n, "patch")}
+                      >
+                        发送本地 Diff 补丁
+                      </Button>
+                    )}
                     <Button
                       size="xs"
                       variant="secondary"
                       loading={mutating}
-                      onClick={() => void handleConflictRespond(item.event_key, n, "summary")}
+                      onClick={() => void handleConflictRespond(item.event_key, n, "ai_summary")}
                     >
-                      仅发送摘要
+                      本机 AI 查验回传
                     </Button>
                     <Button
                       size="xs"
                       variant="ghost"
                       loading={mutating}
-                      onClick={() => void handleConflictRespond(item.event_key, n, "decline")}
+                      onClick={() => void handleConflictRespond(item.event_key, n, "declined")}
                     >
                       暂不共享
                     </Button>

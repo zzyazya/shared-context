@@ -11,8 +11,11 @@ Stores every playbook as a human-readable Markdown file under
 
 from __future__ import annotations
 
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+import time
+from typing import Any, Callable, Mapping, Sequence
 
 from ..contracts.governance import (
     AuthenticatedPrincipal,
@@ -20,14 +23,23 @@ from ..contracts.governance import (
 )
 from ..contracts.paths import ContextPaths
 from ..contracts.playbooks import (
+    MAX_ACTIVE_GUARDRAILS_PER_PROJECT,
+    PITFALL_COLD_ARCHIVE_DAYS,
     PLAYBOOK_KINDS,
     PLAYBOOK_STATUSES,
     PLAYBOOK_VISIBILITIES,
+    clean_error_signatures,
     make_playbook_id,
+    normalize_error_signature,
     normalize_playbook_payload,
     safe_doc_slug,
     safe_path_segment,
     validate_doc_id,
+)
+from ..contracts.sqlite_runtime import (
+    initialize_runtime_sqlite,
+    open_runtime_sqlite,
+    runtime_sqlite_transaction,
 )
 from .feedback_store import CentralFeedbackStore
 from .markdown_vault import (
@@ -37,6 +49,34 @@ from .markdown_vault import (
     VaultNotFoundError,
 )
 from .user_route_permissions import UserDistillationRoutePermissionStore
+
+
+ANCHOR_HEALTH_SCHEMA_VERSION = "playbook_anchor_health.v1"
+ANCHOR_HEALTH_CONSENSUS_MIN_REPORTERS = 2
+_ANCHOR_HEALTH_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS anchor_health_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS playbook_anchor_reports (
+        playbook_id TEXT NOT NULL,
+        anchor_path TEXT NOT NULL,
+        reporter_user_id TEXT NOT NULL,
+        is_maintainer INTEGER NOT NULL DEFAULT 0,
+        missing INTEGER NOT NULL DEFAULT 1,
+        ref_name TEXT NOT NULL DEFAULT '',
+        updated_at_epoch REAL NOT NULL,
+        PRIMARY KEY (playbook_id, anchor_path, reporter_user_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_playbook_anchor_reports_lookup
+        ON playbook_anchor_reports(playbook_id, missing)
+    """,
+)
 
 
 class PlaybookAuthorizationError(PermissionError):
@@ -53,6 +93,7 @@ class CentralPlaybooksService:
         scope_directory: GovernedScopeDirectory,
         route_permissions: UserDistillationRoutePermissionStore | None = None,
         member_profile_getter: Callable[[str, str], Mapping[str, Any]] | None = None,
+        max_active_guardrails_per_project: int = MAX_ACTIVE_GUARDRAILS_PER_PROJECT,
     ) -> None:
         self.paths = paths if isinstance(paths, ContextPaths) else ContextPaths(Path(paths))
         self.scope_directory = scope_directory
@@ -60,10 +101,249 @@ class CentralPlaybooksService:
             self.paths
         )
         self.member_profile_getter = member_profile_getter
+        self.max_active_guardrails_per_project = max(1, int(max_active_guardrails_per_project))
         self.vault = MarkdownVault(
             self.paths.team_root / "playbooks",
             vault_name="playbooks",
         )
+        self.anchor_health_db_path = self.paths.team_root / "playbooks" / "_anchor_health.sqlite3"
+        self._ensure_anchor_health_db()
+
+    def _ensure_anchor_health_db(self) -> None:
+        self.anchor_health_db_path.parent.mkdir(parents=True, exist_ok=True)
+        initialize_runtime_sqlite(
+            self.anchor_health_db_path,
+            schema_statements=_ANCHOR_HEALTH_STATEMENTS,
+            meta_table="anchor_health_meta",
+            schema_version=ANCHOR_HEALTH_SCHEMA_VERSION,
+            reset_required_error="playbook_anchor_health_schema_reset_required",
+        )
+
+    def _stale_anchors_map(self, playbook_ids: Sequence[str]) -> dict[str, list[str]]:
+        clean_ids = [str(pid).strip() for pid in playbook_ids if str(pid).strip()]
+        if not clean_ids or not self.anchor_health_db_path.is_file():
+            return {}
+        placeholders = ",".join("?" for _ in clean_ids)
+        with closing(open_runtime_sqlite(self.anchor_health_db_path)) as db:
+            rows = db.execute(
+                f"""
+                SELECT playbook_id, anchor_path, reporter_user_id, is_maintainer, missing
+                FROM playbook_anchor_reports
+                WHERE playbook_id IN ({placeholders})
+                """,
+                tuple(clean_ids),
+            ).fetchall()
+        grouped: dict[tuple[str, str], list[tuple[str, int, int]]] = {}
+        for r in rows:
+            key = (str(r["playbook_id"]), str(r["anchor_path"]))
+            grouped.setdefault(key, []).append(
+                (str(r["reporter_user_id"]), int(r["is_maintainer"] or 0), int(r["missing"] or 0))
+            )
+        out: dict[str, list[str]] = {}
+        for (pb_id, anchor), reports in grouped.items():
+            missing_reporters = {u for u, _m, miss in reports if miss == 1}
+            present_reporters = {u for u, _m, miss in reports if miss == 0}
+            maintainer_missing = any(m == 1 and miss == 1 for _u, m, miss in reports)
+            maintainer_present = any(m == 1 and miss == 0 for _u, m, miss in reports)
+            if maintainer_present:
+                continue
+            if maintainer_missing or (
+                len(missing_reporters) >= ANCHOR_HEALTH_CONSENSUS_MIN_REPORTERS
+                and len(missing_reporters) > len(present_reporters)
+            ):
+                out.setdefault(pb_id, []).append(anchor)
+        for pb_id in out:
+            out[pb_id].sort()
+        return out
+
+    def _clear_anchor_reports(self, playbook_id: str) -> None:
+        if not self.anchor_health_db_path.is_file():
+            return
+        with runtime_sqlite_transaction(self.anchor_health_db_path) as db:
+            db.execute("DELETE FROM playbook_anchor_reports WHERE playbook_id=?", (str(playbook_id),))
+
+    def report_anchor_health(
+        self,
+        principal: AuthenticatedPrincipal,
+        reports: Sequence[Mapping[str, Any]],
+        *,
+        maintainer_project_ids: set[str] | None = None,
+        is_admin: bool = False,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Record zero-LLM repo-anchor existence reports verified against origin/HEAD (S4)."""
+        self._ensure_anchor_health_db()
+        authorized_projects = self._authorized_project_ids(principal)
+        maint_set = set(maintainer_project_ids or ())
+        now = time.time() if now_epoch is None else float(now_epoch)
+        accepted = 0
+        touched_ids: set[str] = set()
+        rows_to_write: list[tuple[str, str, str, int, int, str, float]] = []
+
+        for item in list(reports or [])[:200]:
+            if not isinstance(item, Mapping):
+                continue
+            raw_pid = str(item.get("playbook_id") or "").strip()
+            if not raw_pid:
+                continue
+            try:
+                pb_id = validate_doc_id(raw_pid, field_name="playbook_id")
+            except ValueError:
+                continue
+            doc = self.vault.get(pb_id)
+            if doc is None:
+                continue
+            if not self._can_read_meta(principal, doc.frontmatter, authorized_projects):
+                continue
+            doc_proj = str(doc.frontmatter.get("project_id") or "")
+            is_maint = int(bool(is_admin or (doc_proj and doc_proj in maint_set)))
+            ref_name = str(item.get("ref_name") or "origin/HEAD").strip()[:64]
+            for anchor in list(item.get("missing_anchors") or [])[:24]:
+                clean_a = str(anchor or "").strip().replace("\\", "/")[:200]
+                if clean_a:
+                    rows_to_write.append((pb_id, clean_a, principal.user_id, is_maint, 1, ref_name, now))
+                    accepted += 1
+                    touched_ids.add(pb_id)
+            for anchor in list(item.get("present_anchors") or [])[:24]:
+                clean_a = str(anchor or "").strip().replace("\\", "/")[:200]
+                if clean_a:
+                    rows_to_write.append((pb_id, clean_a, principal.user_id, is_maint, 0, ref_name, now))
+                    accepted += 1
+                    touched_ids.add(pb_id)
+
+        if rows_to_write:
+            with runtime_sqlite_transaction(self.anchor_health_db_path) as db:
+                db.executemany(
+                    """
+                    INSERT OR REPLACE INTO playbook_anchor_reports(
+                        playbook_id, anchor_path, reporter_user_id, is_maintainer, missing, ref_name, updated_at_epoch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_write,
+                )
+
+        stale_map = self._stale_anchors_map(sorted(touched_ids)) if touched_ids else {}
+        return {
+            "status": "ok",
+            "accepted_reports": accepted,
+            "playbooks_evaluated": len(touched_ids),
+            "confirmed_stale_playbooks": len(stale_map),
+            "stale_anchors_by_playbook": stale_map,
+        }
+
+    def stale_summary(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        project_id: str = "",
+        limit: int = 10,
+        feedback_store: CentralFeedbackStore | None = None,
+    ) -> dict[str, Any]:
+        """Return maintainer-facing Top N stale/downvoted playbooks for manual review (S4)."""
+        listed = self.list_playbooks(
+            principal,
+            project_id=project_id,
+            include_archived=False,
+            include_body=False,
+            feedback_store=feedback_store,
+        )
+        flagged: list[dict[str, Any]] = []
+        for item in listed.get("playbooks", []):
+            stale = list(item.get("stale_anchors") or [])
+            fb = item.get("feedback") if isinstance(item.get("feedback"), Mapping) else {}
+            negative = int(fb.get("outdated", 0) or 0) + int(fb.get("inaccurate", 0) or 0)
+            helpful = int(fb.get("helpful", 0) or 0)
+            if not stale and negative < 2:
+                continue
+            reasons: list[str] = []
+            if stale:
+                reasons.append(f"锚点缺失({len(stale)}): {', '.join(stale[:3])}")
+            if negative >= 2:
+                reasons.append(f"负面反馈 {negative} 次（有用 {helpful} 次）")
+            flagged.append(
+                {
+                    "playbook_id": str(item.get("id") or ""),
+                    "title": str(item.get("title") or ""),
+                    "kind": str(item.get("kind") or "workflow"),
+                    "status": str(item.get("status") or "draft"),
+                    "owner_user_id": str(item.get("owner_user_id") or ""),
+                    "owner_name": str(item.get("owner_name") or ""),
+                    "stale_anchors": stale,
+                    "negative_votes": negative,
+                    "helpful_votes": helpful,
+                    "reasons": reasons,
+                    "updated_at": str(item.get("updated_at") or ""),
+                }
+            )
+        flagged.sort(
+            key=lambda x: (len(x["stale_anchors"]) > 0, x["negative_votes"], len(x["stale_anchors"])),
+            reverse=True,
+        )
+        capped = flagged[: max(1, min(int(limit), 50))]
+        return {
+            "status": "ok",
+            "project_id": str(project_id or ""),
+            "count": len(capped),
+            "total_flagged": len(flagged),
+            "items": capped,
+        }
+
+    def archive_cold_guardrails(
+        self,
+        project_id: str,
+        *,
+        cold_days: int = PITFALL_COLD_ARCHIVE_DAYS,
+        feedback_store: CentralFeedbackStore | None = None,
+        team_id: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Auto-archive unconfirmed draft guardrails untouched for >= cold_days with zero hits (S3 Gate 5)."""
+        now = time.time() if now_epoch is None else float(now_epoch)
+        cutoff = now - max(1, int(cold_days)) * 86400.0
+        target_proj = str(project_id or "").strip()
+
+        def _pred(meta: dict[str, Any]) -> bool:
+            if target_proj and str(meta.get("project_id") or "") != target_proj:
+                return False
+            return (
+                str(meta.get("kind") or "") == "guardrail"
+                and str(meta.get("status") or "draft") == "draft"
+            )
+
+        candidates = self.vault.list_docs(filter_fn=_pred, include_body=False)
+        if not candidates:
+            return {"status": "ok", "archived_count": 0, "archived_ids": []}
+        fb_map = (
+            feedback_store.get_signals(team_id, [str(c["id"]) for c in candidates])
+            if (feedback_store is not None and team_id)
+            else {}
+        )
+        archived_ids: list[str] = []
+        for item in candidates:
+            pb_id = str(item.get("id") or "")
+            fb = fb_map.get(pb_id, {})
+            if int(fb.get("hit_count", 0) or 0) > 0 or int(fb.get("helpful", 0) or 0) > 0:
+                continue
+            updated_raw = str(item.get("updated_at") or item.get("created_at") or "").strip()
+            ts_epoch = 0.0
+            if updated_raw:
+                try:
+                    dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    ts_epoch = dt.timestamp()
+                except ValueError:
+                    ts_epoch = 0.0
+            if ts_epoch <= 0.0 or ts_epoch > cutoff:
+                continue
+            doc = self.vault.get(pb_id)
+            if doc is None:
+                continue
+            fm = dict(doc.frontmatter)
+            fm["status"] = "archived"
+            self.vault.put(doc_id=pb_id, rel_path=doc.rel_path, frontmatter=fm, body=doc.body)
+            archived_ids.append(pb_id)
+        return {"status": "ok", "archived_count": len(archived_ids), "archived_ids": archived_ids}
 
     def _authorized_project_ids(self, principal: AuthenticatedPrincipal) -> set[str]:
         snapshot = self.scope_directory.collect_authorized_governed_scopes(
@@ -161,6 +441,8 @@ class CentralPlaybooksService:
         self,
         principal: AuthenticatedPrincipal,
         payload: Mapping[str, Any],
+        *,
+        feedback_store: CentralFeedbackStore | None = None,
     ) -> dict[str, Any]:
         profile_name, profile_role = self._owner_profile(principal)
         normalized = normalize_playbook_payload(
@@ -183,6 +465,7 @@ class CentralPlaybooksService:
                 )
 
         existing: VaultDocument | None = None
+        merged_by_signature = False
         if requested_id:
             existing = self.vault.get(requested_id)
             if existing is not None:
@@ -196,6 +479,79 @@ class CentralPlaybooksService:
                     int(existing.frontmatter.get("source_session_count", 1) or 1),
                     int(fm.get("source_session_count", 1) or 1),
                 )
+        elif str(fm.get("kind") or "") == "guardrail" and fm.get("error_signatures"):
+            # S3 Gate 5: deduplicate same-owner guardrail with overlapping error_signatures in-place
+            incoming_sigs = {s.casefold() for s in (fm.get("error_signatures") or []) if s}
+            owner_guardrails = self.vault.list_docs(
+                filter_fn=lambda m: (
+                    str(m.get("owner_user_id") or "") == principal.user_id
+                    and str(m.get("project_id") or "") == project_id
+                    and str(m.get("kind") or "") == "guardrail"
+                    and str(m.get("status") or "draft") != "archived"
+                ),
+                include_body=False,
+            )
+            for cand in owner_guardrails:
+                cand_sigs = {
+                    str(s).casefold()
+                    for s in (cand.get("error_signatures") or [])
+                    if str(s).strip()
+                }
+                if incoming_sigs & cand_sigs:
+                    existing = self.vault.get(str(cand["id"]))
+                    if existing is not None:
+                        requested_id = existing.doc_id
+                        merged_by_signature = True
+                        if existing.frontmatter.get("status") == "confirmed":
+                            fm["status"] = "confirmed"
+                            if existing.frontmatter.get("title"):
+                                fm["title"] = str(existing.frontmatter["title"])
+                        fm["error_signatures"] = clean_error_signatures(
+                            [
+                                *(existing.frontmatter.get("error_signatures") or []),
+                                *(fm.get("error_signatures") or []),
+                            ]
+                        )
+                        fm["confirmed_fixes"] = (
+                            int(existing.frontmatter.get("confirmed_fixes", 0) or 0) + 1
+                        )
+                        fm["source_session_count"] = (
+                            int(existing.frontmatter.get("source_session_count", 1) or 1) + 1
+                        )
+                        break
+
+        # S3 Gate 5: hard active guardrail cap per project (auto-archive 90d cold drafts first)
+        if existing is None and str(fm.get("kind") or "") == "guardrail" and project_id:
+            active_guardrails = self.vault.list_docs(
+                filter_fn=lambda m: (
+                    str(m.get("project_id") or "") == project_id
+                    and str(m.get("kind") or "") == "guardrail"
+                    and str(m.get("status") or "draft") != "archived"
+                ),
+                include_body=False,
+            )
+            if len(active_guardrails) >= self.max_active_guardrails_per_project:
+                self.archive_cold_guardrails(
+                    project_id,
+                    feedback_store=feedback_store,
+                    team_id=principal.team_id,
+                )
+                active_after = self.vault.list_docs(
+                    filter_fn=lambda m: (
+                        str(m.get("project_id") or "") == project_id
+                        and str(m.get("kind") or "") == "guardrail"
+                        and str(m.get("status") or "draft") != "archived"
+                    ),
+                    include_body=False,
+                )
+                if len(active_after) >= self.max_active_guardrails_per_project:
+                    return {
+                        "status": "quota_exceeded",
+                        "reason": "project_guardrail_cap_reached",
+                        "project_id": project_id,
+                        "cap": self.max_active_guardrails_per_project,
+                    }
+
         playbook_id = requested_id or make_playbook_id(
             principal.user_id,
             project_id,
@@ -221,7 +577,7 @@ class CentralPlaybooksService:
         )
         return {
             "status": "ok",
-            "action": "updated" if existing is not None else "created",
+            "action": "merged" if merged_by_signature else ("updated" if existing is not None else "created"),
             "playbook_id": playbook_id,
             "playbook": doc.as_dict(include_body=True),
         }
@@ -280,8 +636,13 @@ class CentralPlaybooksService:
                     stats.get("inaccurate", 0) or 0
                 )
                 item["needs_review"] = negative >= 2 and negative > helpful
+        stale_map = self._stale_anchors_map([str(i["id"]) for i in items]) if items else {}
         for item in items:
             item["is_owner"] = str(item.get("owner_user_id") or "") == principal.user_id
+            stale = stale_map.get(str(item["id"]), [])
+            item["stale_anchors"] = stale
+            if stale:
+                item["needs_review"] = True
         return {
             "status": "ok",
             "count": len(items),
@@ -329,24 +690,46 @@ class CentralPlaybooksService:
             return True
 
         fb_cache: dict[str, dict[str, Any]] = {}
-        if feedback_store is not None:
-            all_visible = self.vault.list_docs(filter_fn=_predicate, include_body=False)
-            if all_visible:
+        stale_cache: dict[str, list[str]] = {}
+        all_visible = self.vault.list_docs(filter_fn=_predicate, include_body=False)
+        visible_ids = [str(i["id"]) for i in all_visible]
+        if visible_ids:
+            stale_cache = self._stale_anchors_map(visible_ids)
+            if feedback_store is not None:
                 fb_cache = feedback_store.get_signals(
                     principal.team_id,
-                    [str(i["id"]) for i in all_visible],
+                    visible_ids,
                     viewer_user_id=principal.user_id,
                 )
 
+        norm_query_cf = normalize_error_signature(query).casefold()
+        raw_query_cf = str(query or "").casefold()
+
         def _boost(meta: dict[str, Any]) -> float:
             score = 0.0
+            pb_id = str(meta.get("id") or "")
             if str(meta.get("status") or "") == "confirmed":
                 score += 0.12
             if str(meta.get("kind") or "") == "workflow":
                 score += 0.04
             if meta.get("tools_used") or meta.get("skills_used"):
                 score += 0.05
-            fb = fb_cache.get(str(meta.get("id") or ""), {})
+            # S3 exact error_signature boost for pitfall recall
+            err_sigs = [str(s) for s in (meta.get("error_signatures") or []) if str(s).strip()]
+            if err_sigs and raw_query_cf:
+                for sig in err_sigs:
+                    sig_cf = sig.casefold()
+                    if (norm_query_cf and sig_cf in norm_query_cf) or sig_cf in raw_query_cf:
+                        score += 0.55
+                        break
+                    sig_parts = [p.strip() for p in sig_cf.split("|") if len(p.strip()) >= 4]
+                    if len(sig_parts) >= 2 and sum(1 for p in sig_parts if p in raw_query_cf) >= 2:
+                        score += 0.40
+                        break
+            # S4 gentle demotion when >=2 peers (or maintainer) confirmed stale anchors
+            if stale_cache.get(pb_id):
+                score -= 0.18
+            fb = fb_cache.get(pb_id, {})
             helpful = int(fb.get("helpful", 0) or 0)
             negative = int(fb.get("outdated", 0) or 0) + int(fb.get("inaccurate", 0) or 0)
             score += min(0.25, helpful * 0.05)
@@ -377,6 +760,7 @@ class CentralPlaybooksService:
                 continue
             hit["playbook_id"] = str(hit["id"])
             hit["feedback"] = fb
+            hit["stale_anchors"] = stale_cache.get(str(hit["id"]), [])
             hit["is_owner"] = str(hit.get("owner_user_id") or "") == principal.user_id
             filtered_hits.append(hit)
 
@@ -408,6 +792,7 @@ class CentralPlaybooksService:
             raise PlaybookAuthorizationError("playbook_read_forbidden")
         data = doc.as_dict(include_body=True)
         data["is_owner"] = str(doc.frontmatter.get("owner_user_id") or "") == principal.user_id
+        data["stale_anchors"] = self._stale_anchors_map([clean_id]).get(clean_id, [])
         return {
             "status": "ok",
             "playbook": data,
@@ -432,6 +817,7 @@ class CentralPlaybooksService:
         op = str(action or "").strip().casefold()
         if op == "delete":
             deleted = self.vault.delete(clean_id)
+            self._clear_anchor_reports(clean_id)
             return {
                 "status": "ok",
                 "action": "deleted",
@@ -490,6 +876,8 @@ class CentralPlaybooksService:
             body=body,
             expected_revision=expected_revision,
         )
+        if op == "edit":
+            self._clear_anchor_reports(clean_id)
         return {
             "status": "ok",
             "action": op,
@@ -503,7 +891,14 @@ class CentralPlaybooksService:
         return self.vault.reindex()
 
     def reset(self, *, project_id: str | None = None) -> dict[str, Any]:
-        return self.vault.reset(project_id=project_id)
+        if project_id is None and self.anchor_health_db_path.is_file():
+            try:
+                self.anchor_health_db_path.unlink()
+            except OSError:
+                pass
+        res = self.vault.reset(project_id=project_id)
+        self._ensure_anchor_health_db()
+        return res
 
 
 __all__ = [

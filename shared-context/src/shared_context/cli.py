@@ -623,7 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
     conflict_review.add_argument("--workspace-path", default=".")
     conflict_review.add_argument("--files", nargs="*", default=[])
     conflict_review.add_argument("--peers", nargs="*", default=[])
-    conflict_review.add_argument("--mode", choices=["auto", "patch", "ask_ai"], default="auto")
+    conflict_review.add_argument("--mode", choices=["auto", "patch", "excel_diff", "ask_ai"], default="auto")
     conflict_review.add_argument("--goal", default="")
     conflict_review.add_argument("--wait", type=float, default=30.0)
     conflict_review.add_argument("--only-current-repo", action="store_true")

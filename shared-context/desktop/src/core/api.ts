@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   BootstrapSnapshot,
   BundlePreviewData,
+  BundleProbeData,
   HandoffDetail,
   InboxItem,
   LocalStorageStats,
@@ -210,6 +211,8 @@ export const api = {
     sidecarGet<HandoffDetail>(`/desktop/team/handoff/detail?handoff_id=${encodeURIComponent(handoffId)}`),
   teamBundlePreview: (handoffId: string) =>
     sidecarGet<BundlePreviewData>(`/desktop/team/handoff/bundle-preview?handoff_id=${encodeURIComponent(handoffId)}`),
+  teamBundleProbe: (handoffId: string) =>
+    sidecarGet<BundleProbeData>(`/desktop/team/handoff/bundle-probe?handoff_id=${encodeURIComponent(handoffId)}`),
   teamInboxStatus: (body: { handoff_id: string; status: string; note?: string }) =>
     sidecarPost("/desktop/team/inbox/status", body),
   teamInboxReply: (body: { handoff_id: string; summary: string; details?: string; status_hint?: string }) =>
@@ -226,6 +229,12 @@ export const api = {
   teamFeedback: (body: Record<string, unknown>) => sidecarPost("/desktop/team/feedback", body),
   teamDesignAction: (body: Record<string, unknown>) => sidecarPost("/desktop/team/design/action", body),
   teamMethodsAction: (body: Record<string, unknown>) => sidecarPost("/desktop/team/methods/action", body),
+  teamMethodsStaleSummary: (projectId = "", limit = 10) =>
+    sidecarGet(`/desktop/team/methods/stale-summary?project=${encodeURIComponent(projectId)}&limit=${limit}`),
+  teamMethodsCheckAnchors: (body: Record<string, unknown> = {}) =>
+    sidecarPost("/desktop/team/methods/check-anchors", body),
+  teamMethodsExportSkill: (body: Record<string, unknown>) =>
+    sidecarPost("/desktop/team/methods/export-skill", body),
   distillPlaybooksNow: (body: Record<string, unknown> = {}) => sidecarPost("/desktop/playbooks/distill", body),
   teamPlanesStatus: () => sidecarGet("/desktop/team/planes/status"),
   teamPlanesReindex: (plane = "all") => sidecarPost("/desktop/team/planes/reindex", { plane }),

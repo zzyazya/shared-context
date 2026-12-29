@@ -114,8 +114,10 @@ def test_repo_url_normalization_and_unity_meta_semantic_filter() -> None:
     assert repo_key_from_git_origin(u1) == repo_key_from_git_origin(u2)
 
     assert recommended_exchange_mode(["Scripts/Skill.lua", "Scripts/Buff.lua"]) == "patch"
-    assert recommended_exchange_mode(["Tables/Item.xlsx"]) == "ask_ai"
-    assert recommended_exchange_mode(["Scripts/Skill.lua", "Tables/Item.xlsx"]) == "ask_ai"
+    assert recommended_exchange_mode(["Tables/Item.xlsx"]) == "excel_diff"
+    assert recommended_exchange_mode(["Scripts/Skill.lua", "Tables/Item.xlsx"]) == "excel_diff"
+    assert recommended_exchange_mode(["Tables/Legacy.xls"]) == "ask_ai"
+    assert recommended_exchange_mode(["Assets/Hero.fbx"]) == "ask_ai"
 
     # Unity .meta noise vs substantive edits
     noise_diff = (
@@ -558,7 +560,7 @@ def test_end_to_end_multi_peer_conflict_review_grant_antiloop_and_mcp_cli(
         peers_by_id = {p["user_id"]: p for p in chk["peers"]}
         assert set(peers_by_id) == {"gz10002", "gz10003", "gz10004"}
         assert peers_by_id["gz10002"]["recommended_mode"] == "patch"
-        assert peers_by_id["gz10003"]["recommended_mode"] == "ask_ai"
+        assert peers_by_id["gz10003"]["recommended_mode"] == "excel_diff"
         assert peers_by_id["gz10004"]["offline_retained"] is True
 
         # 2. Alice launches multi-peer review with short wait=0 (async non-blocking)

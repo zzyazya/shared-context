@@ -27,9 +27,14 @@ from ..contracts.change_bundle import (
     normalize_change_bundle_summary,
 )
 from ..contracts.conflict_review import (
+    CONFLICT_EXCEL_DIFF_MAX_BYTES,
+    CONFLICT_EXCEL_DIFF_MAX_FILES,
+    CONFLICT_EXCEL_DIFF_TIMEOUT_SECONDS,
+    CONFLICT_MAX_BUNDLE_BYTES,
     canonical_path_key,
     is_always_ignored_path,
     is_binary_non_patch_path,
+    is_fast_excel_diff_path,
     normalize_rel_path,
 )
 from ..contracts.models import LocalPolicies
@@ -44,6 +49,7 @@ from .git_wip_scanner import (
     _untracked_file_as_unified_diff,
     discover_git_repo_info,
     discover_nested_git_repos,
+    probe_patch_merge_conflicts,
     scan_git_wip,
 )
 
@@ -734,4 +740,430 @@ def extract_change_bundle(
         "diff_files": diff_files,
         "blob_files": blob_files,
         "manifest": manifest,
+    }
+
+
+def build_bundled_excel_diff(
+    local_path: Path,
+    rel_paths: Sequence[str],
+    *,
+    max_file_bytes: int = CONFLICT_EXCEL_DIFF_MAX_BYTES,
+    max_files: int = CONFLICT_EXCEL_DIFF_MAX_FILES,
+    timeout_seconds: float = CONFLICT_EXCEL_DIFF_TIMEOUT_SECONDS,
+    max_bundle_bytes: int = CONFLICT_MAX_BUNDLE_BYTES,
+) -> dict[str, Any]:
+    """Zero-LLM structured Excel diff builder for L2 conflict pre-review (Phase 1A).
+
+    Enforces strict caps (<= 2 MB/file, <= 5 files, <= 4s wall budget) and
+    returns structured skip reasons so oversized or legacy ``.xls`` tables
+    gracefully fall back to the ``ask_ai`` (qz_gateway Excel MCP) channel.
+    """
+    import time
+
+    info = discover_git_repo_info(local_path)
+    if info is None:
+        return {"status": "not_git_repo", "reason": "local_git_repo_not_found"}
+    repo_root = Path(info["repo_root"])
+    head_sha = str(info.get("head_sha") or "")
+
+    started = time.monotonic()
+    deadline = started + max(0.5, float(timeout_seconds))
+    sections: list[str] = []
+    summary_parts: list[str] = []
+    files_included: list[str] = []
+    files_skipped: list[dict[str, Any]] = []
+    file_stats: list[dict[str, Any]] = []
+    total_bytes = 0
+    truncated = False
+    excel_count = 0
+
+    for raw in rel_paths:
+        rel = normalize_rel_path(str(raw))
+        if not rel:
+            continue
+        if not is_fast_excel_diff_path(rel):
+            files_skipped.append({"rel_path": rel, "reason": "not_fast_diff_xlsx"})
+            continue
+        if excel_count >= max(1, int(max_files)):
+            truncated = True
+            files_skipped.append({"rel_path": rel, "reason": "excel_file_limit_exceeded"})
+            continue
+        if time.monotonic() > deadline:
+            truncated = True
+            files_skipped.append({"rel_path": rel, "reason": "excel_diff_timeout"})
+            continue
+
+        fp = _safe_repo_file(repo_root, rel)
+        if fp is None:
+            files_skipped.append({"rel_path": rel, "reason": "unsafe_path"})
+            continue
+
+        new_bytes: bytes | None = None
+        if fp.is_file():
+            try:
+                size = fp.stat().st_size
+            except OSError:
+                files_skipped.append({"rel_path": rel, "reason": "stat_failed"})
+                continue
+            if size > max_file_bytes:
+                files_skipped.append(
+                    {
+                        "rel_path": rel,
+                        "reason": "excel_too_large",
+                        "size_bytes": size,
+                        "max_bytes": max_file_bytes,
+                    }
+                )
+                continue
+            try:
+                new_bytes = fp.read_bytes()
+            except OSError:
+                files_skipped.append({"rel_path": rel, "reason": "read_failed"})
+                continue
+
+        old_bytes = _git_show_bytes(repo_root, head_sha, rel) if head_sha else None
+        if old_bytes is not None and len(old_bytes) > max_file_bytes:
+            files_skipped.append(
+                {
+                    "rel_path": rel,
+                    "reason": "excel_head_too_large",
+                    "size_bytes": len(old_bytes),
+                    "max_bytes": max_file_bytes,
+                }
+            )
+            continue
+        if old_bytes is None and new_bytes is None:
+            files_skipped.append({"rel_path": rel, "reason": "missing_both_versions"})
+            continue
+
+        excel_count += 1
+        diff_res = diff_xlsx_bytes(old_bytes, new_bytes, rel_path=rel)
+        if diff_res.get("status") != "ok":
+            files_skipped.append(
+                {
+                    "rel_path": rel,
+                    "reason": "excel_parse_failed",
+                    "detail": str(diff_res.get("reason") or "")[:160],
+                }
+            )
+            continue
+
+        md_text = str(diff_res.get("markdown") or "").strip()
+        encoded_len = len(md_text.encode("utf-8"))
+        if total_bytes + encoded_len > max_bundle_bytes:
+            truncated = True
+            files_skipped.append({"rel_path": rel, "reason": "bundle_size_limit_exceeded"})
+            continue
+
+        total_bytes += encoded_len
+        sections.append(md_text)
+        files_included.append(rel)
+        stat_row = {
+            "rel_path": rel,
+            "sheets_changed": int(diff_res.get("sheets_changed", 0) or 0),
+            "rows_added": int(diff_res.get("rows_added", 0) or 0),
+            "rows_modified": int(diff_res.get("rows_modified", 0) or 0),
+            "rows_deleted": int(diff_res.get("rows_deleted", 0) or 0),
+            "truncated": bool(diff_res.get("truncated", False)),
+        }
+        file_stats.append(stat_row)
+        summary_parts.append(
+            f"{Path(rel).name}: {stat_row['sheets_changed']} Sheet "
+            f"(+{stat_row['rows_added']} / ~{stat_row['rows_modified']} / -{stat_row['rows_deleted']})"
+        )
+
+    elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+    header_note = (
+        "> 注：本差异由本地零模型解析器生成，仅比对单元格上次保存的缓存值；"
+        "若含未重算复杂公式或需确认改动意图，请改用对方 AI 查验。\n\n"
+    )
+    excel_diff_text = (header_note + "\n\n---\n\n".join(sections)) if sections else ""
+    summary_text = "；".join(summary_parts) if summary_parts else ""
+    if files_skipped and summary_text:
+        summary_text += f"（另有 {len(files_skipped)} 个文件需 AI 查验或已跳过）"
+
+    return {
+        "status": "ok",
+        "repo_key": info["repo_key"],
+        "repo_name": info["repo_name"],
+        "branch": info["branch"],
+        "head_sha": head_sha,
+        "excel_diff_text": excel_diff_text,
+        "summary_text": summary_text,
+        "files_included": files_included,
+        "files_skipped": files_skipped,
+        "file_stats": file_stats,
+        "truncated": truncated,
+        "total_bytes": len(excel_diff_text.encode("utf-8")),
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+BUNDLE_PROBE_MAX_FILES = 50
+BUNDLE_PROBE_MAX_PATCH_BYTES = 512 * 1024
+BUNDLE_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+def probe_extracted_change_bundle(
+    extract_dir: Path,
+    manifest: Mapping[str, Any],
+    local_repos_by_key: Mapping[str, Path],
+    *,
+    max_files: int = BUNDLE_PROBE_MAX_FILES,
+    max_patch_bytes: int = BUNDLE_PROBE_MAX_PATCH_BYTES,
+    timeout_seconds: float = BUNDLE_PROBE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Zero-pollution local dry-run merge probe for an extracted Change Bundle (S2).
+
+    Uses ``git merge-file`` inside temporary files only — never modifies the user's
+    working tree and never executes any scripts inside the bundle.
+    """
+    import time
+
+    started = time.monotonic()
+    deadline = started + max(0.5, float(timeout_seconds))
+    root = Path(extract_dir).resolve()
+    raw_repos = manifest.get("repos") if isinstance(manifest, Mapping) else None
+    repos_in = list(raw_repos) if isinstance(raw_repos, list) else []
+
+    repo_by_name: dict[str, Path] = {
+        Path(p).name.casefold(): Path(p) for p in local_repos_by_key.values() if p
+    }
+
+    repo_results: list[dict[str, Any]] = []
+    total_probed = 0
+    total_auto_mergeable = 0
+    total_conflicts = 0
+    total_apply_failed = 0
+    total_skipped_limit = 0
+    total_excel_files = 0
+    total_blob_files = 0
+    missing_repos = 0
+
+    for entry in repos_in:
+        if not isinstance(entry, Mapping):
+            continue
+        repo_key = str(entry.get("repo_key") or "").strip()
+        repo_name = str(entry.get("repo_name") or repo_key or "repo").strip()
+        peer_head = str(entry.get("head_sha") or "").strip()
+        patch_rel = str(entry.get("patch_file") or "").strip()
+        files_meta = [f for f in (entry.get("files") or []) if isinstance(f, Mapping)]
+
+        patch_paths = [
+            normalize_rel_path(str(f.get("rel_path") or ""))
+            for f in files_meta
+            if str(f.get("delivery_mode") or "") == "patch" and normalize_rel_path(str(f.get("rel_path") or ""))
+        ]
+        excel_count = sum(1 for f in files_meta if str(f.get("delivery_mode") or "") == "excel_diff")
+        blob_count = sum(1 for f in files_meta if str(f.get("delivery_mode") or "") == "blob")
+        total_excel_files += excel_count
+        total_blob_files += blob_count
+
+        local_repo = local_repos_by_key.get(repo_key)
+        if local_repo is None and repo_name:
+            local_repo = repo_by_name.get(repo_name.casefold())
+
+        if local_repo is None or not Path(local_repo).is_dir():
+            missing_repos += 1
+            repo_results.append(
+                {
+                    "repo_key": repo_key,
+                    "repo_name": repo_name,
+                    "status": "repo_not_found",
+                    "patch_file_count": len(patch_paths),
+                    "excel_file_count": excel_count,
+                    "blob_file_count": blob_count,
+                    "conflict_file_count": 0,
+                    "auto_mergeable_count": 0,
+                    "files": [],
+                }
+            )
+            continue
+
+        local_info = discover_git_repo_info(Path(local_repo))
+        local_branch = str((local_info or {}).get("branch") or "")
+        local_head = str((local_info or {}).get("head_sha") or "")
+
+        if not patch_rel or not patch_paths:
+            repo_results.append(
+                {
+                    "repo_key": repo_key,
+                    "repo_name": repo_name,
+                    "local_repo_root": str(local_repo),
+                    "local_branch": local_branch,
+                    "local_head_sha": local_head,
+                    "same_head": bool(peer_head and local_head and peer_head == local_head),
+                    "status": "no_text_patches",
+                    "patch_file_count": 0,
+                    "excel_file_count": excel_count,
+                    "blob_file_count": blob_count,
+                    "conflict_file_count": 0,
+                    "auto_mergeable_count": 0,
+                    "files": [],
+                }
+            )
+            continue
+
+        patch_file = (root / Path(*[p for p in patch_rel.replace("\\", "/").split("/") if p and p != ".."])).resolve()
+        if not patch_file.is_relative_to(root) or not patch_file.is_file():
+            repo_results.append(
+                {
+                    "repo_key": repo_key,
+                    "repo_name": repo_name,
+                    "local_repo_root": str(local_repo),
+                    "status": "patch_file_missing",
+                    "patch_file_count": len(patch_paths),
+                    "excel_file_count": excel_count,
+                    "blob_file_count": blob_count,
+                    "conflict_file_count": 0,
+                    "auto_mergeable_count": 0,
+                    "files": [],
+                }
+            )
+            continue
+
+        patch_size = patch_file.stat().st_size
+        max_repo_bundle_bytes = max(int(max_patch_bytes), CONFLICT_MAX_BUNDLE_BYTES)
+        if patch_size > max_repo_bundle_bytes:
+            total_skipped_limit += len(patch_paths)
+            repo_results.append(
+                {
+                    "repo_key": repo_key,
+                    "repo_name": repo_name,
+                    "local_repo_root": str(local_repo),
+                    "status": "skipped_limit",
+                    "reason": "patch_bundle_exceeds_probe_cap",
+                    "patch_size_bytes": patch_size,
+                    "patch_file_count": len(patch_paths),
+                    "excel_file_count": excel_count,
+                    "blob_file_count": blob_count,
+                    "conflict_file_count": 0,
+                    "auto_mergeable_count": 0,
+                    "files": [],
+                }
+            )
+            continue
+
+        remaining_budget = max(0, int(max_files) - total_probed)
+        if remaining_budget <= 0 or time.monotonic() > deadline:
+            total_skipped_limit += len(patch_paths)
+            repo_results.append(
+                {
+                    "repo_key": repo_key,
+                    "repo_name": repo_name,
+                    "local_repo_root": str(local_repo),
+                    "status": "skipped_limit",
+                    "reason": "probe_timeout_or_file_limit",
+                    "patch_file_count": len(patch_paths),
+                    "excel_file_count": excel_count,
+                    "blob_file_count": blob_count,
+                    "conflict_file_count": 0,
+                    "auto_mergeable_count": 0,
+                    "files": [],
+                }
+            )
+            continue
+
+        selected_paths = patch_paths[:remaining_budget]
+        skipped_here = patch_paths[remaining_budget:]
+        total_skipped_limit += len(skipped_here)
+        total_probed += len(selected_paths)
+
+        patch_text = patch_file.read_text(encoding="utf-8", errors="replace")
+        probe = probe_patch_merge_conflicts(
+            Path(local_repo),
+            peer_head_sha=peer_head,
+            peer_patch_text=patch_text,
+            overlap_paths=selected_paths,
+        )
+        file_rows = list(probe.get("files") or [])
+        for rel_skipped in skipped_here:
+            file_rows.append(
+                {
+                    "rel_path": rel_skipped,
+                    "merge_status": "skipped_limit",
+                    "conflict_hunks": 0,
+                }
+            )
+
+        conflicts_here = int(probe.get("conflict_file_count", 0) or 0)
+        auto_ok_here = int(probe.get("auto_mergeable_count", 0) or 0)
+        failed_here = sum(
+            1
+            for row in file_rows
+            if str(row.get("merge_status") or "") in {"patch_apply_failed", "unsafe_path"}
+        )
+        total_conflicts += conflicts_here
+        total_auto_mergeable += auto_ok_here
+        total_apply_failed += failed_here
+
+        repo_status = (
+            "conflict"
+            if (conflicts_here > 0 or failed_here > 0)
+            else ("partial_skipped" if skipped_here else "clean")
+        )
+        repo_results.append(
+            {
+                "repo_key": repo_key,
+                "repo_name": repo_name,
+                "local_repo_root": str(local_repo),
+                "local_branch": local_branch,
+                "local_head_sha": local_head,
+                "base_rev": str(probe.get("base_rev") or ""),
+                "same_head": bool(peer_head and local_head and peer_head == local_head),
+                "status": repo_status,
+                "patch_file_count": len(patch_paths),
+                "excel_file_count": excel_count,
+                "blob_file_count": blob_count,
+                "conflict_file_count": conflicts_here,
+                "apply_failed_count": failed_here,
+                "auto_mergeable_count": auto_ok_here,
+                "skipped_limit_count": len(skipped_here),
+                "files": file_rows,
+            }
+        )
+
+    elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+    if total_conflicts > 0 or total_apply_failed > 0:
+        verdict = "conflict"
+        verdict_label = f"存在 {total_conflicts + total_apply_failed} 个文件合入冲突，建议先合并再应用"
+    elif total_probed == 0 and missing_repos == 0:
+        verdict = "no_patches"
+        verdict_label = (
+            f"变更包无文本补丁（含 {total_excel_files} 张 Excel 表 / {total_blob_files} 个二进制资源，请直接核对差异）"
+            if (total_excel_files or total_blob_files)
+            else "变更包未包含可试合的文本补丁"
+        )
+    elif missing_repos > 0 or total_skipped_limit > 0 or total_excel_files > 0 or total_blob_files > 0:
+        verdict = "warning"
+        parts: list[str] = []
+        if total_auto_mergeable:
+            parts.append(f"{total_auto_mergeable} 个文本文件可无冲突合入")
+        if total_excel_files:
+            parts.append(f"另含 {total_excel_files} 张 Excel 配表需核对")
+        if total_blob_files:
+            parts.append(f"{total_blob_files} 个二进制资源")
+        if missing_repos:
+            parts.append(f"{missing_repos} 个仓库本机未找到")
+        if total_skipped_limit:
+            parts.append(f"{total_skipped_limit} 个文件超出预演上限")
+        verdict_label = "；".join(parts) or "部分项需人工核对"
+    else:
+        verdict = "clean"
+        verdict_label = f"全部 {total_auto_mergeable} 个文本文件经 Git 三方试合可无冲突合入"
+
+    return {
+        "status": "ok",
+        "verdict": verdict,
+        "verdict_label": verdict_label,
+        "probed_file_count": total_probed,
+        "auto_mergeable_count": total_auto_mergeable,
+        "conflict_file_count": total_conflicts,
+        "apply_failed_count": total_apply_failed,
+        "skipped_limit_count": total_skipped_limit,
+        "excel_file_count": total_excel_files,
+        "blob_file_count": total_blob_files,
+        "missing_repo_count": missing_repos,
+        "repos": repo_results,
+        "elapsed_ms": elapsed_ms,
     }

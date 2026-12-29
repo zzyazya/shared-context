@@ -158,7 +158,7 @@ PLAYBOOK_BATCH_SYSTEM_PROMPT = (
     "【硬性输出规则】\n"
     "- 标题与正文**严禁出现具体单次需求/功能/怪物/词缀名或单号 ID**（如禁止在标题里写具体工单号或单个玩法名）；如需举例，最多在括号里用一句泛化描述（如‘如共享配置表按 ID 合并’），绝不展开具体业务逻辑。\n"
     "- 一批多条会话合并提炼，**总共只输出 1~3 张**最核心、跨任务可复用的 Playbook（绝不 1 条会话产 1 张卡！）。\n"
-    "- 优先输出 `kind='workflow'`（按人机协作阶段串联的端到端套路）；如果有跨会话反复出现的独立避坑硬约束或评审标尺，可额外输出 1 张极短的 `guardrail` 或 `lens`。\n"
+    "- 优先输出 `kind='workflow'`（按人机协作阶段串联的端到端套路）；如果有跨会话反复出现的独立避坑硬约束、已验证解决的工具链踩坑（`resolved_pitfalls` / `error_signatures`）或评审标尺，可额外输出 1 张极短的 `guardrail` 或 `lens`，并在 `error_signatures` 填入对应脱敏报错指纹（无则留空数组）。\n"
     "- 如果某条与 `existing_playbooks` 属于同一类可复用套路且补充了新 Skill/工具/要求，输出 `action='update'` 并填 `target_playbook_id`；否则输出 `action='create'`。\n"
     "- **【增量合并铁律（严禁覆盖丢失）】**：当 `action='update'` 时，你必须以 `existing_playbooks` 中对应条目的完整 `body`、`skills_used`、`tools_used`、`triggers` 为底稿做**只增不删的融合增补**！严禁只根据本批新会话重写正文、严禁丢弃原卡片中已沉淀的 Skill/Rule/工具链/验收步骤（例如原卡片里的 code-review 规则或单测命令即使本批会话没出现也必须完整保留）。若本批会话没有补充真正有价值的新共性，直接跳过、不要输出冗余的 update；对 `status='confirmed'`（人工已确认）的卡片尤其保守，尽量保持原标题和既有骨架不变。\n"
     "- **跨机自包含要求**：流程永远在消费方（同事 B）自己的电脑上执行，同事可能未安装作者本机的全局 Skill/插件或本地版本略旧；凡引用非仓库内置的全局 Skill、工具或外部网页，必须把最关键的命令模板、调用顺序、稳定网址入口或核心避坑要点直接写进正文，绝不只甩一个文件路径。\n"
@@ -186,6 +186,7 @@ def playbook_batch_distill_schema() -> dict[str, Any]:
             "tools_used": string_array_schema(),
             "skills_used": string_array_schema(),
             "touched_patterns": string_array_schema(),
+            "error_signatures": string_array_schema(),
             "body_markdown": string_schema(),
         }
     )
@@ -245,6 +246,7 @@ def playbook_distill_schema() -> dict[str, Any]:
             "tools_used": string_array_schema(),
             "skills_used": string_array_schema(),
             "touched_patterns": string_array_schema(),
+            "error_signatures": string_array_schema(),
             "body_markdown": string_schema(),
         }
     )
@@ -275,6 +277,7 @@ class PlaybookDistillerLLM:
                     "tools_used": list(item.get("tools_used") or [])[:16],
                     "skills_used": list(item.get("skills_used") or [])[:16],
                     "touched_patterns": list(item.get("touched_patterns") or [])[:12],
+                    "error_signatures": list(item.get("error_signatures") or [])[:8],
                     "body": str(item.get("body") or "")[:4000],
                 }
                 for item in existing_playbooks[:16]
@@ -315,6 +318,8 @@ class PlaybookDistillerLLM:
                     "tools_invoked": pd["tools_invoked"][:18],
                     "touched_patterns": pd["touched_patterns"][:12],
                     "verification_signals": pd["verification_signals"][:8],
+                    **({"error_signatures": pd["error_signatures"][:8]} if pd.get("error_signatures") else {}),
+                    **({"resolved_pitfalls": pd["resolved_pitfalls"][:4]} if pd.get("resolved_pitfalls") else {}),
                 }
             )
         payload = {
@@ -333,6 +338,7 @@ class PlaybookDistillerLLM:
                     "tools_used": list(item.get("tools_used") or [])[:16],
                     "skills_used": list(item.get("skills_used") or [])[:16],
                     "touched_patterns": list(item.get("touched_patterns") or [])[:12],
+                    "error_signatures": list(item.get("error_signatures") or [])[:8],
                     "body": str(item.get("body") or "")[:4000],
                 }
                 for item in existing_playbooks[:16]

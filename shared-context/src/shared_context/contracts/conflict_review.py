@@ -24,10 +24,13 @@ CONFLICT_CROWD_RATIO = 0.40
 CONFLICT_MAX_PATCH_BYTES = 512 * 1024
 CONFLICT_MAX_BUNDLE_BYTES = 2 * 1024 * 1024
 CONFLICT_MAX_SUMMARY_CHARS = 12_000
+CONFLICT_EXCEL_DIFF_MAX_BYTES = 2 * 1024 * 1024
+CONFLICT_EXCEL_DIFF_MAX_FILES = 5
+CONFLICT_EXCEL_DIFF_TIMEOUT_SECONDS = 4.0
 
 CONFLICT_REVIEW_TRIGGER_MODES = ("auto", "high_risk_only", "ask_sender")
-CONFLICT_EXCHANGE_MODES = ("auto", "patch", "ask_ai")
-CONFLICT_RESPONSE_MODES = ("patch", "ai_summary", "declined")
+CONFLICT_EXCHANGE_MODES = ("auto", "patch", "excel_diff", "ask_ai")
+CONFLICT_RESPONSE_MODES = ("patch", "excel_diff", "ai_summary", "declined")
 CONFLICT_PROVENANCES = ("agent_touched", "substantive_local", "manual_web", "engine_noise")
 
 INTERNAL_CONFLICT_REVIEW_ENV = "SHARED_CONTEXT_INTERNAL_CONFLICT_REVIEW"
@@ -48,6 +51,7 @@ WEB_CONFLICT_FILES_PATH = "/web/conflicts/files"
 WEB_CONFLICT_FILES_MUTATE_PATH = "/web/conflicts/files/mutate"
 
 EXCEL_CONFIG_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xlsb", ".xls"})
+XLSX_FAST_DIFF_SUFFIXES = frozenset({".xlsx", ".xlsm"})
 BINARY_NON_PATCH_SUFFIXES = frozenset(
     {
         ".xlsx",
@@ -212,6 +216,10 @@ def is_excel_config_path(rel_path: str) -> bool:
     return Path(rel_path).suffix.casefold() in EXCEL_CONFIG_SUFFIXES
 
 
+def is_fast_excel_diff_path(rel_path: str) -> bool:
+    return Path(rel_path).suffix.casefold() in XLSX_FAST_DIFF_SUFFIXES
+
+
 def is_binary_non_patch_path(rel_path: str) -> bool:
     return Path(rel_path).suffix.casefold() in BINARY_NON_PATCH_SUFFIXES
 
@@ -369,8 +377,17 @@ def recommended_exchange_mode(
         return "ask_ai"
     if mode == "patch":
         return "patch"
-    if any(is_excel_config_path(p) or is_binary_non_patch_path(p) for p in rel_paths):
-        return "ask_ai"
+    if mode == "excel_diff":
+        return "excel_diff"
+    has_fast_excel = False
+    for p in rel_paths:
+        if is_fast_excel_diff_path(p):
+            has_fast_excel = True
+            continue
+        if is_excel_config_path(p) or is_binary_non_patch_path(p):
+            return "ask_ai"
+    if has_fast_excel:
+        return "excel_diff"
     return "patch"
 
 

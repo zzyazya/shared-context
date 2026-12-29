@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -14,6 +15,7 @@ ARTIFACT_INBOX_SCHEMA_VERSION = "artifact_inbox.v1"
 DESIGN_DOCUMENT_SUFFIXES = frozenset({".md", ".mdc"})
 ARTIFACT_INBOX_MAX_ITEMS = 5000
 ARTIFACT_CONTRACT_MAX_ATTEMPTS = 3
+ARTIFACT_RUNNING_STALE_SECONDS = 900
 
 
 class ArtifactInbox:
@@ -196,11 +198,87 @@ class ArtifactInbox:
             "results": results,
         }
 
+    def reclaim_stale_running(
+        self,
+        workspace_id: str = "",
+        *,
+        stale_seconds: int = ARTIFACT_RUNNING_STALE_SECONDS,
+    ) -> int:
+        """Reset abandoned ``running`` observations back to ``retryable``.
+
+        If a Sidecar restarts or crashes mid-batch, claimed observations would
+        otherwise stay stuck in ``running`` forever.  Reclaiming does not burn
+        a contract retry attempt.
+        """
+
+        now_epoch = int(time.time())
+        threshold = max(1, int(stale_seconds))
+        reclaimed: list[dict[str, Any]] = []
+        with self.store.lock():
+            data = self.store.read_json(
+                self.index_path,
+                {"schema_version": ARTIFACT_INBOX_SCHEMA_VERSION, "items": {}},
+            )
+            items = dict(data.get("items", {}))
+            for observation_id, item_value in items.items():
+                item = dict(item_value)
+                if (
+                    workspace_id
+                    and item.get("workspace_id") != workspace_id
+                ):
+                    continue
+                if not is_stale_running_item(item, now_epoch, threshold):
+                    continue
+                item.update(
+                    {
+                        "status": "retryable",
+                        "attempts": max(0, int(item.get("attempts", 0) or 0) - 1),
+                        "not_before_epoch": 0,
+                        "claimed_at_epoch": 0,
+                        "last_error": "stale_running_reclaimed",
+                        "updated_at": now_iso(),
+                    }
+                )
+                items[str(observation_id)] = item
+                reclaimed.append(item)
+            if reclaimed:
+                self.store.write_json(
+                    self.index_path,
+                    {**data, "updated_at": now_iso(), "items": items},
+                )
+                for item in reclaimed:
+                    self.store.append_jsonl(
+                        self.journal_path,
+                        journal_record(item, "reclaimed"),
+                    )
+        return len(reclaimed)
+
     def claim(self, workspace_id: str, limit: int = 8) -> list[dict[str, Any]]:
         now_epoch = int(time.time())
         with self.store.lock():
             data = self.store.read_json(self.index_path, {"schema_version": ARTIFACT_INBOX_SCHEMA_VERSION, "items": {}})
             items = dict(data.get("items", {}))
+            reclaimed: list[dict[str, Any]] = []
+            for observation_id, item_value in list(items.items()):
+                item = dict(item_value)
+                if item.get("workspace_id") != workspace_id:
+                    continue
+                if not is_stale_running_item(
+                    item, now_epoch, ARTIFACT_RUNNING_STALE_SECONDS
+                ):
+                    continue
+                item.update(
+                    {
+                        "status": "retryable",
+                        "attempts": max(0, int(item.get("attempts", 0) or 0) - 1),
+                        "not_before_epoch": 0,
+                        "claimed_at_epoch": 0,
+                        "last_error": "stale_running_reclaimed",
+                        "updated_at": now_iso(),
+                    }
+                )
+                items[str(observation_id)] = item
+                reclaimed.append(item)
             candidates = [
                 dict(item)
                 for item in items.values()
@@ -214,11 +292,17 @@ class ArtifactInbox:
                 item["status"] = "running"
                 item["attempts"] = int(item.get("attempts", 0) or 0) + 1
                 item["claim_sequence"] = int(item.get("sequence", 0) or 0)
+                item["claimed_at_epoch"] = now_epoch
                 item["updated_at"] = now_iso()
                 items[str(item["observation_id"])] = item
                 claimed.append(dict(item))
-            if claimed:
+            if claimed or reclaimed:
                 self.store.write_json(self.index_path, {**data, "updated_at": now_iso(), "items": items})
+                for item in reclaimed:
+                    self.store.append_jsonl(
+                        self.journal_path,
+                        journal_record(item, "reclaimed"),
+                    )
         return claimed
 
     def complete(self, observation: dict[str, Any], result: dict[str, Any]) -> None:
@@ -345,6 +429,7 @@ class ArtifactInbox:
                 {
                     "status": status,
                     "not_before_epoch": not_before_epoch,
+                    "claimed_at_epoch": 0,
                     "last_error": reason,
                     "updated_at": now_iso(),
                 }
@@ -374,8 +459,15 @@ class ArtifactInbox:
                 item
                 for item in data.get("items", {}).values()
                 if (not workspace_id or item.get("workspace_id") == workspace_id)
-                and item.get("status") in {"pending", "retryable"}
-                and int(item.get("not_before_epoch", 0) or 0) <= now_epoch
+                and (
+                    (
+                        item.get("status") in {"pending", "retryable"}
+                        and int(item.get("not_before_epoch", 0) or 0) <= now_epoch
+                    )
+                    or is_stale_running_item(
+                        item, now_epoch, ARTIFACT_RUNNING_STALE_SECONDS
+                    )
+                )
             ]
         )
 
@@ -389,6 +481,28 @@ class ArtifactInbox:
                 and item.get("status") == "failed"
             ]
         )
+
+
+def is_stale_running_item(
+    item: dict[str, Any],
+    now_epoch: int,
+    stale_seconds: int = ARTIFACT_RUNNING_STALE_SECONDS,
+) -> bool:
+    if item.get("status") != "running":
+        return False
+    claimed_at = int(item.get("claimed_at_epoch", 0) or 0)
+    if claimed_at > 0:
+        return (now_epoch - claimed_at) >= stale_seconds
+    updated_raw = str(item.get("updated_at", "")).strip()
+    if not updated_raw:
+        return True
+    try:
+        parsed = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return (now_epoch - int(parsed.timestamp())) >= stale_seconds
+    except ValueError:
+        return True
 
 
 def safe_workspace_relative_path(workspace: WorkspaceRecord, raw_path: str) -> str:

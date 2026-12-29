@@ -52,6 +52,7 @@ from .llm import (
     design_identity_units,
     design_artifact_batch_json,
     design_llm_defer_reason,
+    normalize_design_domain_and_kind,
     normalize_design_identity_text,
     normalize_design_object_key,
 )
@@ -1248,12 +1249,19 @@ def validate_artifact_classification(raw: dict[str, Any]) -> dict[str, Any]:
     parent_canonical_name = clean_string(raw.get("parent_canonical_name"))[:300]
     canonical_name = clean_string(raw.get("canonical_name"))[:300]
     summary = clean_multiline(raw.get("summary"))[:12000]
-    if domain not in DESIGN_DOMAINS or kind not in DESIGN_OBJECT_KINDS or kind not in DESIGN_DOMAIN_OBJECT_KINDS[domain]:
+    if domain not in DESIGN_DOMAINS or kind not in DESIGN_OBJECT_KINDS:
+        raise DesignThinkingLLMError("design_artifact_domain_or_kind_invalid")
+    if object_level not in DESIGN_OBJECT_LEVELS:
+        raise DesignThinkingLLMError("design_artifact_object_level_invalid")
+    domain, kind = normalize_design_domain_and_kind(
+        domain,
+        kind,
+        object_level=object_level,
+    )
+    if kind not in DESIGN_DOMAIN_OBJECT_KINDS[domain]:
         raise DesignThinkingLLMError("design_artifact_domain_or_kind_invalid")
     if not object_key or not canonical_name or not summary:
         raise DesignThinkingLLMError("design_artifact_identity_and_summary_required")
-    if object_level not in DESIGN_OBJECT_LEVELS:
-        raise DesignThinkingLLMError("design_artifact_object_level_invalid")
     if standalone_value not in DESIGN_STANDALONE_VALUES:
         raise DesignThinkingLLMError("design_artifact_standalone_value_invalid")
     if disposition == "standalone_resource" and (object_level == "child_detail" or standalone_value != "high"):

@@ -72,7 +72,12 @@ from ..member_settings import (
 from ..version import __version__
 from .agent_launcher import detect_available_agents
 from .central_client import BrokerHttpError, HttpTeamBrokerClient
-from .change_bundle import extract_change_bundle
+from .change_bundle import extract_change_bundle, probe_extracted_change_bundle
+from .playbooks.anchor_health import (
+    evaluate_playbooks_anchor_health,
+    render_playbook_as_repo_skill,
+    write_promoted_skill,
+)
 from .desktop_projections import (
     MEDIA_MIME_TYPES,
     ProjectionUnavailable,
@@ -281,6 +286,7 @@ class DesktopControlApi:
         self.events = DesktopEventHub()
         self._ref_lock = threading.Lock()
         self._references: dict[tuple[str, str], tuple[str, Any, Any]] = {}
+        self._bundle_probe_cache: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
     # Route Dispatch
@@ -329,6 +335,8 @@ class DesktopControlApi:
             return self.team_handoff_detail(handoff_id=q("handoff_id"))
         if path == "/desktop/team/handoff/bundle-preview":
             return self.team_handoff_bundle_preview(handoff_id=q("handoff_id"))
+        if path == "/desktop/team/handoff/bundle-probe":
+            return self.team_handoff_bundle_probe(handoff_id=q("handoff_id"))
         if path == "/desktop/team/changes":
             return self.team_changes(
                 project_id=q("project"),
@@ -343,6 +351,11 @@ class DesktopControlApi:
             return self.team_diagnostics()
         if path == "/desktop/team/planes/status":
             return self.team_planes_status()
+        if path == "/desktop/team/methods/stale-summary":
+            return self.team_methods_stale_summary(
+                project_id=q("project"),
+                limit=int(q("limit", "10") or 10),
+            )
         return {"status": "not_found", "path": path}
 
     def handle_post(self, raw_path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -415,6 +428,7 @@ class DesktopControlApi:
                 summary_text=str(body.get("summary_text") or ""),
                 remember_grant=bool(body.get("remember_grant", False)),
                 agent=str(body.get("agent") or "codex"),
+                allow_ai_fallback=bool(body.get("allow_ai_fallback", False)),
                 dry_run=bool(body.get("dry_run", False)),
             )
         if path == "/desktop/team/feedback":
@@ -423,6 +437,10 @@ class DesktopControlApi:
             return self.team_design_action(body)
         if path == "/desktop/team/methods/action":
             return self.team_methods_action(body)
+        if path == "/desktop/team/methods/export-skill":
+            return self.team_methods_export_skill(body)
+        if path == "/desktop/team/methods/check-anchors":
+            return self.team_methods_check_anchors(body)
         if path == "/desktop/playbooks/distill":
             return self.distill_playbooks(body)
         if path == "/desktop/team/planes/reindex":
@@ -1571,6 +1589,61 @@ class DesktopControlApi:
             "blobs": blobs,
         }
 
+    def team_handoff_bundle_probe(self, *, handoff_id: str) -> dict[str, Any]:
+        """Run a zero-pollution local git merge-file dry-run probe on a Change Bundle (S2)."""
+        preview = self.team_handoff_bundle_preview(handoff_id=handoff_id)
+        if preview.get("status") != "ok":
+            return preview
+        extract_dir = Path(str(preview.get("extracted_dir") or ""))
+        manifest = preview.get("manifest") if isinstance(preview.get("manifest"), dict) else {}
+        media_id = str(preview.get("media_id") or "")
+
+        local_repos_by_key: dict[str, Path] = {}
+        repo_state_fingerprint: list[str] = []
+        try:
+            discovered = self.sidecar.conflicts._enabled_git_workspaces(include_related=True)
+        except Exception:
+            discovered = []
+        for item in discovered:
+            rk = str(item.get("repo_key") or "").strip()
+            root_str = str(item.get("repo_root") or "").strip()
+            if not rk or not root_str:
+                continue
+            rp = Path(root_str)
+            if not rp.is_dir():
+                continue
+            local_repos_by_key[rk] = rp
+            head_sha = str(item.get("head_sha") or "")
+            idx_path = rp / ".git" / "index"
+            try:
+                idx_mtime = int(idx_path.stat().st_mtime_ns) if idx_path.is_file() else 0
+            except OSError:
+                idx_mtime = 0
+            repo_state_fingerprint.append(f"{rk}:{head_sha}:{idx_mtime}")
+
+        cache_key = f"{handoff_id}|{media_id}|{'|'.join(sorted(repo_state_fingerprint))}"
+        with self._ref_lock:
+            cached = self._bundle_probe_cache.get(cache_key)
+            if cached is not None:
+                return {**cached, "cached": True}
+
+        probed = probe_extracted_change_bundle(
+            extract_dir,
+            manifest,
+            local_repos_by_key,
+        )
+        result = {
+            **probed,
+            "handoff_id": str(preview.get("handoff_id") or handoff_id),
+            "media_id": media_id,
+            "cached": False,
+        }
+        with self._ref_lock:
+            if len(self._bundle_probe_cache) >= 64:
+                self._bundle_probe_cache.pop(next(iter(self._bundle_probe_cache)))
+            self._bundle_probe_cache[cache_key] = result
+        return result
+
     def team_inbox_status(self, body: dict[str, Any]) -> dict[str, Any]:
         handoff_id = str(body.get("handoff_id") or "").strip()
         status = str(body.get("status") or "acknowledged").strip().lower()
@@ -1770,6 +1843,130 @@ class DesktopControlApi:
             return res
         except ProjectionUnavailable as exc:
             return {"status": "unavailable", "error": str(exc)}
+
+    def team_methods_stale_summary(
+        self,
+        *,
+        project_id: str = "",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Fetch maintainer-facing Top N stale/downvoted playbooks (S4)."""
+        try:
+            return self._broker_caller()(
+                "/playbooks/stale-summary",
+                {"project_id": str(project_id or ""), "limit": max(1, min(int(limit or 10), 50))},
+            )
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+
+    def team_methods_check_anchors(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Run zero-LLM origin/HEAD anchor health check across local enabled workspaces (S4)."""
+        project_id = str(body.get("project_id") or "").strip()
+        try:
+            call = self._broker_caller()
+            listed = call(
+                "/playbooks/list",
+                {"project_id": project_id, "include_archived": False, "include_body": False},
+            )
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+        if not isinstance(listed, dict) or listed.get("status") != "ok":
+            return {"status": "unavailable", "error": "无法拉取项目 Playbook 列表"}
+
+        playbooks = list(listed.get("playbooks") or [])
+        all_reports: list[dict[str, Any]] = []
+        scanned_workspaces: list[dict[str, Any]] = []
+        for ws in self.sidecar.state.list_workspaces():
+            if not ws.enabled or not ws.root_path:
+                continue
+            ws_root = Path(ws.root_path)
+            if not ws_root.is_dir():
+                continue
+            eval_res = evaluate_playbooks_anchor_health(ws_root, playbooks)
+            scanned_workspaces.append(
+                {
+                    "workspace_id": ws.workspace_id,
+                    "root_path": str(ws_root),
+                    "status": eval_res.get("status"),
+                    "ref_name": eval_res.get("ref_name", ""),
+                    "missing_total": eval_res.get("missing_total", 0),
+                }
+            )
+            if eval_res.get("status") == "ok":
+                all_reports.extend(eval_res.get("reports") or [])
+
+        central_res: dict[str, Any] = {}
+        if all_reports:
+            try:
+                central_res = call("/playbooks/anchor-health", {"reports": all_reports})
+                if central_res.get("status") == "ok":
+                    self.events.publish("state_changed", {"scope": "methods", "action": "check_anchors"})
+            except ProjectionUnavailable as exc:
+                return {"status": "unavailable", "error": str(exc)}
+
+        return {
+            "status": "ok",
+            "scanned_workspaces": scanned_workspaces,
+            "reports_submitted": len(all_reports),
+            "central": central_res,
+        }
+
+    def team_methods_export_skill(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Preview or write a promoted Playbook as a standard repo SKILL.md or .cursor/rules/*.mdc (S4)."""
+        playbook_id = str(body.get("playbook_id") or body.get("id") or "").strip()
+        if not playbook_id:
+            return {"status": "invalid_request", "error": "缺少 playbook_id"}
+        fmt = str(body.get("format") or "skill_md").strip().casefold()
+        dry_run = bool(body.get("dry_run", True))
+        overwrite = bool(body.get("overwrite", False))
+
+        try:
+            read_res = self._broker_caller()("/playbooks/read", {"playbook_id": playbook_id})
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+        pb = read_res.get("playbook") if isinstance(read_res, dict) else None
+        if not isinstance(pb, dict):
+            return {"status": "not_found", "error": "未找到对应的实战流程卡片"}
+
+        try:
+            rendered = render_playbook_as_repo_skill(pb, target_format=fmt)
+        except ValueError as exc:
+            return {"status": "invalid_request", "error": str(exc)}
+
+        if dry_run:
+            return {
+                **rendered,
+                "dry_run": True,
+            }
+
+        ws_path_str = str(body.get("workspace_path") or "").strip()
+        enabled_ws = [w for w in self.sidecar.state.list_workspaces() if w.enabled and w.root_path]
+        target_ws_root: Path | None = None
+        if ws_path_str:
+            req_resolved = Path(ws_path_str).expanduser().resolve()
+            for w in enabled_ws:
+                if Path(w.root_path).expanduser().resolve() == req_resolved:
+                    target_ws_root = req_resolved
+                    break
+            if target_ws_root is None:
+                return {"status": "forbidden", "error": "仅允许导出到已启用的本地工作区目录"}
+        elif len(enabled_ws) == 1:
+            target_ws_root = Path(enabled_ws[0].root_path).expanduser().resolve()
+        else:
+            return {"status": "invalid_request", "error": "请指定要写入的本地工作区目录"}
+
+        rel_target = str(body.get("rel_path") or rendered["suggested_rel_path"]).strip()
+        written = write_promoted_skill(
+            target_ws_root,
+            rel_target,
+            rendered["content"],
+            overwrite=overwrite,
+        )
+        return {
+            **rendered,
+            **written,
+            "dry_run": False,
+        }
 
     def distill_playbooks(self, body: dict[str, Any]) -> dict[str, Any]:
         ws_path = str(body.get("workspace_path") or "").strip()

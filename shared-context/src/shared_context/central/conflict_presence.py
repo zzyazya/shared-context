@@ -1119,6 +1119,7 @@ class CentralConflictPresenceService:
         summary_text = str(payload.get("summary_text") or "").strip()[:CONFLICT_MAX_SUMMARY_CHARS]
         note = str(payload.get("note") or "").strip()[:600]
         patch_text = str(payload.get("patch_text") or "")
+        excel_diff_text = str(payload.get("excel_diff_text") or "")
         files_included = [
             normalize_rel_path(str(p))
             for p in (payload.get("files_included") or [])
@@ -1127,7 +1128,8 @@ class CentralConflictPresenceService:
         files_skipped = payload.get("files_skipped") if isinstance(payload.get("files_skipped"), list) else []
         truncated = bool(payload.get("truncated", False))
 
-        patch_bytes = len(patch_text.encode("utf-8")) if patch_text else 0
+        ephemeral_text = excel_diff_text if response_mode == "excel_diff" else patch_text
+        patch_bytes = len(ephemeral_text.encode("utf-8")) if ephemeral_text else 0
         if patch_bytes > CONFLICT_MAX_BUNDLE_BYTES:
             raise ValueError("conflict_patch_bundle_too_large")
 
@@ -1159,12 +1161,14 @@ class CentralConflictPresenceService:
             if peer_row is None:
                 return {"status": "forbidden", "reason": "not_a_peer_in_conflict_review"}
 
-            if response_mode == "patch" and patch_text:
+            if response_mode in {"patch", "excel_diff"} and ephemeral_text:
                 payload_key = f"{review_id}:{principal.user_id}"
                 payload_expires_at = now + self.payload_ttl_seconds
                 with self._payload_lock:
                     self._payload_buffer[payload_key] = {
-                        "patch_text": patch_text,
+                        "payload_kind": response_mode,
+                        "patch_text": patch_text if response_mode == "patch" else "",
+                        "excel_diff_text": excel_diff_text if response_mode == "excel_diff" else "",
                         "files_included": files_included,
                         "files_skipped": files_skipped[:50],
                         "truncated": truncated,
@@ -1313,7 +1317,10 @@ class CentralConflictPresenceService:
                     else:
                         blob = self._payload_buffer.get(payload_key)
                 if blob and float(blob.get("expires_at_epoch") or 0.0) > now:
-                    item["patch_text"] = str(blob.get("patch_text") or "")
+                    if str(blob.get("payload_kind") or item["response_mode"]) == "excel_diff":
+                        item["excel_diff_text"] = str(blob.get("excel_diff_text") or "")
+                    else:
+                        item["patch_text"] = str(blob.get("patch_text") or "")
                     item["files_included"] = list(blob.get("files_included") or [])
                     item["files_skipped"] = list(blob.get("files_skipped") or [])
                     item["truncated"] = bool(blob.get("truncated", False))

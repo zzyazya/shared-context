@@ -27,6 +27,7 @@ from ..contracts.conflict_review import (
     build_conflict_ai_review_prompt,
     canonical_path_key,
     is_excel_config_path,
+    is_fast_excel_diff_path,
     normalize_rel_path,
     recommended_exchange_mode,
     validate_conflict_review_id,
@@ -37,6 +38,7 @@ from ..contracts.sqlite_runtime import (
     runtime_sqlite_transaction,
 )
 from ..contracts.utils import now_iso, sha256_text
+from .change_bundle import build_bundled_excel_diff
 from .git_wip_scanner import (
     build_bundled_git_diff_patch,
     check_remote_drift,
@@ -1039,6 +1041,13 @@ class ConflictReviewCoordinator:
                         notes.append(f"与 {label} 存在 {conflicts} 个真实文本冲突文件（{auto_ok} 个可自动合并），建议通过意图投递约定先后提交顺序。")
                     elif auto_ok > 0:
                         notes.append(f"与 {label} 的 {auto_ok} 个文件经 Git 三方试合可自动合并，仍建议关注逻辑耦合。")
+                elif peer.get("response_mode") == "excel_diff":
+                    summary = str(peer.get("summary_text") or "").strip()
+                    notes.append(
+                        f"已通过零模型快通道获取 {label} 的 Excel 结构化差异"
+                        + (f"（{summary}）" if summary else "")
+                        + "，请核对表头与 ID 范围（仅比对已保存缓存值）。"
+                    )
                 elif peer.get("response_mode") == "ai_summary":
                     notes.append(f"已收到 {label} 本机 AI 查验摘要，请结合摘要核对字段/业务语义后再提交。")
 
@@ -1336,10 +1345,11 @@ class ConflictReviewCoordinator:
         )
 
         now = time.time()
-        # Strip raw patch_text before caching locally so local cache stays tiny too.
+        # Strip raw patch_text / excel_diff_text before caching locally so local cache stays tiny too.
         cache_copy = json.loads(json.dumps(enriched, ensure_ascii=False))
         for peer in cache_copy.get("peers", []):
             peer.pop("patch_text", None)
+            peer.pop("excel_diff_text", None)
         with runtime_sqlite_transaction(self.db_path) as db:
             self._purge_local_expired(db, now)
             db.execute(
@@ -1399,6 +1409,7 @@ class ConflictReviewCoordinator:
         requester_user_id: str,
         repo_key: str,
         files: Sequence[str],
+        mode: str = "patch",
         now_epoch: float | None = None,
     ) -> bool:
         keys = [canonical_path_key(f) for f in files if normalize_rel_path(f)]
@@ -1410,10 +1421,10 @@ class ConflictReviewCoordinator:
             rows = db.execute(
                 f"""
                 SELECT path_key FROM conflict_grants
-                WHERE requester_user_id=? AND repo_key=? AND mode='patch'
+                WHERE requester_user_id=? AND repo_key=? AND mode=?
                   AND expires_at_epoch > ? AND path_key IN ({placeholders})
                 """,
-                (str(requester_user_id), str(repo_key), now, *keys),
+                (str(requester_user_id), str(repo_key), str(mode), now, *keys),
             ).fetchall()
         granted = {str(r["path_key"]) for r in rows}
         return all(k in granted for k in keys)
@@ -1428,37 +1439,58 @@ class ConflictReviewCoordinator:
                 return Path(ws.root_path)
         return None
 
-    def can_auto_respond_from_grant(self, notification: Mapping[str, Any]) -> bool:
+    def _auto_grant_mode(self, notification: Mapping[str, Any]) -> str:
         review_id = str(notification.get("review_id") or "").strip()
         requester_uid = str(notification.get("requester_user_id") or "").strip()
         repo_key = str(notification.get("repo_key") or "").strip()
         files = [str(f) for f in (notification.get("files") or []) if str(f).strip()]
         if not review_id or not requester_uid or not repo_key or not files:
-            return False
+            return ""
+        if all(is_fast_excel_diff_path(f) for f in files):
+            if self.has_active_patch_grant(
+                requester_user_id=requester_uid,
+                repo_key=repo_key,
+                files=files,
+                mode="excel_diff",
+            ):
+                return "excel_diff"
+            return ""
         if any(is_excel_config_path(f) for f in files):
-            return False
-        return self.has_active_patch_grant(
+            return ""
+        if self.has_active_patch_grant(
             requester_user_id=requester_uid,
             repo_key=repo_key,
             files=files,
-        )
+            mode="patch",
+        ):
+            return "patch"
+        return ""
+
+    def can_auto_respond_from_grant(self, notification: Mapping[str, Any]) -> bool:
+        return bool(self._auto_grant_mode(notification))
 
     def try_auto_respond_from_grant(self, notification: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Auto-respond with bundled git diff patch if an active 2h grant covers all requested text files."""
-        if not self.can_auto_respond_from_grant(notification):
+        """Auto-respond with bundled git diff patch or fast Excel diff if an active 2h grant covers all files."""
+        grant_mode = self._auto_grant_mode(notification)
+        if not grant_mode:
             return None
         review_id = str(notification.get("review_id") or "").strip()
         requester_uid = str(notification.get("requester_user_id") or "").strip()
         repo_key = str(notification.get("repo_key") or "").strip()
         files = [str(f) for f in (notification.get("files") or []) if str(f).strip()]
+        note = (
+            "已按 2 小时内短期授权自动回传 Excel 结构化差异"
+            if grant_mode == "excel_diff"
+            else "已按 2 小时内短期授权自动回传差异补丁"
+        )
         return self.respond_to_review_request(
             review_id=review_id,
-            response_mode="patch",
+            response_mode=grant_mode,
             repo_key=repo_key,
             workspace_id=str(notification.get("workspace_id") or ""),
             files=files,
             requester_user_id=requester_uid,
-            note="已按 2 小时内短期授权自动回传差异补丁",
+            note=note,
         )
 
     def respond_to_review_request(
@@ -1478,14 +1510,19 @@ class ConflictReviewCoordinator:
         grant_ttl_seconds: float = CONFLICT_GRANT_TTL_SECONDS,
         agent: str = "codex",
         permission_mode: str = "default",
+        allow_ai_fallback: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Execute peer's chosen response: bundled git patch, local AI review (with qz_gateway MCP), or decline."""
+        """Execute peer's chosen response: git patch, zero-LLM Excel diff, local AI review, or decline."""
         ready, reason = self._ensure_broker_principal()
         if not ready:
             return {"status": "unavailable", "reason": reason}
         clean_id = validate_conflict_review_id(review_id)
         mode = str(response_mode or "").strip().casefold()
+        if mode == "summary":
+            mode = "ai_summary"
+        elif mode == "decline":
+            mode = "declined"
 
         if mode == "declined":
             return self.sidecar.team.respond_conflict_review(
@@ -1498,6 +1535,53 @@ class ConflictReviewCoordinator:
 
         local_repo = self._find_local_repo_for_key(repo_key, workspace_id)
         norm_files = [normalize_rel_path(str(f)) for f in files if normalize_rel_path(str(f))]
+
+        if mode == "excel_diff":
+            if local_repo is None:
+                return {"status": "error", "reason": "local_git_repo_not_found"}
+            bundle = build_bundled_excel_diff(local_repo, norm_files)
+            if bundle.get("status") != "ok":
+                return bundle
+            if not bundle.get("files_included"):
+                if allow_ai_fallback:
+                    mode = "ai_summary"
+                else:
+                    return {
+                        "status": "fallback_required",
+                        "fallback_mode": "ask_ai",
+                        "reason": "excel_fast_diff_unavailable",
+                        "files_skipped": bundle.get("files_skipped", []),
+                        "elapsed_ms": bundle.get("elapsed_ms", 0.0),
+                        "hint": "目标表格超出 2MB 上限、为旧版 .xls 或无法直接解析，请改用本机 AI 查验。",
+                    }
+            else:
+                if remember_grant and requester_user_id and repo_key and norm_files:
+                    self.save_short_grant(
+                        requester_user_id=requester_user_id,
+                        repo_key=repo_key,
+                        files=norm_files,
+                        mode="excel_diff",
+                        ttl_seconds=grant_ttl_seconds,
+                    )
+                res = self.sidecar.team.respond_conflict_review(
+                    {
+                        "review_id": clean_id,
+                        "response_mode": "excel_diff",
+                        "branch": bundle.get("branch", ""),
+                        "head_sha": bundle.get("head_sha", ""),
+                        "excel_diff_text": bundle.get("excel_diff_text", ""),
+                        "summary_text": bundle.get("summary_text", ""),
+                        "files_included": bundle.get("files_included", []),
+                        "files_skipped": bundle.get("files_skipped", []),
+                        "truncated": bool(bundle.get("truncated", False)),
+                        "note": str(note or ""),
+                    }
+                )
+                if isinstance(res, dict):
+                    res.setdefault("elapsed_ms", bundle.get("elapsed_ms", 0.0))
+                    res.setdefault("files_included", bundle.get("files_included", []))
+                    res.setdefault("files_skipped", bundle.get("files_skipped", []))
+                return res
 
         if mode == "patch":
             if local_repo is None:

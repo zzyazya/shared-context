@@ -226,7 +226,14 @@ export interface WorkspaceItem {
   filename?: string;
   design_group?: string;
   related_plan_id?: string;
-  documents?: Array<{ id?: string; title: string; filename?: string; text?: string }>;
+  documents?: Array<{
+    id?: string;
+    title: string;
+    filename?: string;
+    path?: string;
+    document_role?: string;
+    text?: string;
+  }>;
   canonical_resource_id?: string;
   playbook_id?: string;
   playbook_kind?: "workflow" | "guardrail" | "lens" | string;
@@ -236,6 +243,8 @@ export interface WorkspaceItem {
   tools_used?: string[];
   skills_used?: string[];
   touched_patterns?: string[];
+  error_signatures?: string[];
+  stale_anchors?: string[];
   revision?: number;
   rel_path?: string;
   needs_review?: boolean;
@@ -395,6 +404,49 @@ export interface BundlePreviewData {
     local_path: string;
     size_bytes: number;
   }>;
+}
+
+export interface BundleProbeFileRow {
+  rel_path: string;
+  merge_status: string;
+  conflict_hunks?: number;
+}
+
+export interface BundleProbeRepoResult {
+  repo_key: string;
+  repo_name: string;
+  local_repo_root?: string;
+  local_branch?: string;
+  local_head_sha?: string;
+  same_head?: boolean;
+  status: string;
+  reason?: string;
+  patch_file_count: number;
+  excel_file_count: number;
+  blob_file_count: number;
+  conflict_file_count: number;
+  apply_failed_count?: number;
+  auto_mergeable_count: number;
+  skipped_limit_count?: number;
+  files: BundleProbeFileRow[];
+}
+
+export interface BundleProbeData {
+  status: string;
+  verdict?: "clean" | "warning" | "conflict" | "no_patches" | string;
+  verdict_label?: string;
+  probed_file_count?: number;
+  auto_mergeable_count?: number;
+  conflict_file_count?: number;
+  apply_failed_count?: number;
+  skipped_limit_count?: number;
+  excel_file_count?: number;
+  blob_file_count?: number;
+  missing_repo_count?: number;
+  repos?: BundleProbeRepoResult[];
+  elapsed_ms?: number;
+  cached?: boolean;
+  error?: string;
 }
 
 export interface PendingNotificationItem {

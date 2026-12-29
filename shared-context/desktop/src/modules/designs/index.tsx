@@ -26,6 +26,7 @@ import { useWorkbench } from "@/core/workbench-context";
 const CONTEXT_LABELS: Record<string, string> = {
   technology: "技术架构",
   product: "玩法与产品",
+  art: "美术体系",
   production_collaboration: "生产协作",
 };
 
@@ -42,7 +43,12 @@ function DesignsView({ tab }: ModuleViewProps) {
   const [loadingSource, setLoadingSource] = useState(false);
   const [detailTab, setDetailTab] = useState<"outline" | "source" | "docs">("outline");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<number, boolean>>({});
-  const [childContent, setChildContent] = useState<{ id: string; title: string; content: string } | null>(null);
+  const [childContent, setChildContent] = useState<{
+    id: string;
+    title: string;
+    path?: string;
+    content: string;
+  } | null>(null);
   const [loadingChild, setLoadingChild] = useState(false);
   const [acting, setActing] = useState(false);
 
@@ -109,13 +115,13 @@ function DesignsView({ tab }: ModuleViewProps) {
       .finally(() => setLoadingSource(false));
   }, [selected?.id, activeProjectId]);
 
-  const openChildDoc = async (docId: string, title: string) => {
+  const openChildDoc = async (docId: string, title: string, docPath?: string) => {
     if (!activeProjectId) return;
     setLoadingChild(true);
     try {
       const res = await api.teamSource(activeProjectId, docId);
       if (res.status === "ok" && res.content) {
-        setChildContent({ id: docId, title, content: res.content });
+        setChildContent({ id: docId, title, path: docPath, content: res.content });
       } else {
         notify(res.error || "暂无法读取子文档原文", "warning");
       }
@@ -439,15 +445,24 @@ function DesignsView({ tab }: ModuleViewProps) {
             <div className="flex flex-wrap gap-2">
               {subDocs.map((doc, idx) => {
                 const isPicked = childContent?.id === doc.id;
+                const showFilename =
+                  Boolean(doc.filename) &&
+                  doc.filename !== doc.title &&
+                  !doc.title.includes(doc.filename || "");
                 return (
                   <Button
                     key={doc.id || idx}
                     size="sm"
                     variant={isPicked ? "primary" : "secondary"}
                     disabled={!doc.id}
-                    onClick={() => doc.id && void openChildDoc(doc.id, doc.title)}
+                    title={doc.path || doc.filename || doc.title}
+                    onClick={() => doc.id && void openChildDoc(doc.id, doc.title, doc.path || doc.filename)}
                   >
-                    <FileText className="w-3.5 h-3.5" /> {doc.title}
+                    <FileText className="w-3.5 h-3.5 shrink-0" />
+                    <span>{doc.title}</span>
+                    {showFilename && (
+                      <span className="font-mono text-[11px] opacity-75">({doc.filename})</span>
+                    )}
                   </Button>
                 );
               })}
@@ -458,7 +473,14 @@ function DesignsView({ tab }: ModuleViewProps) {
               </Card>
             ) : childContent ? (
               <Card className="p-6">
-                <div className="text-[16px] font-semibold text-[var(--text)] mb-4">{childContent.title}</div>
+                <div className="mb-4">
+                  <div className="text-[16px] font-semibold text-[var(--text)]">{childContent.title}</div>
+                  {childContent.path && (
+                    <div className="text-xs font-mono text-[var(--text-muted)] mt-1 selectable">
+                      {childContent.path}
+                    </div>
+                  )}
+                </div>
                 <MarkdownReader content={childContent.content} onCopied={() => notify("代码已复制", "success")} />
               </Card>
             ) : (

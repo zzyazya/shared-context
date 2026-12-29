@@ -206,14 +206,45 @@ class CentralDesignMemberResolver:
                     operation,
                 )
             sib_meta = dict((sibling_proj.get("source") or {}).get("metadata") or {})
+            parent_obj_key = str(parent_manifest.get("design_object_key") or "").strip()
+            parent_scope_ref = str(parent_manifest.get("governed_scope_ref") or "").strip()
             same_group = (
                 str(sib_meta.get("route_scope") or "") == "design_thinking"
-                and str(sib_meta.get("governed_scope_ref") or "")
-                == str(parent_manifest.get("governed_scope_ref") or "")
-                and str(sib_meta.get("design_object_key") or "")
-                and str(sib_meta.get("design_object_key") or "")
-                == str(parent_manifest.get("design_object_key") or "")
+                and str(sib_meta.get("governed_scope_ref") or "") == parent_scope_ref
+                and bool(parent_obj_key)
+                and (
+                    str(sib_meta.get("design_object_key") or "").strip()
+                    == parent_obj_key
+                    or (
+                        str(sib_meta.get("artifact_role") or "")
+                        == "design_artifact_member"
+                        and str(sib_meta.get("parent_object_key") or "").strip()
+                        == parent_obj_key
+                    )
+                )
             )
+            if not same_group and parent_scope_ref:
+                parent_member_vids = [
+                    str(
+                        m.get("canonical_view_id")
+                        or dict(m.get("artifact_ref") or {}).get("artifact_view_id")
+                        or ""
+                    )
+                    for m in (parent_manifest.get("artifact_members") or [])
+                    if isinstance(m, Mapping)
+                ]
+                if parent_member_vids:
+                    linked_members = self.artifacts.list_design_members_for_parent(
+                        artifact_principal_check,
+                        governed_scope_ref=parent_scope_ref,
+                        parent_object_key=parent_obj_key,
+                        parent_canonical_view_ids=parent_member_vids,
+                    )
+                    same_group = any(
+                        str(item.get("canonical_view_id") or "")
+                        == member_canonical_view_id
+                        for item in linked_members
+                    )
             if not same_group:
                 return self._closed_failure(
                     "needs_permission",
@@ -229,6 +260,16 @@ class CentralDesignMemberResolver:
                     "canonical_view_id": str(sib_meta.get("canonical_view_id") or member_canonical_view_id),
                     "full_version_digest": str(sib_meta.get("full_content_digest") or ""),
                     "governed_scope_ref": str(sib_meta.get("governed_scope_ref") or ""),
+                    "title": str(sibling_proj.get("title") or sib_meta.get("title") or ""),
+                    "document_role": str(sib_meta.get("document_role") or "unknown"),
+                    "binding_display": str(
+                        (sibling_proj.get("source") or {}).get("path_display")
+                        or sib_meta.get("binding_display")
+                        or ""
+                    ),
+                    "module_terms": [
+                        str(item) for item in (sib_meta.get("module_terms") or [])
+                    ][:30],
                 },
             }
 

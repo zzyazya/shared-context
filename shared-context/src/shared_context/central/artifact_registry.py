@@ -2971,6 +2971,176 @@ class CentralArtifactRegistry:
                 break
         return members
 
+    def list_design_members_for_parent(
+        self,
+        principal: AuthenticatedArtifactPrincipal,
+        *,
+        governed_scope_ref: str,
+        parent_object_key: str = "",
+        parent_canonical_view_ids: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Return authorized child design_artifact_member views for a design card.
+
+        Combines both explicit ``artifact_design_memberships`` edges (from any
+        parent artifact view already linked to the card) and direct active
+        ``design_artifact_member`` views whose ``parent_object_key`` matches the
+        card's ``design_object_key`` within the same ``governed_scope_ref``.
+        Every returned member is strictly checked against caller visibility and
+        active exact read grants.
+        """
+
+        scope_ref = str(governed_scope_ref or "").strip()
+        obj_key = str(parent_object_key or "").strip()
+        parent_ids = sorted(
+            {
+                str(vid).strip()
+                for vid in parent_canonical_view_ids
+                if str(vid).strip()
+            }
+        )
+        if not scope_ref or (not obj_key and not parent_ids):
+            return []
+
+        with closing(self._connect()) as db:
+            candidate_rows: dict[str, sqlite3.Row] = {}
+            if parent_ids:
+                placeholders = ",".join("?" for _ in parent_ids)
+                for row in db.execute(
+                    f"""SELECT member.*,
+                               relation.updated_at AS membership_indexed_at,
+                               artifact.canonical_record_revision
+                                   AS member_record_revision,
+                               artifact.full_content_digest
+                                   AS member_content_digest,
+                               artifact.lifecycle_status
+                                   AS member_artifact_lifecycle
+                        FROM artifact_design_memberships AS relation
+                        JOIN canonical_artifact_views AS member
+                          ON member.canonical_view_id=
+                             relation.member_canonical_view_id
+                        JOIN canonical_artifacts AS artifact
+                          ON artifact.canonical_resource_id=
+                             member.canonical_resource_id
+                        WHERE relation.governed_scope_ref=?
+                          AND relation.parent_canonical_view_id IN ({placeholders})
+                          AND member.lifecycle_status='active'
+                          AND artifact.lifecycle_status='active'""",
+                    (scope_ref, *parent_ids),
+                ).fetchall():
+                    candidate_rows[str(row["canonical_view_id"])] = row
+
+            if obj_key:
+                for row in db.execute(
+                    """SELECT member.*,
+                              member.updated_at AS membership_indexed_at,
+                              artifact.canonical_record_revision
+                                  AS member_record_revision,
+                              artifact.full_content_digest
+                                  AS member_content_digest,
+                              artifact.lifecycle_status
+                                  AS member_artifact_lifecycle
+                       FROM canonical_artifact_views AS member
+                       JOIN canonical_artifacts AS artifact
+                         ON artifact.canonical_resource_id=
+                            member.canonical_resource_id
+                       WHERE member.route_scope='design_thinking'
+                         AND member.governed_scope_ref=?
+                         AND member.lifecycle_status='active'
+                         AND artifact.lifecycle_status='active'""",
+                    (scope_ref,),
+                ).fetchall():
+                    vid = str(row["canonical_view_id"])
+                    if vid in candidate_rows:
+                        continue
+                    try:
+                        manifest = json.loads(str(row["manifest_json"]))
+                    except (TypeError, ValueError):
+                        continue
+                    role = str(manifest.get("artifact_role", ""))
+                    if (
+                        role == "design_artifact_member"
+                        and str(manifest.get("parent_object_key", "")).strip()
+                        == obj_key
+                    ):
+                        candidate_rows[vid] = row
+
+            members: list[dict[str, Any]] = []
+            for row in candidate_rows.values():
+                if not self._view_visible(db, row, principal):
+                    continue
+                allowed_operations = self._design_member_grant_operations(
+                    db,
+                    row,
+                    principal=principal,
+                )
+                if not allowed_operations:
+                    continue
+                manifest = json.loads(str(row["manifest_json"]))
+                digest = str(row["member_content_digest"])
+                members.append(
+                    {
+                        "canonical_resource_id": str(
+                            row["canonical_resource_id"]
+                        ),
+                        "canonical_view_id": str(row["canonical_view_id"]),
+                        "full_version_digest": digest,
+                        "governed_scope_ref": str(row["governed_scope_ref"]),
+                        "title": str(manifest.get("title", "")),
+                        "summary": str(
+                            manifest.get("summary")
+                            or manifest.get("description")
+                            or ""
+                        ),
+                        "document_role": str(
+                            manifest.get("document_role", "unknown")
+                        ),
+                        "lifecycle_state": str(
+                            manifest.get("lifecycle_state", "unknown")
+                        ),
+                        "binding_display": safe_design_member_binding_display(
+                            manifest.get("binding_display", "")
+                        ),
+                        "module_terms": [
+                            str(item)
+                            for item in manifest.get("module_terms", [])
+                        ][:30],
+                        "source_observed_at": str(
+                            manifest.get("source_observed_at", "")
+                        ),
+                        "central_indexed_at": str(
+                            row["membership_indexed_at"]
+                        ),
+                        "allowed_read_operations": allowed_operations,
+                        "exact_selector": {
+                            "selector_version": "exact_resource_selector.v1",
+                            "plane": "artifact",
+                            "resource_id": str(row["canonical_view_id"]),
+                            "canonical_resource_id": str(
+                                row["canonical_resource_id"]
+                            ),
+                            "canonical_view_id": str(
+                                row["canonical_view_id"]
+                            ),
+                            "canonical_record_revision": int(
+                                row["member_record_revision"]
+                            ),
+                            "canonical_view_revision": int(
+                                row["view_revision"]
+                            ),
+                            "content_digest": digest,
+                            "scope_ref": str(row["governed_scope_ref"]),
+                        },
+                    }
+                )
+            members.sort(
+                key=lambda item: (
+                    str(item.get("binding_display", "")).casefold(),
+                    str(item.get("title", "")).casefold(),
+                    str(item.get("canonical_view_id", "")),
+                )
+            )
+            return members[:DESIGN_ARTIFACT_MEMBER_RESULT_LIMIT]
+
     def _design_member_grant_operations(
         self,
         db: sqlite3.Connection,

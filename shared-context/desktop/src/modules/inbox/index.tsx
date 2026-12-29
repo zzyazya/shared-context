@@ -32,7 +32,7 @@ import { MarkdownReader } from "@/components/workbench/MarkdownReader";
 import { SplitWorkspace } from "@/components/workbench/SplitWorkspace";
 import { api, fetchMediaDataUrl, openLocalPath } from "@/core/api";
 import type { ModuleViewProps, WorkbenchModule } from "@/core/module-types";
-import type { BundlePreviewData, HandoffDetail } from "@/core/types";
+import type { BundlePreviewData, BundleProbeData, HandoffDetail } from "@/core/types";
 import { useWorkbench } from "@/core/workbench-context";
 import { formatBytes, shortTime } from "@/lib/utils";
 
@@ -60,6 +60,8 @@ function InboxView({ tab }: ModuleViewProps) {
 
   const [bundle, setBundle] = useState<BundlePreviewData | null>(null);
   const [loadingBundle, setLoadingBundle] = useState(false);
+  const [bundleProbe, setBundleProbe] = useState<BundleProbeData | null>(null);
+  const [probingBundle, setProbingBundle] = useState(false);
   const [bundleTab, setBundleTab] = useState<"patches" | "excel" | "summary" | "blobs">("patches");
   const [detailTab, setDetailTab] = useState<"overview" | "bundle" | "attachments">("overview");
 
@@ -108,6 +110,7 @@ function InboxView({ tab }: ModuleViewProps) {
     }
     setLoadingDetail(true);
     setBundle(null);
+    setBundleProbe(null);
     setImageUrls({});
     setDetailTab("overview");
     try {
@@ -124,6 +127,17 @@ function InboxView({ tab }: ModuleViewProps) {
               if (preview.patches.length > 0) setBundleTab("patches");
               else if (preview.excel_diffs.length > 0) setBundleTab("excel");
               else setBundleTab("summary");
+              // Fire zero-pollution local git merge-file probe asynchronously (never blocks Diff paint!)
+              setProbingBundle(true);
+              void api
+                .teamBundleProbe(handoffId)
+                .then((probeRes) => {
+                  if (probeRes && probeRes.status === "ok") {
+                    setBundleProbe(probeRes);
+                  }
+                })
+                .catch(() => {})
+                .finally(() => setProbingBundle(false));
             }
           } finally {
             setLoadingBundle(false);
@@ -516,6 +530,93 @@ function InboxView({ tab }: ModuleViewProps) {
                     <Spinner label="正在下载并解包变更包（提取 Git 补丁与 Excel 差异）…" />
                   ) : bundle ? (
                     <div>
+                      {/* S2 Zero-Pollution Local Git Merge-File Dry-Run Traffic Light */}
+                      <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-subtle)]/50 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-medium text-[var(--text-secondary)]">本地无污染试合预演：</span>
+                            {probingBundle ? (
+                              <Badge tone="neutral">正在试合…</Badge>
+                            ) : bundleProbe ? (
+                              <>
+                                <Badge
+                                  tone={
+                                    bundleProbe.verdict === "clean"
+                                      ? "success"
+                                      : bundleProbe.verdict === "conflict"
+                                        ? "danger"
+                                        : bundleProbe.verdict === "warning"
+                                          ? "warning"
+                                          : "neutral"
+                                  }
+                                >
+                                  {bundleProbe.verdict === "clean"
+                                    ? "绿灯 · 可直接合入"
+                                    : bundleProbe.verdict === "conflict"
+                                      ? "红灯 · 存在冲突"
+                                      : bundleProbe.verdict === "warning"
+                                        ? "黄灯 · 需核对"
+                                        : "无文本补丁"}
+                                </Badge>
+                                <span className="text-[var(--text-secondary)]">{bundleProbe.verdict_label}</span>
+                                {typeof bundleProbe.elapsed_ms === "number" && (
+                                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                                    ({bundleProbe.elapsed_ms}ms{bundleProbe.cached ? " · 缓存" : ""})
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="text-[var(--text-muted)]">未执行</span>
+                            )}
+                          </div>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            loading={probingBundle}
+                            onClick={() => {
+                              if (!selectedId) return;
+                              setProbingBundle(true);
+                              void api
+                                .teamBundleProbe(selectedId)
+                                .then((probeRes) => {
+                                  if (probeRes && probeRes.status === "ok") setBundleProbe(probeRes);
+                                })
+                                .finally(() => setProbingBundle(false));
+                            }}
+                          >
+                            <RefreshCw className="w-3 h-3" /> 重新试合
+                          </Button>
+                        </div>
+                        {bundleProbe?.repos &&
+                          bundleProbe.repos.some((r) => (r.conflict_file_count || 0) > 0 || r.status === "repo_not_found") && (
+                            <div className="flex flex-wrap gap-1.5 text-[11.5px] font-mono">
+                              {bundleProbe.repos.flatMap((repo) =>
+                                repo.status === "repo_not_found"
+                                  ? [
+                                      <span
+                                        key={`missing-${repo.repo_key || repo.repo_name}`}
+                                        className="px-2 py-0.5 rounded bg-[var(--warning-soft)] text-[var(--warning)]"
+                                      >
+                                        本机未找到仓库：{repo.repo_name}
+                                      </span>,
+                                    ]
+                                  : repo.files
+                                      .filter((f) => f.merge_status === "conflict" || f.merge_status === "patch_apply_failed")
+                                      .slice(0, 8)
+                                      .map((f) => (
+                                        <span
+                                          key={`${repo.repo_name}:${f.rel_path}`}
+                                          className="px-2 py-0.5 rounded bg-[var(--danger-soft)] text-[var(--danger)]"
+                                        >
+                                          冲突：{repo.repo_name}/{f.rel_path}
+                                          {f.conflict_hunks ? ` (${f.conflict_hunks} 处)` : ""}
+                                        </span>
+                                      )),
+                              )}
+                            </div>
+                          )}
+                      </div>
+
                       <div className="flex items-center gap-1 px-3 py-2 border-b border-[var(--border)] bg-[var(--sidebar)]">
                         <button
                           type="button"

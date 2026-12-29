@@ -750,6 +750,7 @@ class CollaborationCoordinator:
                 remember_grant=bool(payload.get("remember_grant", False)),
                 agent=str(payload.get("agent") or "codex"),
                 permission_mode=self._resolve_cli_permission_mode(payload),
+                allow_ai_fallback=bool(payload.get("allow_ai_fallback", False)),
                 dry_run=dry_run,
             )
             if res.get("status") in {"ok", "fallback_clipboard"} and event_key:

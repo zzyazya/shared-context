@@ -366,13 +366,39 @@ def project_workspace_data(
                         str((row.get("source") or {}).get("path_display") or "")
                     ).name
                 documents: list[dict[str, Any]] = []
+                generic_doc_names = {
+                    "readme.md",
+                    "spec.md",
+                    "design.md",
+                    "proposal.md",
+                    "tasks.md",
+                    "index.md",
+                }
                 for child in row.get("design_artifact_members", []) or []:
-                    if not isinstance(child, dict) or not child.get("title"):
+                    if not isinstance(child, dict):
+                        continue
+                    binding_display = str(child.get("binding_display") or "").replace("\\", "/").strip()
+                    parts = [part for part in binding_display.split("/") if part]
+                    if parts:
+                        fname = parts[-1]
+                        short_ref = (
+                            f"{parts[-2]}/{fname}"
+                            if len(parts) >= 2 and fname.casefold() in generic_doc_names
+                            else fname
+                        )
+                    else:
+                        short_ref = ""
+                    raw_title = str(child.get("title") or "").strip()
+                    if not raw_title and not short_ref:
                         continue
                     document: dict[str, Any] = {
-                        "title": str(child["title"]),
-                        "filename": Path(str(child.get("binding_display") or "")).name,
+                        "title": raw_title or short_ref,
+                        "filename": short_ref,
+                        "path": binding_display,
+                        "document_role": str(child.get("document_role") or ""),
                     }
+                    if child.get("summary"):
+                        document["text"] = str(child.get("summary") or "")
                     child_selector = child.get("exact_selector") or {}
                     if plane == "artifact" and child_selector.get("plane") == "artifact":
                         document["text"] = str(child.get("summary") or "")
@@ -456,6 +482,8 @@ def project_workspace_data(
             tools_used=list(pb.get("tools_used") or []),
             skills_used=list(pb.get("skills_used") or []),
             touched_patterns=list(pb.get("touched_patterns") or []),
+            error_signatures=list(pb.get("error_signatures") or []),
+            stale_anchors=list(pb.get("stale_anchors") or []),
             revision=int(pb.get("revision", 1) or 1),
             rel_path=str(pb.get("rel_path") or ""),
             feedback=pb.get("feedback") if isinstance(pb.get("feedback"), dict) else None,

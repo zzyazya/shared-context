@@ -2,8 +2,10 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
+  Bug,
   CheckCircle2,
   Copy,
+  Download,
   Edit3,
   FolderGit2,
   Globe,
@@ -12,6 +14,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  ShieldCheck,
   Sparkles,
   ThumbsDown,
   ThumbsUp,
@@ -41,15 +44,26 @@ const VISIBILITY_LABELS: Record<string, { label: string; icon: React.ComponentTy
 };
 
 function MethodsView({ tab }: ModuleViewProps) {
-  const { workspaceData, loadingWorkspace, activeProjectId, refreshWorkspace, notify } = useWorkbench();
+  const { bootstrap, workspaceData, loadingWorkspace, activeProjectId, refreshWorkspace, notify } = useWorkbench();
   const [search, setSearch] = useState("");
   const [kindFilter, setKindFilter] = useState("all");
   const [mineOnly, setMineOnly] = useState(false);
   const [selectedId, setSelectedId] = useState(tab.params?.selected || "");
   const [acting, setActing] = useState(false);
   const [distilling, setDistilling] = useState(false);
+  const [checkingAnchors, setCheckingAnchors] = useState(false);
   const [editing, setEditing] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+
+  // S4 Promote-to-Repo-Skill panel state
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<"skill_md" | "cursor_mdc">("skill_md");
+  const [exportPreview, setExportPreview] = useState<{
+    suggested_rel_path: string;
+    content: string;
+  } | null>(null);
+  const [exportWorkspace, setExportWorkspace] = useState("");
+  const [exporting, setExporting] = useState(false);
 
   // Edit form state
   const [editTitle, setEditTitle] = useState("");
@@ -91,6 +105,7 @@ function MethodsView({ tab }: ModuleViewProps) {
         ...(i.tools_used || []),
         ...(i.skills_used || []),
         ...(i.triggers || []),
+        ...(i.error_signatures || []),
       ]
         .join(" ")
         .toLowerCase();
@@ -99,11 +114,23 @@ function MethodsView({ tab }: ModuleViewProps) {
   }, [allMethods, kindFilter, search]);
 
   const selected = items.find((i) => i.id === selectedId || i.playbook_id === selectedId) || items[0] || null;
+  const enabledWorkspaces = useMemo(
+    () => (bootstrap?.workspaces || []).filter((w) => w.enabled && w.root_path),
+    [bootstrap?.workspaces],
+  );
 
   useEffect(() => {
     setEditing(false);
     setDeleteOpen(false);
+    setExportOpen(false);
+    setExportPreview(null);
   }, [selected?.id]);
+
+  useEffect(() => {
+    if (!exportWorkspace && enabledWorkspaces.length > 0) {
+      setExportWorkspace(enabledWorkspaces[0].root_path);
+    }
+  }, [enabledWorkspaces, exportWorkspace]);
 
   const startEdit = () => {
     if (!selected) return;
@@ -196,6 +223,79 @@ function MethodsView({ tab }: ModuleViewProps) {
     }
   };
 
+  const handleCheckAnchors = async () => {
+    setCheckingAnchors(true);
+    try {
+      const res = (await api.teamMethodsCheckAnchors({ project_id: activeProjectId || "" })) as {
+        status?: string;
+        reports_submitted?: number;
+        central?: { confirmed_stale_playbooks?: number };
+        error?: string;
+      };
+      if (res.status === "ok") {
+        const staleCount = res.central?.confirmed_stale_playbooks || 0;
+        notify(
+          `锚点巡检完成（对比 origin/HEAD）：核验 ${res.reports_submitted || 0} 条卡片，确认失效锚点 ${staleCount} 条`,
+          staleCount > 0 ? "warning" : "success",
+        );
+        await refreshWorkspace();
+      } else {
+        notify(String(res.error || "锚点巡检未执行"), "warning");
+      }
+    } finally {
+      setCheckingAnchors(false);
+    }
+  };
+
+  const loadExportPreview = async (fmt: "skill_md" | "cursor_mdc") => {
+    if (!selected) return;
+    setExportFormat(fmt);
+    setExportOpen(true);
+    setExporting(true);
+    try {
+      const res = (await api.teamMethodsExportSkill({
+        playbook_id: selected.playbook_id || selected.canonical_resource_id || selected.id,
+        format: fmt,
+        dry_run: true,
+      })) as { status?: string; suggested_rel_path?: string; content?: string; error?: string };
+      if (res.status === "ok" && res.content) {
+        setExportPreview({
+          suggested_rel_path: res.suggested_rel_path || "",
+          content: res.content,
+        });
+      } else {
+        notify(String(res.error || "生成 Skill 模板失败"), "danger");
+      }
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleWriteExportedSkill = async (overwrite = false) => {
+    if (!selected || !exportPreview) return;
+    setExporting(true);
+    try {
+      const res = (await api.teamMethodsExportSkill({
+        playbook_id: selected.playbook_id || selected.canonical_resource_id || selected.id,
+        format: exportFormat,
+        dry_run: false,
+        workspace_path: exportWorkspace,
+        rel_path: exportPreview.suggested_rel_path,
+        overwrite,
+      })) as { status?: string; path?: string; rel_path?: string; reason?: string; error?: string };
+      if (res.status === "ok") {
+        notify(`已写入仓库：${res.rel_path || exportPreview.suggested_rel_path}`, "success");
+        setExportOpen(false);
+      } else if (res.status === "conflict") {
+        notify("目标文件已存在，如需覆盖请点击「覆盖写入」", "warning");
+      } else {
+        notify(String(res.error || res.reason || "写入失败"), "danger");
+      }
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleCopyForAi = async () => {
     if (!selected) return;
     const text = [
@@ -236,6 +336,15 @@ function MethodsView({ tab }: ModuleViewProps) {
             title="立即扫描本机近期会话轨迹并提炼实战流程"
           >
             <Play className="w-3.5 h-3.5" /> 提炼
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            loading={checkingAnchors}
+            onClick={() => void handleCheckAnchors()}
+            title="零模型检查所有 Playbook 引用路径在 origin/HEAD 是否仍有效"
+          >
+            <ShieldCheck className="w-4 h-4" />
           </Button>
           <Button size="xs" variant="ghost" onClick={() => void refreshWorkspace()} title="刷新">
             <RefreshCw className="w-4 h-4" />
@@ -316,11 +425,17 @@ function MethodsView({ tab }: ModuleViewProps) {
                   </span>
                   <span className="font-mono shrink-0">{item.date.slice(5)}</span>
                 </div>
-                {(toolsCount > 0 || skillsCount > 0 || item.needs_review) && (
+                {(toolsCount > 0 || skillsCount > 0 || item.needs_review || (item.stale_anchors?.length || 0) > 0 || (item.error_signatures?.length || 0) > 0) && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                     {skillsCount > 0 && <span>Skill ×{skillsCount}</span>}
                     {toolsCount > 0 && <span>工具 ×{toolsCount}</span>}
-                    {item.needs_review && (
+                    {(item.error_signatures?.length || 0) > 0 && (
+                      <span className="text-rose-400">报错指纹 ×{item.error_signatures?.length}</span>
+                    )}
+                    {(item.stale_anchors?.length || 0) > 0 && (
+                      <span className="text-[var(--danger)] font-medium">· 锚点失效</span>
+                    )}
+                    {item.needs_review && !(item.stale_anchors?.length || 0) && (
                       <span className="text-[var(--warning)] font-medium">· 建议复核</span>
                     )}
                   </div>
@@ -357,6 +472,11 @@ function MethodsView({ tab }: ModuleViewProps) {
                   <AlertTriangle className="w-3 h-3" /> 多人标为过时/废话
                 </Badge>
               )}
+              {(selected.stale_anchors?.length || 0) > 0 && (
+                <Badge tone="danger">
+                  <AlertTriangle className="w-3 h-3" /> 失效锚点 ({selected.stale_anchors?.length})
+                </Badge>
+              )}
             </div>
             <h2 className="text-[22px] font-semibold text-[var(--text)] selectable leading-snug">{selected.title}</h2>
             <div className="text-xs font-mono text-[var(--text-muted)] flex flex-wrap items-center gap-3">
@@ -371,6 +491,9 @@ function MethodsView({ tab }: ModuleViewProps) {
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="secondary" onClick={() => void handleCopyForAi()}>
               <Copy className="w-3.5 h-3.5" /> 复制给 AI
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => void loadExportPreview(exportFormat)}>
+              <Download className="w-3.5 h-3.5" /> 晋升为 Skill
             </Button>
             {selected.is_owner && !editing && (
               <>
@@ -389,6 +512,99 @@ function MethodsView({ tab }: ModuleViewProps) {
             )}
           </div>
         </div>
+
+        {/* S4 Promote-to-Repo-Skill Export Panel */}
+        {exportOpen && (
+          <Card className="p-5 space-y-3 border-[var(--accent)]/50 bg-[var(--accent-soft)]/15">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+                <Download className="w-4 h-4 text-[var(--accent)]" /> 晋升为仓库标准 Skill / Rule
+              </div>
+              <Button size="xs" variant="ghost" onClick={() => setExportOpen(false)}>
+                <X className="w-4 h-4" /> 关闭
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => void loadExportPreview("skill_md")}
+                className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                  exportFormat === "skill_md"
+                    ? "bg-[var(--accent)] text-white font-medium"
+                    : "bg-[var(--surface)] border border-[var(--border)] text-[var(--text-secondary)]"
+                }`}
+              >
+                .agents/skills/*/SKILL.md
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadExportPreview("cursor_mdc")}
+                className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                  exportFormat === "cursor_mdc"
+                    ? "bg-[var(--accent)] text-white font-medium"
+                    : "bg-[var(--surface)] border border-[var(--border)] text-[var(--text-secondary)]"
+                }`}
+              >
+                .cursor/rules/*.mdc
+              </button>
+              {enabledWorkspaces.length > 0 && (
+                <select
+                  value={exportWorkspace}
+                  onChange={(e) => setExportWorkspace(e.target.value)}
+                  className="px-2 py-1 rounded-md bg-[var(--surface)] border border-[var(--border)] text-xs text-[var(--text)]"
+                >
+                  {enabledWorkspaces.map((w) => (
+                    <option key={w.workspace_id} value={w.root_path}>
+                      {w.display_name || w.workspace_id} ({w.root_path})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            {exportPreview && (
+              <>
+                <div className="text-xs font-mono text-[var(--text-muted)]">
+                  目标相对路径：{exportPreview.suggested_rel_path}
+                </div>
+                <pre className="max-h-56 overflow-auto rounded-lg bg-[var(--bg)] border border-[var(--border)] p-3 text-xs font-mono text-[var(--text-secondary)] whitespace-pre-wrap selectable">
+                  {exportPreview.content}
+                </pre>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(exportPreview.content);
+                      notify("已复制 Skill/Rule 模板内容", "success");
+                    }}
+                  >
+                    <Copy className="w-3.5 h-3.5" /> 复制 Markdown
+                  </Button>
+                  {enabledWorkspaces.length > 0 && (
+                    <>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        loading={exporting}
+                        onClick={() => void handleWriteExportedSkill(false)}
+                      >
+                        <Save className="w-3.5 h-3.5" /> 写入本地工作区
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        loading={exporting}
+                        onClick={() => void handleWriteExportedSkill(true)}
+                      >
+                        覆盖写入
+                      </Button>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+          </Card>
+        )}
 
         {/* Inline Markdown Editor for Owner */}
         {editing ? (
@@ -468,11 +684,43 @@ function MethodsView({ tab }: ModuleViewProps) {
           </Card>
         ) : (
           <>
-            {/* Concrete Grounding Anchors */}
+            {/* Concrete Grounding Anchors + S3 Error Signatures + S4 Stale Anchors */}
             {((selected.skills_used?.length || 0) > 0 ||
               (selected.tools_used?.length || 0) > 0 ||
-              (selected.touched_patterns?.length || 0) > 0) && (
+              (selected.touched_patterns?.length || 0) > 0 ||
+              (selected.error_signatures?.length || 0) > 0 ||
+              (selected.stale_anchors?.length || 0) > 0) && (
               <Card className="p-5 space-y-3 bg-[var(--surface-subtle)]/40">
+                {selected.stale_anchors && selected.stale_anchors.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs p-2.5 rounded-lg bg-[var(--danger-soft)]/60 border border-[var(--danger)]/30">
+                    <span className="inline-flex items-center gap-1 font-semibold text-[var(--danger)] mr-1">
+                      <AlertTriangle className="w-3.5 h-3.5" /> 已确认失效锚点（origin/HEAD 中不存在）：
+                    </span>
+                    {selected.stale_anchors.map((a) => (
+                      <span
+                        key={a}
+                        className="px-2 py-0.5 rounded-md font-mono bg-[var(--danger)]/15 text-[var(--danger)] border border-[var(--danger)]/30 selectable"
+                      >
+                        {a}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {selected.error_signatures && selected.error_signatures.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="inline-flex items-center gap-1 font-semibold text-rose-400 mr-1">
+                      <Bug className="w-3.5 h-3.5" /> 免疫报错指纹：
+                    </span>
+                    {selected.error_signatures.map((sig) => (
+                      <span
+                        key={sig}
+                        className="px-2 py-0.5 rounded-md font-mono bg-rose-500/10 text-rose-300 border border-rose-500/25 selectable"
+                      >
+                        {sig}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {selected.skills_used && selected.skills_used.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <span className="inline-flex items-center gap-1 font-semibold text-sky-400 mr-1">

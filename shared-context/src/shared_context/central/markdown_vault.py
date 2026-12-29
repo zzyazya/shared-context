@@ -118,6 +118,7 @@ def _extract_index_terms(meta: Mapping[str, Any], body: str) -> list[str]:
         "tools_used",
         "skills_used",
         "touched_patterns",
+        "error_signatures",
         "tags",
         "intents",
         "module_terms",

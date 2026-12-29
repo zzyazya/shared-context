@@ -9793,6 +9793,7 @@ class LocalSidecar:
         remember_grant: bool = False,
         agent: str = "codex",
         permission_mode: str = "default",
+        allow_ai_fallback: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         return self.conflicts.respond_to_review_request(
@@ -9809,6 +9810,7 @@ class LocalSidecar:
             remember_grant=remember_grant,
             agent=agent,
             permission_mode=permission_mode,
+            allow_ai_fallback=allow_ai_fallback,
             dry_run=dry_run,
         )
 

@@ -28,6 +28,8 @@ PLAYBOOKS_SEARCH_PATH = "/playbooks/search"
 PLAYBOOKS_READ_PATH = "/playbooks/read"
 PLAYBOOKS_ACTION_PATH = "/playbooks/action"
 PLAYBOOKS_DELETE_PATH = "/playbooks/delete"
+PLAYBOOKS_ANCHOR_HEALTH_PATH = "/playbooks/anchor-health"
+PLAYBOOKS_STALE_SUMMARY_PATH = "/playbooks/stale-summary"
 
 DESIGNS_LIST_PATH = "/designs/list"
 DESIGNS_SEARCH_PATH = "/designs/search"
@@ -44,6 +46,10 @@ MAX_PLAYBOOK_SUMMARY_CHARS = 600
 MAX_PLAYBOOK_BODY_CHARS = 32_000
 MAX_PLAYBOOK_LIST_ITEMS = 24
 MAX_PLAYBOOK_LIST_ITEM_CHARS = 200
+MAX_PLAYBOOK_ERROR_SIGNATURES = 8
+MAX_PLAYBOOK_ERROR_SIGNATURE_CHARS = 120
+MAX_ACTIVE_GUARDRAILS_PER_PROJECT = 300
+PITFALL_COLD_ARCHIVE_DAYS = 90
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
 _WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>|]{2,}")
@@ -63,6 +69,50 @@ _WINDOWS_RESERVED = frozenset(
 )
 _UNSAFE_SEGMENT_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _YAML_SPECIAL_SCALAR = re.compile(r"[:#\[\]{},&*!|>%@`'\"]|^\s|\s$|^[-?]\s")
+_ERR_SIG_LINE_NUM_RE = re.compile(r"(?i)\bline\s+\d+\b|:\d+(?::\d+)?\b")
+_ERR_SIG_HEX_RE = re.compile(r"\b0x[0-9a-fA-F]{4,}\b|\b[0-9a-fA-F]{12,}\b")
+_ERR_SIG_LONG_ID_RE = re.compile(r"(?<!\d)\d{6,}(?!\d)")
+_ERR_SIG_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b")
+
+
+def normalize_error_signature(raw: str) -> str:
+    """Normalize a tool/engine error signature into a privacy-safe, deduplicable anchor.
+
+    Strips local absolute paths, secrets, line numbers, timestamps, hex addresses,
+    and long numeric IDs while preserving stable tool + error class + key tokens.
+    """
+    text = scrub_sensitive_text(str(raw or ""))
+    text = _ERR_SIG_TS_RE.sub("<ts>", text)
+    text = _ERR_SIG_LINE_NUM_RE.sub("", text)
+    text = _ERR_SIG_HEX_RE.sub("<hex>", text)
+    text = _ERR_SIG_LONG_ID_RE.sub("<id>", text)
+    text = " ".join(text.split()).strip(" |-:")
+    if len(text) < 6:
+        return ""
+    return text[:MAX_PLAYBOOK_ERROR_SIGNATURE_CHARS]
+
+
+def clean_error_signatures(values: Any) -> list[str]:
+    if isinstance(values, str):
+        raw_items: Sequence[Any] = [values]
+    elif isinstance(values, (list, tuple)):
+        raw_items = values
+    else:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        norm = normalize_error_signature(str(item or ""))
+        if not norm:
+            continue
+        key = norm.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(norm)
+        if len(result) >= MAX_PLAYBOOK_ERROR_SIGNATURES:
+            break
+    return result
 
 
 def validate_doc_id(doc_id: str, *, field_name: str = "id") -> str:
@@ -204,9 +254,11 @@ def normalize_playbook_payload(
     skills_used = _clean_str_list(raw.get("skills_used"))
     touched_patterns = _clean_str_list(raw.get("touched_patterns"))
     tags = _clean_str_list(raw.get("tags"))
+    error_signatures = clean_error_signatures(raw.get("error_signatures"))
 
     source_session_count = max(1, int(raw.get("source_session_count", 1) or 1))
     revision = max(0, int(raw.get("revision", 0) or 0))
+    confirmed_fixes = max(0, int(raw.get("confirmed_fixes", 0) or 0))
 
     frontmatter: dict[str, Any] = {
         "schema_version": int(raw.get("schema_version") or PLAYBOOK_SCHEMA_VERSION),
@@ -225,11 +277,14 @@ def normalize_playbook_payload(
         "skills_used": skills_used,
         "touched_patterns": touched_patterns,
         "tags": tags,
+        "error_signatures": error_signatures,
         "source_session_count": source_session_count,
         "revision": revision,
         "created_at": str(raw.get("created_at") or "").strip(),
         "updated_at": str(raw.get("updated_at") or "").strip(),
     }
+    if confirmed_fixes > 0:
+        frontmatter["confirmed_fixes"] = confirmed_fixes
 
     # Tolerantly preserve any extra frontmatter keys for forward compatibility.
     reserved = set(frontmatter) | {"body", "content", "playbook_id", "expected_revision"}
@@ -413,11 +468,13 @@ class SessionWorkflowTrace:
     user_directives: list[str] = field(default_factory=list)
     verification_signals: list[str] = field(default_factory=list)
     key_exchanges: list[str] = field(default_factory=list)
+    error_signatures: list[str] = field(default_factory=list)
+    resolved_pitfalls: list[dict[str, Any]] = field(default_factory=list)
     turn_count: int = 0
     source_path_hash: str = ""
 
     def as_prompt_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "agent": self.agent_name,
             "occurred_at": self.occurred_at,
             "turn_count": self.turn_count,
@@ -438,6 +495,21 @@ class SessionWorkflowTrace:
                 self.key_exchanges, max_items=12, max_item_chars=450
             ),
         }
+        sigs = clean_error_signatures(self.error_signatures)
+        if sigs:
+            out["error_signatures"] = sigs
+        if self.resolved_pitfalls:
+            out["resolved_pitfalls"] = [
+                {
+                    "signature": normalize_error_signature(str(p.get("signature") or "")),
+                    "category": str(p.get("category") or "")[:32],
+                    "fail_count": max(1, int(p.get("fail_count", 1) or 1)),
+                    "excerpt": scrub_sensitive_text(str(p.get("excerpt") or ""))[:180],
+                }
+                for p in self.resolved_pitfalls[:6]
+                if isinstance(p, Mapping) and p.get("signature")
+            ]
+        return out
 
 
 __all__ = [
@@ -450,16 +522,22 @@ __all__ = [
     "DESIGNS_SEARCH_PATH",
     "DESIGNS_UPSERT_PATH",
     "DESIGN_VAULT_SCHEMA_VERSION",
+    "MAX_ACTIVE_GUARDRAILS_PER_PROJECT",
     "MAX_PLAYBOOK_BODY_CHARS",
+    "MAX_PLAYBOOK_ERROR_SIGNATURES",
+    "MAX_PLAYBOOK_ERROR_SIGNATURE_CHARS",
     "MAX_PLAYBOOK_LIST_ITEMS",
     "MAX_PLAYBOOK_LIST_ITEM_CHARS",
     "MAX_PLAYBOOK_SUMMARY_CHARS",
     "MAX_PLAYBOOK_TITLE_CHARS",
+    "PITFALL_COLD_ARCHIVE_DAYS",
     "PLAYBOOKS_ACTION_PATH",
+    "PLAYBOOKS_ANCHOR_HEALTH_PATH",
     "PLAYBOOKS_DELETE_PATH",
     "PLAYBOOKS_LIST_PATH",
     "PLAYBOOKS_READ_PATH",
     "PLAYBOOKS_SEARCH_PATH",
+    "PLAYBOOKS_STALE_SUMMARY_PATH",
     "PLAYBOOKS_UPSERT_PATH",
     "PLAYBOOK_KINDS",
     "PLAYBOOK_ROUTE_SCOPE",
@@ -467,9 +545,11 @@ __all__ = [
     "PLAYBOOK_STATUSES",
     "PLAYBOOK_VISIBILITIES",
     "SessionWorkflowTrace",
+    "clean_error_signatures",
     "contains_local_absolute_path",
     "contains_secret_token",
     "make_playbook_id",
+    "normalize_error_signature",
     "normalize_playbook_payload",
     "parse_markdown_document",
     "render_markdown_document",

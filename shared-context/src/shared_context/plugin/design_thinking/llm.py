@@ -72,6 +72,38 @@ DESIGN_DOMAIN_OBJECT_KINDS = {
     "technology": {"system", "framework", "module", "protocol", "data_model"},
     "art": {"visual_style", "asset_system"},
 }
+
+
+def normalize_design_domain_and_kind(
+    domain: str,
+    kind: str,
+    *,
+    object_level: str = "",
+) -> tuple[str, str]:
+    """Normalize valid cross-domain (design_domain, object_kind) slips.
+
+    Unknown domains or unknown kinds are returned unchanged so contract
+    validation still fails closed on hallucinated enum values.
+    """
+
+    if domain not in DESIGN_DOMAINS or kind not in DESIGN_OBJECT_KINDS:
+        return domain, kind
+    if kind in DESIGN_DOMAIN_OBJECT_KINDS[domain]:
+        return domain, kind
+    if domain == "product":
+        return domain, "product" if object_level == "product" else "feature"
+    if domain == "technology":
+        if object_level == "framework":
+            return domain, "framework"
+        if object_level == "child_detail":
+            return domain, "module"
+        return domain, "system"
+    if domain == "art":
+        return (
+            domain,
+            "visual_style" if object_level == "visual_system" else "asset_system",
+        )
+    return domain, kind
 DESIGN_OBJECT_LEVELS = {
     "product",
     "capability",
@@ -311,6 +343,12 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
             "只有材料明确证明该对象本身是交付给最终用户使用的产品能力时，才可按其产品设计重新判断，不能因为它服务当前项目开发就准入。"
             "单个路由、页面、组件、动画、图标加载或已经收束的边缘功能也不能仅因长期存在而独立准入；"
             "应给出 parent_object_key 并作为父对象证据，只有改变主要能力、跨模块边界或高影响稳定契约时 standalone_value 才能为 high。"
+            "必须严格区分「组成型子功能（Part-Of）」与「基于通用框架构建的独立玩法/业务功能（Built-On-Framework）」："
+            "如果父对象本身是一个具体功能（如沙场交互、衣柜躲藏），其内部子交互/子步骤是组成该功能的一部分，应归入父对象，不另建顶层对象；"
+            "但如果父对象是一个通用底层框架、规则引擎或词缀容器（如无限流规则系统/词缀框架），它承载各种独立业务而不由这些具体业务组建而成，"
+            "则运行在该框架之上的独立玩法模式、独立事件或独立产品功能（拥有自身完整玩法规则、体验目标、状态流转或独立落地方案/OpenSpec 规格）"
+            "必须作为独立设计对象准入（standalone_value=high，object_level=capability 或 system，优先 product/feature 或 technology/system），"
+            "可用 parent_object_key 指向底层框架，严禁因为复用了通用框架就驳回为局部细节（child_detail）或拒绝准入。"
             "同一产品下允许同时存在不同层级的正式对象：产品对象回答价值与产品闭环，架构对象回答整体实现边界，"
             "子系统对象回答局部职责与稳定接口。它们应通过 parent_object_key 建立 Product→Architecture→Subsystem 层级，"
             "不能因为共享产品名或共同提到若干模块就合并；反过来，同一层级、同一未来问题且没有独立边界的近义对象必须匹配既有对象。"
@@ -326,7 +364,7 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
         rules={
             "persistent_object": "X 必须是产品/主要能力、技术系统/框架/跨模块约束或整体美术风格，不是本次要产出的文档。",
             "future_question": "应能支持当前 X 怎么设计、为什么这么设计、X 中 Y 为什么改动至少一个未来问题。",
-            "standalone_gate": "bound/unbound 正式候选必须 object_level 不是 child_detail 且 standalone_value=high；局部功能返回 rejected + insufficient + parent_object_key。",
+            "standalone_gate": "bound/unbound 正式候选必须 object_level 不是 child_detail 且 standalone_value=high；组成型子功能（构成同一具体功能的内部子步骤/局部细节）返回 rejected + insufficient + parent_object_key；基于通用框架/规则容器构建的独立玩法或独立产品功能（有自身完整规则、体验目标或落地方案/OpenSpec 规格）必须独立准入（standalone_value=high），不可因复用通用框架而被驳回。",
             "value_half_life": "低频但跨模块且高影响的稳定契约可通过；开发完成后查询价值很低的边缘功能拒绝。热门的一次性内容仍应拒绝。",
             "binding": "bound 必须选择 allowed_governed_scopes，给出 current_scope 或 existing_scope，并引用对象级 allowed_binding_evidence_refs；cwd/repo/source workspace 本身不是证据。",
             "binding_basis": "新对象只有 explicit_scope_statement、governed_artifact、stable_module_identity 可建立当前 scope；当材料明确涉及当前项目具体业务模块/类/玩法规则/双端状态机且无通用或跨项目反向声明时，应使用 stable_module_identity + source 引用正常 bound，不要无故打入 unbound；已有对象只能以 existing_note 延续原 scope。",
@@ -337,7 +375,7 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
             "unbound": "对象和值明确但归属证据不足或存在跨 scope 证据时 unbound；governed_scope_id 必须留空。",
             "existing": "只有确定是同一持久对象时才匹配已有 Note 或本机候选。",
             "object_hierarchy": "产品、整体架构和子系统可以是三个不同对象；父对象负责上层闭环，子对象摘要必须写清独有职责和不覆盖的边界，并用 parent_object_key 连接。",
-            "topic_boundary": "同一讨论可能同时涉及基础能力、使用该能力的对象和独立玩法。先分清谁维护状态、谁消费结果、谁决定玩法。共享环境、同名文档、别名重合均不足以合并。独立且长期成立的主要能力分别准入，局部规则留在父对象的不同主题下，同一变更只在负责方展开。",
+            "topic_boundary": "同一讨论可能同时涉及基础能力/通用框架、使用该能力的对象和独立玩法。先分清谁维护通用机制、谁消费能力、谁定义独立玩法。共享底层框架、共享环境、同名目录或别名重合均不足以把独立玩法吞并进通用框架。独立且长期成立的主要能力或具体玩法（Built-On-Framework）必须分别独立准入（可用 parent_object_key 标记所依托的框架）；仅当某部分是单一具体功能的组成部分（Part-Of，如同一功能的内部子步骤或局部参数调整）时，才留在父对象的不同主题下。",
             "same_level_dedup": "同 scope、同层级且回答同一未来问题的近义名称必须复用 existing note/candidate；不得仅换标题创建新对象。",
             "artifact_identity": "若对象由 artifact_identity_candidates 中某个 current governed Artifact 直接承载，必须引用其 relative_path，并原样复用该 Artifact 的 design_domain、object_kind、object_level、standalone_value、parent_object_key、design_object_key 和 canonical_name；聊天只能补充演进，不能给同一当前规范另造对象 key。",
             "pending_candidate_identity": "匹配 pending candidate 时必须原样复制其 design_domain、object_kind、object_level、standalone_value、parent_object_key、object_key 和 canonical_name；新材料只能补充 scope、binding evidence、摘要和别名，不能重命名或重分类既有候选。",
@@ -383,7 +421,12 @@ def design_artifact_batch_json(payload: dict[str, Any]) -> dict[str, Any]:
             "对每个 observation_id 恰好输出一个结果。先在整批文档和 known_parent_objects 中识别共同上层对象，再决定 standalone_resource、parent_member 或 reject。"
             "known_evolution_objects 是此前从聊天中形成的设计演进对象；只有当前文档与其中某项确定描述同一个设计对象时，"
             "才原样填写 matched_evolution_resource_id，否则必须留空。不能只凭共同产品名、标题前缀或少量词重合绑定。"
-            "产品/主要能力、系统/框架/跨模块约束、稳定高影响契约和整体视觉系统可以 standalone；单个路由、页面、组件、动画、图标、局部维护方案默认 parent_member。"
+            "产品/主要能力、独立玩法模式、系统/框架/跨模块约束、稳定高影响契约和整体视觉系统可以 standalone；"
+            "同一具体功能内部的组成型子文档（如某功能的 01-需求对齐/02-技术方案/03-任务拆解、或某个独立玩法的配套 proposal/sub-spec）、"
+            "单个路由、页面、组件、动画、图标、局部维护方案默认 parent_member。"
+            "注意区分「组成型子文档（Part-Of）」与「挂载在通用框架上的独立玩法/功能（Built-On-Framework）」："
+            "基于通用规则框架/词缀容器开发的独立玩法或独立事件功能，应将每个独立玩法自身作为独立设计对象（其主落地方案或主设计文档为 standalone_resource，"
+            "该玩法自身其余配套文档作为 parent_member 指向该玩法自身的 parent_object_key），严禁把多个互不相同的独立玩法全部折叠为底层通用框架的 parent_member。"
             "普通 README、会议记录、分享/汇报、执行日志、临时 TODO、仅描述代码改动的文档 reject。"
             "Codex/Cursor/Claude skill、开发守门 Agent、代码审查或测试评测工具、个人开发工作流也默认 reject；只有文档明确证明其本身是最终用户产品能力时才重新判断。"
             "parent_member 必须给出稳定 parent_object_key、父对象名称和局部摘要；standalone 必须 standalone_value=high；不得决定权限或 official 状态。"
@@ -402,7 +445,8 @@ def design_artifact_batch_json(payload: dict[str, Any]) -> dict[str, Any]:
         rules={
             "closed_world": "results 必须覆盖 documents 中每个 observation_id，不能新增 id。",
             "single_outcome": "artifact_disposition 是唯一分类结论，不要额外输出 is_design_artifact 等平行布尔字段。",
-            "group_first": "同一框架下的多个具体路由/能力文档应共享 parent_object_key，不各自提升成上层对象。",
+            "domain_kind_contract": "必须严格遵守域与类型配对：product 只能配 product 或 feature；technology 只能配 system/framework/module/protocol/data_model；art 只能配 visual_style/asset_system。严禁跨领域混配（如 product 配 system 或 technology 配 feature）。",
+            "group_first": "同一具体功能或同一独立玩法内部的多个拆分文档（如 README + 01/02/03 方案拆解，或某个玩法的 01-落地方案 + proposal/design/specs 子文档）应以该功能/玩法自身作为父对象归组（主方案 standalone_resource，其余拆分文档 parent_member 指向该功能/玩法自身的 parent_object_key）；但基于同一通用底层框架/规则容器的多个彼此独立的业务玩法，不得全部折叠到通用框架下，每个独立玩法应各自作为独立 standalone_resource。",
             "half_life": "开发完成后查询价值低且不约束上层边界的局部功能不能 standalone。",
             "current_state": "summary 描述实际方案，不描述 AI 编辑过程。",
             "evolution_binding": "matched_evolution_resource_id 只能从 known_evolution_objects.resource_id 精确选择；parent_member 和 reject 必须留空。",

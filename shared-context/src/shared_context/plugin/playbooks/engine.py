@@ -32,6 +32,11 @@ from ...contracts.storage import atomic_write_bytes
 from ...contracts.utils import now_iso
 from ..conversation_sources import AgentHistoryResolverRegistry
 from ..state import LocalState
+from .anchor_health import (
+    ANCHOR_HEALTH_INTERVAL_SECONDS,
+    AnchorHealthThrottleStore,
+    evaluate_playbooks_anchor_health,
+)
 from .llm import PlaybookDistillerLLM
 from .trace_extractor import (
     discover_workspace_transcript_files,
@@ -128,6 +133,9 @@ def _merge_update_preserving_existing(
     merged["tags"] = _union_ordered(
         existing_pb.get("tags"), payload.get("tags"), limit=16
     )
+    merged["error_signatures"] = _union_ordered(
+        existing_pb.get("error_signatures"), payload.get("error_signatures"), limit=8
+    )
 
     ex_body = str(existing_pb.get("body") or "").strip()
     new_body = str(payload.get("body") or "").strip()
@@ -177,6 +185,8 @@ def passes_fast_filter(trace: SessionWorkflowTrace) -> tuple[bool, str]:
     corrections = len(trace.human_corrections)
 
     # Strong workflow trace: multiple tools + real file changes or verification
+    if trace.error_signatures:
+        return True, "resolved_pitfall"
     if has_tools and (has_touched or has_verify):
         return True, "workflow_trace"
     # Skill/rule guided real work
@@ -275,6 +285,7 @@ class PlaybooksRouteEngine:
         self.resolver_registry = resolver_registry
         self.project_resolver = project_resolver
         self.cursors = PlaybookCursorStore(self.paths)
+        self.anchor_throttle = AnchorHealthThrottleStore(self.paths)
         self.local_mirror_root = self.paths.local_resources_root / "playbooks"
         self.local_mirror_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -344,10 +355,11 @@ class PlaybooksRouteEngine:
         tools_used = [str(x).strip() for x in (raw.get("tools_used") or []) if str(x).strip()]
         skills_used = [str(x).strip() for x in (raw.get("skills_used") or []) if str(x).strip()]
         touched = [str(x).strip() for x in (raw.get("touched_patterns") or []) if str(x).strip()]
+        err_sigs = [str(x).strip() for x in (raw.get("error_signatures") or []) if str(x).strip()]
         why_non_generic = str(grounding.get("why_non_generic") or "").strip()
 
-        # Hard anti-fluff gate: must have concrete anchors or tools/skills/patterns!
-        if not (anchors or tools_used or skills_used or touched):
+        # Hard anti-fluff gate: must have concrete anchors or tools/skills/patterns/error_signatures!
+        if not (anchors or tools_used or skills_used or touched or err_sigs):
             return "skip", None, "rejected_missing_concrete_anchors"
         if len(why_non_generic) < 6:
             return "skip", None, "rejected_missing_non_generic_rationale"
@@ -378,6 +390,7 @@ class PlaybooksRouteEngine:
             "tools_used": tools_used or trace.tools_invoked[:8],
             "skills_used": skills_used or trace.skills_and_rules_read[:8],
             "touched_patterns": touched or trace.touched_patterns[:8],
+            "error_signatures": err_sigs or (trace.error_signatures[:8] if kind == "guardrail" else []),
             "body": body,
         }
         return action, payload, "grounded_playbook"
@@ -529,6 +542,9 @@ class PlaybooksRouteEngine:
                     touched_patterns=list(
                         dict.fromkeys(p for tr in batch_traces for p in tr.touched_patterns)
                     )[:12],
+                    error_signatures=list(
+                        dict.fromkeys(e for tr in batch_traces for e in tr.error_signatures)
+                    )[:8],
                 )
                 persisted_ids: list[str] = []
                 for raw_item in (batch_raw.get("playbooks") or [])[:4]:
@@ -694,6 +710,46 @@ class PlaybooksRouteEngine:
             "errors": errors,
         }
 
+    def check_anchor_health_for_workspace(
+        self,
+        workspace: WorkspaceRecord,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Throttled (6h) zero-LLM origin/HEAD anchor health check for project playbooks (S4)."""
+        if not workspace.root_path:
+            return {"status": "skipped", "reason": "workspace_root_missing"}
+        ws_root = Path(workspace.root_path).expanduser().resolve()
+        if not ws_root.is_dir():
+            return {"status": "skipped", "reason": "workspace_dir_missing"}
+        ws_key = str(ws_root).casefold()
+        if not force and not self.anchor_throttle.should_run(
+            ws_key, interval_seconds=ANCHOR_HEALTH_INTERVAL_SECONDS
+        ):
+            return {"status": "throttled", "workspace_id": workspace.workspace_id}
+
+        project_id = self._resolve_project_id(workspace)
+        if self.central_client is None or not hasattr(self.central_client, "list_playbooks"):
+            return {"status": "skipped", "reason": "central_client_unavailable"}
+        listed = self.central_client.list_playbooks(
+            project_id=project_id,
+            include_archived=False,
+            include_body=False,
+        )
+        if not isinstance(listed, dict) or listed.get("status") != "ok":
+            return {"status": "skipped", "reason": "playbooks_list_unavailable"}
+
+        eval_res = evaluate_playbooks_anchor_health(ws_root, listed.get("playbooks") or [])
+        if eval_res.get("status") != "ok":
+            return eval_res
+        self.anchor_throttle.mark_ran(ws_key)
+
+        reports = eval_res.get("reports") or []
+        if reports and hasattr(self.central_client, "report_playbook_anchor_health"):
+            pushed = self.central_client.report_playbook_anchor_health(reports)
+            return {**eval_res, "central": pushed}
+        return eval_res
+
     def run_event(
         self,
         event: ContextEvent,
@@ -703,14 +759,29 @@ class PlaybooksRouteEngine:
         *,
         execution_guard: Callable[[], None],
     ) -> dict[str, Any]:
-        del event
-        return self.distill_workspace(
+        action_name = str(getattr(event, "action", "") or "")
+        result = self.distill_workspace(
             identity,
             workspace,
             policies,
             min_sessions=MIN_BACKGROUND_BATCH_SESSIONS,
             execution_guard=execution_guard,
         )
+        if (
+            policies.route_enabled
+            and policies.team_broker_enabled
+            and action_name in {"service_reconcile", "workspace_opened", "explicit_refresh"}
+        ):
+            try:
+                anchor_res = self.check_anchor_health_for_workspace(workspace, force=False)
+                if anchor_res.get("status") == "ok":
+                    result["anchor_health"] = {
+                        "ref_name": anchor_res.get("ref_name", ""),
+                        "missing_total": anchor_res.get("missing_total", 0),
+                    }
+            except Exception:
+                pass
+        return result
 
 
 def check_playbook_local_availability(
