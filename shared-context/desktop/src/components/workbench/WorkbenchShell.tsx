@@ -26,6 +26,7 @@ export function WorkbenchShell() {
     services,
     bootstrap,
     loadingBootstrap,
+    initializingServices,
     sseConnected,
     projects,
     activeProjectId,
@@ -60,13 +61,26 @@ export function WorkbenchShell() {
 
   const sidecarRunning = Boolean(services?.sidecar.running);
   const brokerHost = services?.broker;
-  const needsOnboarding =
-    sidecarRunning && !loadingBootstrap && bootstrap && !bootstrap.identity.exists && activeModule?.id !== "services";
+  const isUnregistered = Boolean(sidecarRunning && !loadingBootstrap && bootstrap && !bootstrap.identity.exists);
+  const onboardingAllowServiceView = activeModule?.id === "services" || activeModule?.id === "settings.updates";
+  const needsOnboarding = isUnregistered && !onboardingAllowServiceView;
+  const isBootstrappingInitial = !bootstrap && (initializingServices || loadingBootstrap);
 
   const displayName = bootstrap?.identity.display_name || bootstrap?.identity.user_id || "";
   const initials = displayName ? displayName.slice(0, 2).toUpperCase() : "SC";
 
   const renderMainContent = () => {
+    if (isBootstrappingInitial && !onboardingAllowServiceView) {
+      return (
+        <div className="h-full w-full flex flex-col items-center justify-center gap-3 p-8 text-center">
+          <div className="w-8 h-8 rounded-full border-2 border-[var(--accent)] border-t-transparent animate-spin" />
+          <div className="text-sm font-medium text-[var(--text)]">正在启动本机服务并加载账号状态…</div>
+          <div className="text-xs text-[var(--text-muted)]">
+            首次打开将自动初始化本机 Sidecar 并进入注册引导
+          </div>
+        </div>
+      );
+    }
     if (needsOnboarding) {
       return <OnboardingGate />;
     }
@@ -103,7 +117,8 @@ export function WorkbenchShell() {
     <div className="flex flex-col h-full w-full overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       {/* Main 3-column workbench area */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* 1. Far-left 56px Activity Rail */}
+        {/* 1. Far-left 56px Activity Rail (hidden during distraction-free first-run registration) */}
+        {!needsOnboarding && (
         <aside className="w-14 shrink-0 bg-[var(--rail)] border-r border-[var(--border)] flex flex-col items-center py-2.5 justify-between">
           <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
             <button
@@ -174,9 +189,10 @@ export function WorkbenchShell() {
             </button>
           </div>
         </aside>
+        )}
 
         {/* 2. Collapsible Navigation Sidebar */}
-        {sidebarOpen && (
+        {!needsOnboarding && sidebarOpen && (
           <aside className="w-64 shrink-0 bg-[var(--sidebar)] border-r border-[var(--border)] flex flex-col min-h-0">
             {/* Project switcher & user identity header */}
             <div className="p-3.5 border-b border-[var(--border)] space-y-3">
@@ -265,7 +281,8 @@ export function WorkbenchShell() {
 
         {/* 3. Right Content Column (Multi-Tab Bar + Active Module Surface) */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-          {/* Top Multi-Tab Strip */}
+          {/* Top Multi-Tab Strip (replaced with clean banner when unregistered in service view) */}
+          {!needsOnboarding && (
           <div
             onWheel={(e) => {
               if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
@@ -274,6 +291,16 @@ export function WorkbenchShell() {
             }}
             className="h-11 shrink-0 bg-[var(--sidebar)] border-b border-[var(--border)] flex items-center overflow-x-auto no-scrollbar px-2.5 gap-1.5"
           >
+            {isUnregistered && (
+              <Button
+                size="xs"
+                variant="primary"
+                onClick={() => openTab("overview")}
+                className="shrink-0 mr-1"
+              >
+                ← 返回注册引导
+              </Button>
+            )}
             {tabs.map((tab) => {
               const mod = moduleRegistry.get(tab.moduleId);
               const Icon = mod?.icon;
@@ -317,6 +344,7 @@ export function WorkbenchShell() {
               );
             })}
           </div>
+          )}
 
           {/* Hot-Update Banner */}
           {(updating || (updateInfo?.update_available && !updateBannerDismissed)) && (

@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { BookOpen, Copy, RefreshCw, Search, ThumbsDown, ThumbsUp } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { AlertCircle, BookOpen, Copy, RefreshCw, Search, ThumbsDown, ThumbsUp } from "lucide-react";
 import { Badge, Button, Card, EmptyState, Input, Spinner } from "@/components/ui/primitives";
 import { MarkdownReader } from "@/components/workbench/MarkdownReader";
 import { SplitWorkspace } from "@/components/workbench/SplitWorkspace";
@@ -28,6 +28,7 @@ function DocsView({ tab }: ModuleViewProps) {
   const [typeFilter, setTypeFilter] = useState("all");
   const [selectedId, setSelectedId] = useState(tab.params?.selected || "");
   const [sourceText, setSourceText] = useState("");
+  const [sourceError, setSourceError] = useState("");
   const [loadingSource, setLoadingSource] = useState(false);
 
   useEffect(() => {
@@ -63,17 +64,33 @@ function DocsView({ tab }: ModuleViewProps) {
 
   const selected = items.find((i) => i.id === selectedId) || items[0] || null;
 
-  useEffect(() => {
+  const fetchDocSource = useCallback(async (projectId: string, itemId: string) => {
     setSourceText("");
-    if (!selected || !activeProjectId) return;
+    setSourceError("");
+    if (!itemId || !projectId) return;
     setLoadingSource(true);
-    void api
-      .teamSource(activeProjectId, selected.id)
-      .then((res) => {
-        if (res.status === "ok" && res.content) setSourceText(res.content);
-      })
-      .finally(() => setLoadingSource(false));
-  }, [selected?.id, activeProjectId]);
+    try {
+      const res = await api.teamSource(projectId, itemId);
+      if (res.status === "ok" && res.content) {
+        setSourceText(res.content);
+      } else {
+        setSourceError(String(res.error || "暂时只能查看摘要，原文回源不可用"));
+      }
+    } catch (err) {
+      setSourceError(err instanceof Error ? err.message : "暂时只能查看摘要，原文回源失败");
+    } finally {
+      setLoadingSource(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selected || !activeProjectId) {
+      setSourceText("");
+      setSourceError("");
+      return;
+    }
+    void fetchDocSource(activeProjectId, selected.id);
+  }, [selected?.id, activeProjectId, fetchDocSource]);
 
   const sendVote = async (vote: "helpful" | "outdated") => {
     if (!selected || !activeProjectId) return;
@@ -181,6 +198,8 @@ function DocsView({ tab }: ModuleViewProps) {
               {selected.resource_type && (
                 <Badge tone="accent">{TYPE_LABELS[selected.resource_type] || selected.resource_type}</Badge>
               )}
+              {!loadingSource && sourceText && <Badge tone="success">已拉取原文</Badge>}
+              {!loadingSource && !sourceText && sourceError && <Badge tone="warning">仅展示摘要</Badge>}
               <span className="text-xs text-[var(--text-muted)] font-mono">
                 {selected.owner_user_id} · {selected.date}
               </span>
@@ -206,12 +225,28 @@ function DocsView({ tab }: ModuleViewProps) {
           </div>
         </div>
 
+        {!loadingSource && !sourceText && sourceError && (
+          <Card className="px-4 py-3 border-[var(--warning)]/40 bg-[var(--warning-soft)]/45 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--warning)]">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>当前仅展示索引摘要（未拉取跨机原文）：{sourceError}</span>
+            </div>
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => activeProjectId && void fetchDocSource(activeProjectId, selected.id)}
+            >
+              <RefreshCw className="w-3 h-3" /> 重试回源
+            </Button>
+          </Card>
+        )}
+
         <Card className="p-6">
           {loadingSource ? (
             <Spinner label="正在回源拉取全文…" />
           ) : (
             <MarkdownReader
-              content={sourceText || selected.text || "（仅提供摘要，来源端当前离线）"}
+              content={sourceText || selected.text || "（暂无摘要内容）"}
               onCopied={() => notify("代码已复制", "success")}
             />
           )}

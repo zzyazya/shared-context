@@ -1,0 +1,901 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, initial-scale=1.0" />
+<title>EP05 — 不用再问“谁有拆解 App 的工作流”：共享全队的技能硬盘</title>
+<style>
+  :root {
+    --bg: #070a12;
+    --surface: rgba(15, 21, 36, 0.95);
+    --wb-bg: #0c0f16;
+    --agent-bg: #0d1017;
+    --agent-bar: #111520;
+    --agent-bubble: #1d2332;
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #8b9bb4;
+    --indigo: #818cf8;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px; height: 1080px; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: var(--font-sans); -webkit-font-smoothing: antialiased;
+  }
+
+  #stage {
+    position: relative; width: 1920px; height: 1080px; overflow: hidden;
+    background: radial-gradient(ellipse 92% 70% at 50% 0%, #0e1d36 0%, #070a12 68%);
+  }
+
+  .bg-grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(148,163,184,0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148,163,184,0.045) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 86% 80% at 50% 45%, black 35%, transparent 100%);
+  }
+
+  .aurora {
+    position: absolute; border-radius: 999px; filter: blur(120px);
+    pointer-events: none; will-change: transform, opacity;
+  }
+  #aurora-a {
+    width: 820px; height: 520px; left: -120px; top: -140px;
+    background: radial-gradient(circle, rgba(56,189,248,0.28), rgba(99,102,241,0.16) 60%, transparent);
+  }
+  #aurora-b {
+    width: 800px; height: 520px; right: -100px; bottom: -140px;
+    background: radial-gradient(circle, rgba(52,211,153,0.24), rgba(251,191,36,0.1) 60%, transparent);
+  }
+
+  .svg-ic { width: 18px; height: 18px; display: inline-block; vertical-align: -3px; flex-shrink: 0; }
+  .svg-ic-lg { width: 26px; height: 26px; }
+  .svg-ic-sm { width: 14px; height: 14px; vertical-align: -2px; }
+
+  #camera { position: absolute; inset: 0; transform-origin: 50% 50%; will-change: transform; }
+  .scene { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+
+  /* Top HUD */
+  .top-hud {
+    position: absolute; top: 26px; left: 50px; right: 50px;
+    display: flex; align-items: center; justify-content: space-between;
+    z-index: 40; will-change: opacity, transform;
+  }
+  .brand-pill {
+    display: inline-flex; align-items: center; gap: 12px;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.82); border: 1px solid rgba(148, 163, 184, 0.2);
+    backdrop-filter: blur(12px); font-size: 16px; font-weight: 600;
+    letter-spacing: 0.04em; color: var(--text-2);
+  }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: linear-gradient(135deg, #38bdf8, #34d399);
+    box-shadow: 0 0 12px rgba(56,189,248,0.85);
+  }
+  .ep-tag {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.82); border: 1px solid rgba(148, 163, 184, 0.2);
+    font-size: 16px; color: var(--muted); font-family: var(--font-mono);
+  }
+  .ep-tag strong { color: #7dd3fc; font-weight: 700; }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 7px;
+    font-size: 12.5px; font-weight: 700; font-family: var(--font-mono); white-space: nowrap;
+  }
+  .chip-wf { background: rgba(99,102,241,0.2); color: #c7d2fe; border: 1px solid rgba(129,140,248,0.42); }
+  .chip-ln { background: rgba(251,191,36,0.18); color: #fde68a; border: 1px solid rgba(251,191,36,0.44); }
+  .chip-ok { background: rgba(52,211,153,0.16); color: #6ee7b7; border: 1px solid rgba(52,211,153,0.46); }
+  .chip-bad { background: rgba(251,113,133,0.18); color: #fda4af; border: 1px solid rgba(251,113,133,0.46); }
+  .chip-cyan { background: rgba(56,189,248,0.18); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.44); }
+
+  /* ==================== SCENE 1: HOOK ==================== */
+  #scene-hook {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 0 110px; text-align: center;
+  }
+  .hook-kicker {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 10px 22px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.44);
+    color: #7dd3fc; font-size: 20px; font-weight: 600; letter-spacing: 0.05em; margin-bottom: 28px;
+  }
+  .hook-title {
+    font-size: 68px; font-weight: 800; line-height: 1.2; letter-spacing: -0.02em;
+    background: linear-gradient(180deg, #ffffff 10%, #cbd5e1 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: 22px;
+  }
+  .hook-title .accent {
+    background: linear-gradient(135deg, #38bdf8 0%, #34d399 52%, #a5b4fc 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hook-sub {
+    font-size: 28px; color: var(--text-2); font-weight: 500; line-height: 1.5;
+    max-width: 1440px; margin-bottom: 50px;
+  }
+  .compare-row { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; width: 1480px; }
+  .compare-card {
+    text-align: left; padding: 28px 34px; border-radius: 22px;
+    border: 1px solid var(--border); background: var(--surface);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+  }
+  .compare-card.old { border-color: rgba(251,113,133,0.3); background: linear-gradient(145deg, rgba(32,18,28,0.85), rgba(15,21,36,0.88)); }
+  .compare-card.new { border-color: rgba(52,211,153,0.44); background: linear-gradient(145deg, rgba(16,36,40,0.88), rgba(17,24,46,0.92)); box-shadow: 0 24px 70px rgba(52,211,153,0.14); }
+  .compare-label { font-size: 18px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; gap: 10px; }
+  .compare-card.old .compare-label { color: var(--rose); }
+  .compare-card.new .compare-label { color: var(--emerald); }
+  .compare-text { font-size: 23px; line-height: 1.55; color: var(--text); font-weight: 500; }
+
+  /* ==================== SCENE 2: CROSS-PC BLIND RECALL + OWNER READ-THROUGH ==================== */
+  .dual-stage {
+    position: absolute; left: 48px; right: 48px; top: 96px; bottom: 118px;
+    display: grid; grid-template-columns: 640px 156px 1fr; align-items: stretch;
+  }
+
+  .sources-col { display: flex; flex-direction: column; justify-content: space-between; gap: 18px; }
+  .mac-win {
+    display: flex; flex-direction: column; border-radius: 20px; background: var(--agent-bg);
+    border: 1px solid rgba(148,163,184,0.22);
+    box-shadow: 0 28px 80px rgba(0,0,0,0.62), inset 0 1px 0 rgba(255,255,255,0.08);
+    overflow: hidden; position: relative;
+  }
+  .mac-win.glow-cyan { border-color: rgba(56,189,248,0.55); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 36px rgba(56,189,248,0.2); }
+  .mac-win.glow-green { border-color: rgba(52,211,153,0.55); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 36px rgba(52,211,153,0.2); }
+  .mac-win.glow-indigo { border-color: rgba(129,140,248,0.55); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 36px rgba(99,102,241,0.2); }
+
+  .win-bar {
+    height: 46px; padding: 0 18px; background: var(--agent-bar);
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+  }
+  .win-dots { display: flex; gap: 7px; align-items: center; }
+  .win-dot { width: 10.5px; height: 10.5px; border-radius: 50%; }
+  .win-dot.r { background: #ef4444; opacity: 0.8; }
+  .win-dot.y { background: #f59e0b; opacity: 0.8; }
+  .win-dot.g { background: #10b981; opacity: 0.8; }
+  .win-title { font-size: 15px; font-weight: 600; color: var(--text-2); display: flex; align-items: center; gap: 8px; }
+
+  .src-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 11px; flex: 1; }
+  .asset-row {
+    padding: 12px 15px; border-radius: 12px;
+    background: rgba(21, 29, 49, 0.86); border: 1px solid rgba(148,163,184,0.16);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .asset-row.lit-cyan { border-color: rgba(56,189,248,0.7); background: linear-gradient(145deg, rgba(16,40,62,0.9), rgba(16,24,42,0.94)); box-shadow: 0 0 24px rgba(56,189,248,0.22); }
+  .asset-row.lit-green { border-color: rgba(52,211,153,0.7); background: linear-gradient(145deg, rgba(14,44,42,0.9), rgba(16,24,42,0.94)); box-shadow: 0 0 24px rgba(52,211,153,0.22); }
+  .asset-hd { display: flex; align-items: center; justify-content: space-between; font-size: 16px; font-weight: 700; color: #f8fafc; }
+  .asset-path { font-family: var(--font-mono); font-size: 12.5px; color: #7dd3fc; }
+  .asset-desc { font-size: 13.8px; color: #cbd5e1; line-height: 1.45; }
+
+  /* Center Dual Tunnel Bridge */
+  .bridge-col { position: relative; display: flex; align-items: center; justify-content: center; }
+  .bridge-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .hub-node {
+    z-index: 5; width: 128px; padding: 14px 8px; border-radius: 17px;
+    background: rgba(13, 20, 36, 0.96); border: 1.5px solid rgba(56,189,248,0.62);
+    box-shadow: 0 0 36px rgba(56,189,248,0.34); text-align: center;
+  }
+  .hub-node .b-name { font-size: 13px; font-weight: 800; color: #fff; margin-top: 5px; }
+  .hub-node .b-sub { font-size: 10.5px; color: #7dd3fc; margin-top: 2px; font-family: var(--font-mono); }
+
+  /* Right Authentic Antigravity Window (Zero Local Skill!) */
+  .codex-subbar {
+    height: 38px; padding: 0 20px; border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; color: #94a3b8; font-family: var(--font-mono); flex-shrink: 0;
+  }
+  .codex-subbar strong { color: #f1f5f9; font-family: var(--font-sans); }
+  .stream {
+    flex: 1; padding: 16px 22px 10px; display: flex; flex-direction: column; gap: 12px; overflow: hidden;
+  }
+  .real-user-msg {
+    align-self: flex-end; max-width: 92%; padding: 12px 18px; border-radius: 18px;
+    background: var(--agent-bubble); border: 1px solid rgba(255,255,255,0.12);
+    color: #f8fafc; font-size: 16px; line-height: 1.5; font-weight: 500;
+  }
+  .cursor-blink { display: inline-block; width: 2.5px; height: 18px; background: #38bdf8; vertical-align: -3px; margin-left: 2px; }
+
+  .chain-step {
+    padding: 11px 15px; border-radius: 11px;
+    background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.1);
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .chain-step.cyan { border-left: 3.5px solid #38bdf8; background: rgba(56,189,248,0.07); }
+  .chain-step.green { border-left: 3.5px solid #34d399; background: rgba(16,185,129,0.08); }
+  .chain-hd {
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--font-mono); font-size: 13px; color: #e2e8f0; font-weight: 700;
+  }
+  .chain-sub { font-size: 14px; color: #cbd5e1; line-height: 1.48; }
+  .chain-sub code { font-family: var(--font-mono); font-size: 12.8px; color: #7dd3fc; background: rgba(15,23,42,0.9); padding: 1px 6px; border-radius: 5px; }
+
+  .exec-out {
+    border-radius: 12px; background: #090c13; border: 1px solid rgba(52,211,153,0.42);
+    overflow: hidden; font-family: var(--font-mono); font-size: 13px;
+  }
+  .exec-hd {
+    padding: 8px 14px; background: rgba(16,185,129,0.12); border-bottom: 1px solid rgba(52,211,153,0.24);
+    color: #6ee7b7; font-weight: 700; display: flex; justify-content: space-between;
+  }
+  .exec-body { padding: 11px 14px; color: #d1fae5; line-height: 1.62; }
+
+  .agent-composer {
+    margin: 0 20px 14px; padding: 10px 14px; border-radius: 13px;
+    background: #141926; border: 1px solid rgba(255,255,255,0.11);
+    display: flex; flex-direction: column; gap: 7px; flex-shrink: 0;
+  }
+  .composer-placeholder { font-size: 13px; color: #64748b; }
+  .composer-footer { display: flex; align-items: center; justify-content: space-between; }
+  .composer-chips { display: flex; gap: 8px; font-family: var(--font-mono); font-size: 11.5px; color: #94a3b8; }
+  .c-chip { padding: 3px 8px; border-radius: 6px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); }
+  .c-chip.on { color: #6ee7b7; border-color: rgba(52,211,153,0.34); background: rgba(16,185,129,0.08); }
+  .send-btn { width: 26px; height: 26px; border-radius: 8px; background: #0284c7; display: flex; align-items: center; justify-content: center; }
+
+  /* ==================== SCENE 3: WORKBENCH DOCS (BASE) + METHODS (ANCHOR HEALTH & PROMOTE SKILL) ==================== */
+  .wb-dual {
+    position: absolute; left: 48px; right: 48px; top: 94px; bottom: 116px;
+    display: grid; grid-template-columns: 0.92fr 1.15fr; gap: 24px;
+  }
+  .wb-pane {
+    padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; overflow: hidden; flex: 1;
+  }
+  .md-preview {
+    flex: 1; padding: 14px 16px; border-radius: 12px;
+    background: #090c13; border: 1px solid rgba(255,255,255,0.1);
+    font-family: var(--font-mono); font-size: 13px; color: #cbd5e1; line-height: 1.65;
+    overflow: hidden;
+  }
+  .md-preview .h { color: #7dd3fc; font-weight: 700; }
+  .md-preview .g { color: #6ee7b7; }
+  .md-preview .y { color: #fde68a; }
+
+  .anchor-strip {
+    padding: 11px 14px; border-radius: 11px;
+    background: rgba(21, 27, 42, 0.92); border: 1px solid rgba(148,163,184,0.18);
+    display: flex; flex-direction: column; gap: 8px; font-size: 13px;
+  }
+  .anchor-tags { display: flex; flex-wrap: wrap; gap: 7px; font-family: var(--font-mono); font-size: 12px; }
+  .atg-sky { padding: 3px 9px; border-radius: 6px; background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.34); color: #7dd3fc; }
+  .atg-amber { padding: 3px 9px; border-radius: 6px; background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.34); color: #fde68a; }
+  .atg-rose { padding: 3px 9px; border-radius: 6px; background: rgba(251,113,133,0.14); border: 1px solid rgba(251,113,133,0.42); color: #fda4af; }
+
+  .promote-panel {
+    border-radius: 13px; background: rgba(20, 28, 48, 0.95);
+    border: 1.5px solid rgba(129,140,248,0.55); padding: 14px 16px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .promote-panel.written { border-color: rgba(52,211,153,0.65); background: rgba(14, 38, 38, 0.88); }
+  .promote-hd { display: flex; align-items: center; justify-content: space-between; font-size: 15px; font-weight: 700; color: #fff; }
+  .promote-code {
+    padding: 11px 14px; border-radius: 9px; background: #080b12;
+    border: 1px solid rgba(255,255,255,0.1); font-family: var(--font-mono);
+    font-size: 12.5px; color: #a5b4fc; line-height: 1.6;
+  }
+  .promote-foot { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #94a3b8; }
+  .promote-btn {
+    padding: 6px 14px; border-radius: 8px; background: #4f46e5; color: #fff; font-weight: 700;
+  }
+  .promote-btn.done { background: #059669; }
+
+  /* ==================== SCENE 4: 3-LAYER ECOSYSTEM LOOP ==================== */
+  #scene-loop {
+    padding: 116px 76px 128px;
+    display: flex; flex-direction: column; justify-content: center; gap: 32px;
+  }
+  .loop-hd { text-align: center; }
+  .loop-hd h2 { font-size: 50px; font-weight: 800; color: #fff; margin-bottom: 12px; }
+  .loop-hd p { font-size: 23px; color: var(--text-2); }
+  .loop-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 26px; }
+  .loop-card {
+    padding: 32px 30px; border-radius: 22px; background: var(--surface);
+    border: 1px solid var(--border); box-shadow: 0 26px 68px rgba(0,0,0,0.52);
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .loop-card.c1 { border-top: 4px solid #38bdf8; }
+  .loop-card.c2 { border-top: 4px solid #818cf8; }
+  .loop-card.c3 { border-top: 4px solid #34d399; }
+  .loop-step-num { font-family: var(--font-mono); font-size: 14px; font-weight: 800; letter-spacing: 0.06em; }
+  .loop-card h3 { font-size: 26px; font-weight: 800; color: #fff; }
+  .loop-card p { font-size: 19px; color: var(--text-2); line-height: 1.6; }
+  .loop-foot-box {
+    margin-top: auto; padding: 13px 15px; border-radius: 11px;
+    background: #080c15; border: 1px solid rgba(148,163,184,0.16);
+    font-family: var(--font-mono); font-size: 13.5px; color: #93c5fd; line-height: 1.6;
+  }
+
+  /* ==================== SCENE 5: OUTRO / COVER ==================== */
+  #scene-outro {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 0 120px;
+  }
+  .outro-badge {
+    padding: 11px 24px; border-radius: 999px;
+    background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.45);
+    color: #7dd3fc; font-size: 20px; font-weight: 700; letter-spacing: 0.06em; margin-bottom: 30px;
+  }
+  .outro-title { font-size: 64px; font-weight: 800; line-height: 1.24; color: #fff; margin-bottom: 34px; }
+  .outro-title .grad {
+    background: linear-gradient(135deg, #38bdf8 0%, #34d399 52%, #a5b4fc 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .flow-pill {
+    display: inline-flex; align-items: center; gap: 18px;
+    padding: 18px 36px; border-radius: 999px;
+    background: rgba(15, 22, 38, 0.92); border: 1.5px solid rgba(148,163,184,0.28);
+    box-shadow: 0 24px 64px rgba(0,0,0,0.55); font-size: 22px; font-weight: 700; margin-bottom: 40px;
+  }
+  .outro-foot { font-size: 22px; color: var(--muted); }
+
+  /* ==================== SUBTITLE & PROGRESS ==================== */
+  .subtitle-wrap {
+    position: absolute; left: 0; right: 0; bottom: 44px;
+    display: flex; justify-content: center; z-index: 50; pointer-events: none;
+  }
+  #subtitle {
+    padding: 12px 30px; border-radius: 999px;
+    background: rgba(7, 10, 18, 0.88); border: 1px solid rgba(148,163,184,0.24);
+    backdrop-filter: blur(14px); box-shadow: 0 12px 36px rgba(0,0,0,0.62);
+    font-size: 23px; font-weight: 600; color: #f8fafc; max-width: 1620px; text-align: center;
+  }
+  #subtitle .hl { color: #7dd3fc; font-weight: 700; }
+  #subtitle .hl-green { color: #6ee7b7; font-weight: 700; }
+  #subtitle .hl-indigo { color: #c7d2fe; font-weight: 700; }
+
+  .chapter-bar {
+    position: absolute; left: 50px; right: 50px; bottom: 15px;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; z-index: 50;
+  }
+  .chap-seg { height: 4px; border-radius: 4px; background: rgba(148,163,184,0.16); overflow: hidden; }
+  .chap-fill { height: 100%; width: 0%; border-radius: 4px; background: linear-gradient(90deg, #38bdf8, #818cf8, #34d399); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg-grid"></div>
+  <div class="aurora" id="aurora-a"></div>
+  <div class="aurora" id="aurora-b"></div>
+
+  <div class="top-hud" id="top-hud">
+    <div class="brand-pill">
+      <span class="brand-dot"></span>
+      <span>SHARED-CONTEXT · 团队级 AI 协作总线</span>
+    </div>
+    <div class="ep-tag">
+      <span>EP 05</span>
+      <span>·</span>
+      <strong id="hud-chapter">共享全队的技能硬盘</strong>
+    </div>
+  </div>
+
+  <div id="camera">
+    <!-- ==================== SCENE 1: HOOK (0.0 - 5.2s) ==================== -->
+    <section class="scene" id="scene-hook">
+      <div class="hook-kicker" id="hk-kicker">✦ 场景 05 · 项目知识作引用底座 × 全队工作流跨项目互通</div>
+      <h1 class="hook-title" id="hk-title">
+        不用再问“谁有拆解 App 的工作流”：<br/>
+        <span class="accent">所有人的电脑，共享同一块技能硬盘</span>
+      </h1>
+      <p class="hook-sub" id="hk-sub">
+        不同同事、不同项目本机沉淀的 Skill 与工作流实时互通——一旦共享，任何人的 AI 都能直接引用、当场开干
+      </p>
+      <div class="compare-row">
+        <div class="compare-card old" id="hk-old">
+          <div class="compare-label">✕ 传统本地技能孤岛</div>
+          <div class="compare-text">拆解 App、自动化导表等神级工作流散落在各自电脑里，想用全靠群里喊人发文件，还常漏前置规则</div>
+        </div>
+        <div class="compare-card new" id="hk-new">
+          <div class="compare-label">✦ 团队级虚拟单机</div>
+          <div class="compare-text">不问是谁写的，直接向 AI 提需求：自动盲查全队工作流，并跨机只读透传对方本机引用的 Skill 一次跑通</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 2: CROSS-PC BLIND RECALL + OWNER READ-THROUGH (5.2 - 19.2s) ==================== -->
+    <section class="scene" id="scene-mesh">
+      <div class="dual-stage">
+        <!-- LEFT: Distributed Assets Across Teammates' Computers -->
+        <div class="sources-col">
+          <div class="mac-win" id="ms-pc1" style="flex:1.25;">
+            <div class="win-bar">
+              <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+              <div class="win-title">同事 A 电脑 · EMP-1009（另一项目仓）</div>
+              <span class="chip chip-cyan">全团队通用</span>
+            </div>
+            <div class="src-body">
+              <div class="asset-row" id="ms-pb">
+                <div class="asset-hd">
+                  <span>工作流：移动端 App 拆解与资源分析流</span>
+                  <span class="chip chip-wf">team playbook</span>
+                </div>
+                <div class="asset-desc">含完整解包步骤、依赖清单脚本，并显式引用下方本地 Skill。</div>
+              </div>
+              <div class="asset-row" id="ms-sk">
+                <div class="asset-hd">
+                  <span>项目知识：app-unpack / SKILL.md</span>
+                  <span class="chip chip-ok">原文留在 A 硬盘</span>
+                </div>
+                <div class="asset-path">mobile-tools-repo/.agents/skills/app-unpack/SKILL.md</div>
+                <div class="asset-desc">中央服仅存安全索引，跨机读取走 30s 一次性签发回源透传。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="mac-win" id="ms-pc2" style="flex:1;">
+            <div class="win-bar">
+              <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+              <div class="win-title">同事 C 电脑 · EMP-1004（工具链维护者）</div>
+              <span class="chip chip-ln">规范 + 踩坑免疫</span>
+            </div>
+            <div class="src-body">
+              <div class="asset-row" id="ms-gr">
+                <div class="asset-hd">
+                  <span>避坑硬约束：Windows 长路径与 GBK 解包坑</span>
+                  <span class="chip chip-bad">guardrail</span>
+                </div>
+                <div class="asset-path">error_signature: cmd:unpack_tool|UnicodeDecodeError|gbk</div>
+                <div class="asset-desc">自动强制 UTF-8 与短临时目录输出，避免新人白踩 1 小时环境坑。</div>
+              </div>
+              <div class="asset-row" id="ms-rl">
+                <div class="asset-hd">
+                  <span>项目规范：资源拆解与安全脱敏约定</span>
+                  <span class="chip chip-cyan">project_rule</span>
+                </div>
+                <div class="asset-path">.cursor/rules/asset-extract.mdc · 跨项目可读</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- CENTER: Two-Hop Reference Bridge -->
+        <div class="bridge-col">
+          <svg class="bridge-svg" viewBox="0 0 156 850">
+            <path d="M 0 185 C 60 185, 96 425, 156 425" fill="none" stroke="rgba(129,140,248,0.22)" stroke-width="3" />
+            <path d="M 0 330 C 60 330, 96 425, 156 425" fill="none" stroke="rgba(52,211,153,0.22)" stroke-width="3" />
+            <path d="M 0 605 C 60 605, 96 425, 156 425" fill="none" stroke="rgba(251,191,36,0.22)" stroke-width="3" />
+            <path id="mb-1" d="M 0 185 C 60 185, 96 425, 156 425" fill="none" stroke="#818cf8" stroke-width="4.5" stroke-dasharray="300" stroke-dashoffset="300" />
+            <path id="mb-2" d="M 0 330 C 60 330, 96 425, 156 425" fill="none" stroke="#34d399" stroke-width="4.5" stroke-dasharray="220" stroke-dashoffset="220" />
+            <path id="mb-3" d="M 0 605 C 60 605, 96 425, 156 425" fill="none" stroke="#fbbf24" stroke-width="4.5" stroke-dasharray="260" stroke-dashoffset="260" />
+          </svg>
+          <div class="hub-node" id="ms-hub">
+            <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+            <div class="b-name">引用底座</div>
+            <div class="b-sub">跨机只读透传</div>
+          </div>
+        </div>
+
+        <!-- RIGHT: Colleague B's Authentic Antigravity Window (Zero Local Skill!) -->
+        <div class="mac-win glow-cyan" id="ms-right">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">
+              <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+              <span>Antigravity · 同事 B 电脑（本机无拆解 App Skill）</span>
+            </div>
+            <span class="chip chip-ok">无需知道谁有</span>
+          </div>
+          <div class="codex-subbar">
+            <div>demo-game-client / <strong>竞品测试包结构拆解</strong></div>
+            <span>不提任何同事姓名</span>
+          </div>
+          <div class="stream">
+            <div class="real-user-msg" id="ms-u1">
+              <span id="ms-u1-text"></span><span class="cursor-blink" id="ms-u1-cur"></span>
+            </div>
+
+            <div class="chain-step cyan" id="ms-s1">
+              <div class="chain-hd">
+                <span>1. consult_context(goal="拆解 App 分析资源结构")</span>
+                <span class="chip chip-wf">跨人跨项目盲查命中</span>
+              </div>
+              <div class="chain-sub">
+                自动命中 EMP-1009 共享的 <code>team</code> 工作流 + EMP-1004 的编码避坑卡，发现本机缺少引用的 <code>app-unpack/SKILL.md</code>。
+              </div>
+            </div>
+
+            <div class="chain-step green" id="ms-s2">
+              <div class="chain-hd">
+                <span>2. read_context(domains=["project_rules"]) → Owner Read-through</span>
+                <span class="chip chip-ok">跨机透传成功</span>
+              </div>
+              <div class="chain-sub">
+                经 30s 一次性签名凭证，直接从同事 A 本机只读拉取 <code>app-unpack/SKILL.md</code>（<strong>源码未上传中央服</strong>），完整衔接工作流！
+              </div>
+            </div>
+
+            <div class="exec-out" id="ms-out">
+              <div class="exec-hd">
+                <span>✓ 已按团队共享工作流 + 跨机 Skill 一次执行完毕</span>
+                <span>0 问人 · 0 踩坑</span>
+              </div>
+              <div class="exec-body">
+                ▸ 已自动注入 UTF-8 与短路径避坑参数（命中 EMP-1004 避坑卡）<br/>
+                ▸ 已拆解 APK 资源清单：Assets/Bundles (42)、Lua/Config (18)、SDK 依赖树 (7)<br/>
+                ▸ 已生成结构化竞品拆解报告 <strong>app-breakdown-report.md</strong>，全程就像在同一台电脑上调用现成技能！
+              </div>
+            </div>
+          </div>
+
+          <div class="agent-composer">
+            <div class="composer-placeholder">全队任意同事共享的 Skill、规范与工作流，AI 按场景自动联动调用…</div>
+            <div class="composer-footer">
+              <div class="composer-chips">
+                <span class="c-chip">Antigravity</span>
+                <span class="c-chip on">● MCP: shared-context (跨项目检索)</span>
+              </div>
+              <div class="send-btn"><svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 3: WORKBENCH DOCS (BASE) + METHODS (HEALTH & PROMOTE SKILL) (19.2 - 34.2s) ==================== -->
+    <section class="scene" id="scene-wb">
+      <div class="wb-dual">
+        <!-- LEFT: Workbench "项目知识 (Docs)" — Reference Foundation -->
+        <div class="mac-win glow-cyan" id="wb-docs">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">桌面工作台 · 项目知识（工作流的引用底座）</div>
+            <span class="chip chip-ok">✓ 已拉取原文</span>
+          </div>
+          <div class="wb-pane">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+              <div>
+                <div style="display:flex;gap:7px;margin-bottom:5px;">
+                  <span class="chip chip-cyan">技能 Skill</span>
+                  <span class="chip chip-ok">跨机回源直读</span>
+                </div>
+                <div style="font-size:20px;font-weight:800;color:#fff;">app-unpack / SKILL.md</div>
+                <div style="font-size:12.5px;color:#94a3b8;font-family:var(--font-mono);margin-top:2px;">
+                  来源：EMP-1009 本机硬盘 · 被 3 条团队工作流引用
+                </div>
+              </div>
+            </div>
+
+            <div class="md-preview">
+              <div class="h"># Skill: 移动端安装包拆解与依赖分析</div>
+              <div style="margin-top:8px;"><span class="y">## 适用场景</span></div>
+              <div>解析 APK / IPA 包内资源分布、脚本结构与第三方 SDK 清单。</div>
+              <div style="margin-top:8px;"><span class="y">## 关键执行步骤</span></div>
+              <div>1. 创建短临时目录避开 Windows 260 字符路径限制</div>
+              <div>2. 设置 <span class="g">PYTHONUTF8=1</span> 调用 <span class="g">Tools/unpack_tool.py</span></div>
+              <div>3. 输出分目录体积占比、AssetBundle 清单与异常大文件红榜</div>
+              <div style="margin-top:10px;color:#6ee7b7;">✓ 作者关闭回源权限后立即仅展示摘要，源码安全可控</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- RIGHT: Workbench "实战流程 (Methods)" — Anchor Health + One-Click Promote to Repo Skill -->
+        <div class="mac-win glow-indigo" id="wb-methods">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">桌面工作台 · 实战流程（防腐巡检 &amp; 一键晋升仓库 Skill）</div>
+            <span class="chip chip-wf">全团队通用</span>
+          </div>
+          <div class="wb-pane">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+              <div>
+                <div style="font-size:20px;font-weight:800;color:#fff;">移动端 App 拆解与资源分析流</div>
+                <div style="font-size:12.5px;color:#94a3b8;font-family:var(--font-mono);margin-top:3px;">
+                  作者：EMP-1009 · MD 真相源：playbooks/_team/EMP-1009/app-unpack.md
+                </div>
+              </div>
+              <span class="chip chip-ok" id="wb-health-chip">✓ 锚点巡检正常</span>
+            </div>
+
+            <div class="anchor-strip" id="wb-anchors">
+              <div style="font-weight:700;color:#e2e8f0;">结构化引用锚点（基于 origin/HEAD 零 LLM 巡检防过期）：</div>
+              <div class="anchor-tags">
+                <span class="atg-sky">Skill: app-unpack/SKILL.md ✓</span>
+                <span class="atg-amber">Tool: Tools/unpack_tool.py ✓</span>
+                <span class="atg-rose">免疫指纹: UnicodeDecodeError|gbk</span>
+              </div>
+            </div>
+
+            <!-- S4 One-Click Promote to Repo Skill Panel -->
+            <div class="promote-panel" id="wb-promote">
+              <div class="promote-hd">
+                <span>⚡ S4 一键晋升为仓库标准 Skill / Rule</span>
+                <div style="display:flex;gap:6px;">
+                  <span class="chip chip-wf">.agents/skills/*/SKILL.md</span>
+                  <span class="chip" style="background:rgba(255,255,255,0.06);color:#94a3b8;">.cursor/rules/*.mdc</span>
+                </div>
+              </div>
+              <div class="promote-code">
+                ---<br/>
+                name: app-unpack-workflow<br/>
+                description: 移动端安装包拆解、资源体积分析与 UTF-8 避坑全流程<br/>
+                ---<br/>
+                ## 执行步骤 · 已自动合并引用锚点与团队踩坑护栏，可直接提交进 Git！
+              </div>
+              <div class="promote-foot">
+                <span>目标路径：<code>.agents/skills/app-unpack-workflow/SKILL.md</code></span>
+                <span class="promote-btn" id="wb-prom-btn">写入本地工作区</span>
+              </div>
+            </div>
+
+            <div class="md-preview" style="flex:1;padding:12px 15px;font-size:12.5px;">
+              <div class="h">## 适用场景与实操步骤（Markdown 真相原文）</div>
+              <div>1. 自动检索并回源加载 <span class="g">app-unpack/SKILL.md</span> 依赖清单规则</div>
+              <div>2. 设置 <span class="y">PYTHONUTF8=1</span>，执行 <span class="g">Tools/unpack_tool.py</span> 输出结构树与资源占比</div>
+              <div>3. 命中 Windows 长路径或编码异常时自动应用团队避坑护栏</div>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:#94a3b8;padding-top:4px;border-top:1px solid rgba(255,255,255,0.08);">
+              <div style="display:flex;gap:8px;">
+                <span class="chip chip-ok">👍 有用 (14)</span>
+                <span class="chip" style="background:rgba(255,255,255,0.05);color:#94a3b8;">👎 过时 (0)</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span>可见范围：</span>
+                <span style="padding:2px 8px;border-radius:6px;background:rgba(255,255,255,0.04);">同项目</span>
+                <span class="chip chip-wf">全团队通用</span>
+                <span style="padding:2px 8px;border-radius:6px;background:rgba(255,255,255,0.04);">仅自己</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 4: 3-LAYER FLYWHEEL (34.2 - 41.0s) ==================== -->
+    <section class="scene" id="scene-loop">
+      <div class="loop-hd" id="lp-hd">
+        <h2>个人探索 → <span style="color:#7dd3fc">全队共享</span> → <span style="color:#6ee7b7">仓库资产</span> 的自循环</h2>
+        <p>项目知识打好地基，实战流程自由流转，好用的能力一键沉淀进仓库——越用越像一台超级电脑</p>
+      </div>
+      <div class="loop-grid">
+        <div class="loop-card c1" id="lc-1">
+          <div class="loop-step-num" style="color:#38bdf8;">LAYER 01 · 引用底座</div>
+          <h3>项目知识跨机互通</h3>
+          <p>自动发现各项目与成员电脑的 <code>AGENTS.md</code>、<code>SKILL.md</code>、规则与文档；源码不上传，跨机按签发凭证实时只读透传。</p>
+          <div class="loop-foot-box">✓ 支持跨项目检索 (scope=all)<br/>✓ 作者关闭回源立即退回摘要</div>
+        </div>
+        <div class="loop-card c2" id="lc-2">
+          <div class="loop-step-num" style="color:#a5b4fc;">LAYER 02 · 跨人盲查</div>
+          <h3>工作流与踩坑自动联动</h3>
+          <p>不用问“谁有拆解 App 的工作流”，直接提需求即可自动召回 <code>team</code> 级工作流、引用底座 Skill 与报错避坑卡。</p>
+          <div class="loop-foot-box">✓ 同项目默认共享 · 全团队一键切换<br/>✓ 5 重漏斗防噪音，绝不打爆后台</div>
+        </div>
+        <div class="loop-card c3" id="lc-3">
+          <div class="loop-step-num" style="color:#34d399;">LAYER 03 · 永不过时</div>
+          <h3>锚点防腐 + 一键晋升进仓</h3>
+          <p>自动核验脚本与路径锚点是否随仓库演进失效；高频好评的工作流一键导出标准 <code>SKILL.md</code> / <code>.mdc</code> 沉淀进 Git。</p>
+          <div class="loop-foot-box">✓ 零 LLM 锚点巡检 (origin/HEAD)<br/>✓ 一键写入 .agents/skills/</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 5: OUTRO / COVER (41.0 - 46.0s) ==================== -->
+    <section class="scene" id="scene-outro">
+      <div class="outro-badge" id="ot-badge">SHARED-CONTEXT · TEAM AI MESH</div>
+      <h1 class="outro-title" id="ot-title">
+        不用再问“谁有拆解 App 的工作流”<br/>
+        <span class="grad">一人跑通并共享，全队电脑当场就能用</span>
+      </h1>
+      <div class="flow-pill" id="ot-pill">
+        <span style="color:#7dd3fc">项目知识作底座</span>
+        <span style="color:#64748b">⇄</span>
+        <span style="color:#6ee7b7">跨机只读透传</span>
+        <span style="color:#64748b">⇄</span>
+        <span style="color:#c7d2fe">工作流盲查复用</span>
+        <span style="color:#64748b">⇄</span>
+        <span style="color:#fde68a">一键晋升仓库 Skill</span>
+      </div>
+      <div class="outro-foot" id="ot-foot">
+        一旦共享，所有人的电脑就像一台电脑 · 场景 05 / 共享全队的技能硬盘
+      </div>
+    </section>
+  </div>
+
+  <div class="subtitle-wrap">
+    <div id="subtitle"></div>
+  </div>
+
+  <div class="chapter-bar">
+    <div class="chap-seg"><div class="chap-fill" id="cf-0"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-1"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-2"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-3"></div></div>
+  </div>
+</div>
+
+<script>
+  const DURATION = 46.0;
+  window.SCENE_META = {
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    duration: DURATION,
+    keyframes: [
+      { name: "01-hook", t: 3.3 },
+      { name: "02-blind-recall-readthrough", t: 17.5 },
+      { name: "03-workbench-base-promote", t: 31.8 },
+      { name: "04-flywheel", t: 38.4 },
+      { name: "cover", t: 43.6 },
+    ],
+  };
+
+  const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+  const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+  const easeOutCubic = (x) => 1 - Math.pow(1 - clamp(x), 3);
+  const easeInOutCubic = (x) => {
+    x = clamp(x);
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  };
+  const lerp = (a, b, p) => a + (b - a) * p;
+  const $ = (id) => document.getElementById(id);
+
+  function setReveal(el, p, dy = 18, scaleFrom = 0.985) {
+    const e = easeOutCubic(p);
+    el.style.opacity = e.toFixed(4);
+    el.style.transform = `translate3d(0, ${(1 - e) * dy}px, 0) scale(${lerp(scaleFrom, 1, e).toFixed(4)})`;
+  }
+
+  function setTypewriter(textEl, curEl, fullText, startT, endT, t) {
+    const rawP = (t - startT) / (endT - startT);
+    const count = Math.floor(clamp(rawP) * fullText.length);
+    textEl.textContent = fullText.slice(0, count);
+    const typing = rawP > 0 && rawP < 1.1;
+    curEl.style.display = typing ? "inline-block" : "none";
+    if (typing) curEl.style.opacity = Math.sin(t * 14) > -0.2 ? "1" : "0.15";
+  }
+
+  function sceneOpacity(t, start, end, fadeIn = 0.5, fadeOut = 0.5) {
+    if (t < start - 0.05 || t > end + 0.05) return 0;
+    return Math.min(easeOutCubic(invLerp(start, start + fadeIn, t)), easeOutCubic(1 - invLerp(end - fadeOut, end, t)));
+  }
+
+  const ASK_PROMPT = "我要拆解一个竞品测试包（APK/IPA）分析资源结构与依赖清单，按团队最佳实践走一遍";
+
+  const SUBTITLES = [
+    { a: 0.2, b: 5.0, html: '不同项目、不同同事本地攒了一堆好工作流——共享之后，<span class="hl">所有人的电脑就像同一块技能硬盘</span>' },
+    { a: 5.3, b: 9.6, html: '同事 B 本机没有拆解 App 的 Skill，也<span class="hl">不知道是谁写过</span>，直接在 Antigravity 里提需求' },
+    { a: 9.6, b: 14.2, html: 'AI 跨项目盲查命中 A 的 <span class="hl-indigo">team 级工作流</span>，并经项目知识底座 <span class="hl-green">跨机只读透传</span> 引用的 Skill' },
+    { a: 14.2, b: 19.0, html: '顺手叠加同事 C 的 <span class="hl">UTF-8 编码避坑卡</span>，源码零上传、全程不问人，一次把包拆得明明白白' },
+    { a: 19.2, b: 26.2, html: '工作台左侧「项目知识」做跨机引用底座，右侧「实战流程」自带 <span class="hl-green">零 LLM 失效锚点巡检</span>' },
+    { a: 26.2, b: 34.0, html: '验证成熟的团队工作流，还能在右侧 <span class="hl-indigo">一键晋升为仓库标准 SKILL.md</span>，永久沉淀进 Git' },
+    { a: 34.2, b: 40.8, html: '形成 <span class="hl">个人探索 → 全队跨机复用 → 仓库正式资产</span> 的正循环，越用越强' },
+  ];
+
+  window.renderAt = function renderAt(t) {
+    $("aurora-a").style.transform = `translate3d(${Math.sin(t * 0.34) * 38}px, ${Math.cos(t * 0.24) * 24}px, 0)`;
+    $("aurora-b").style.transform = `translate3d(${Math.cos(t * 0.3) * 36}px, ${Math.sin(t * 0.26) * 26}px, 0)`;
+
+    let chap = "共享全队的技能硬盘";
+    if (t >= 5.2 && t < 19.2) chap = "01 · 跨人跨项目盲查 + 跨机只读透传";
+    else if (t >= 19.2 && t < 34.2) chap = "02 · 项目知识底座 & 一键晋升仓库 Skill";
+    else if (t >= 34.2 && t < 41.0) chap = "03 · 团队技能资产自循环";
+    else if (t >= 41.0) chap = "一人跑通，全队能用";
+    $("hud-chapter").textContent = chap;
+
+    $("cf-0").style.width = `${invLerp(0, 5.2, t) * 100}%`;
+    $("cf-1").style.width = `${invLerp(5.2, 19.2, t) * 100}%`;
+    $("cf-2").style.width = `${invLerp(19.2, 34.2, t) * 100}%`;
+    $("cf-3").style.width = `${invLerp(34.2, 46.0, t) * 100}%`;
+
+    const activeSub = SUBTITLES.find((s) => t >= s.a && t < s.b);
+    const subEl = $("subtitle");
+    if (activeSub) {
+      const subOp = Math.min(
+        easeOutCubic(invLerp(activeSub.a, activeSub.a + 0.28, t)),
+        easeOutCubic(1 - invLerp(activeSub.b - 0.26, activeSub.b, t))
+      );
+      subEl.innerHTML = activeSub.html;
+      subEl.style.opacity = subOp.toFixed(4);
+      subEl.style.transform = `translate3d(0, ${(1 - subOp) * 10}px, 0)`;
+    } else {
+      subEl.style.opacity = "0";
+    }
+
+    // Smooth camera push-in on Scene 3 right panel (Anchor Health + Promote to Repo Skill)
+    let camScale = 1.0, camX = 0, camY = 0, zoomFactor = 0;
+    if (t >= 25.8 && t < 34.0) {
+      const zIn = easeInOutCubic(invLerp(25.8, 27.0, t));
+      const zOut = easeInOutCubic(invLerp(32.9, 34.0, t));
+      zoomFactor = zIn * (1 - zOut);
+      camScale = lerp(1.0, 1.11, zoomFactor);
+      camX = lerp(0, -148, zoomFactor);
+      camY = lerp(0, -22, zoomFactor);
+    }
+    $("camera").style.transform = `translate3d(${camX.toFixed(2)}px, ${camY.toFixed(2)}px, 0) scale(${camScale.toFixed(4)})`;
+    $("top-hud").style.opacity = (1 - zoomFactor).toFixed(4);
+    $("top-hud").style.transform = `translate3d(0, ${(-zoomFactor * 16).toFixed(1)}px, 0)`;
+
+    // SCENE 1: HOOK
+    const s1 = sceneOpacity(t, 0.0, 5.2, 0.45, 0.5);
+    $("scene-hook").style.opacity = s1.toFixed(4);
+    if (s1 > 0) {
+      setReveal($("hk-kicker"), invLerp(0.15, 0.8, t), 16);
+      setReveal($("hk-title"), invLerp(0.4, 1.2, t), 26);
+      setReveal($("hk-sub"), invLerp(0.85, 1.6, t), 18);
+      setReveal($("hk-old"), invLerp(1.5, 2.2, t), 24);
+      setReveal($("hk-new"), invLerp(1.9, 2.65, t), 24);
+    }
+
+    // SCENE 2: CROSS-PC BLIND RECALL + READ-THROUGH (5.2 - 19.2s)
+    const s2 = sceneOpacity(t, 5.2, 19.2, 0.5, 0.5);
+    $("scene-mesh").style.opacity = s2.toFixed(4);
+    if (s2 > 0) {
+      setReveal($("ms-pc1"), invLerp(5.2, 6.0, t), 20, 0.985);
+      setReveal($("ms-pc2"), invLerp(5.5, 6.3, t), 20, 0.985);
+      setReveal($("ms-right"), invLerp(5.4, 6.2, t), 20, 0.985);
+      setReveal($("ms-hub"), invLerp(5.7, 6.4, t), 10, 0.92);
+
+      setReveal($("ms-u1"), invLerp(6.0, 6.4, t), 12);
+      setTypewriter($("ms-u1-text"), $("ms-u1-cur"), ASK_PROMPT, 6.2, 9.2, t);
+
+      // Step 1: Team playbook blind recall
+      $("mb-1").setAttribute("stroke-dashoffset", lerp(300, 0, easeInOutCubic(invLerp(9.3, 10.6, t))).toFixed(1));
+      $("ms-pb").classList.toggle("lit-cyan", t >= 9.3);
+      $("ms-pc1").classList.toggle("glow-cyan", t >= 9.3);
+      setReveal($("ms-s1"), invLerp(10.2, 11.0, t), 14);
+
+      // Step 2: Owner Read-through of referenced SKILL.md + Guardrail
+      $("mb-2").setAttribute("stroke-dashoffset", lerp(220, 0, easeInOutCubic(invLerp(11.3, 12.6, t))).toFixed(1));
+      $("mb-3").setAttribute("stroke-dashoffset", lerp(260, 0, easeInOutCubic(invLerp(11.7, 13.0, t))).toFixed(1));
+      $("ms-sk").classList.toggle("lit-green", t >= 11.3);
+      $("ms-gr").classList.toggle("lit-cyan", t >= 11.7);
+      $("ms-rl").classList.toggle("lit-green", t >= 12.0);
+      $("ms-pc2").classList.toggle("glow-green", t >= 11.7);
+      setReveal($("ms-s2"), invLerp(12.2, 13.0, t), 14);
+
+      // Final execution output
+      setReveal($("ms-out"), invLerp(13.8, 14.7, t), 16, 0.98);
+    }
+
+    // SCENE 3: WORKBENCH BASE + ANCHOR HEALTH + PROMOTE SKILL (19.2 - 34.2s)
+    const s3 = sceneOpacity(t, 19.2, 34.2, 0.5, 0.5);
+    $("scene-wb").style.opacity = s3.toFixed(4);
+    if (s3 > 0) {
+      setReveal($("wb-docs"), invLerp(19.2, 20.0, t), 20, 0.985);
+      setReveal($("wb-methods"), invLerp(19.5, 20.3, t), 20, 0.985);
+      setReveal($("wb-anchors"), invLerp(21.2, 22.0, t), 14);
+      setReveal($("wb-promote"), invLerp(24.6, 25.5, t), 18, 0.975);
+
+      const written = t >= 29.6;
+      $("wb-promote").classList.toggle("written", written);
+      $("wb-prom-btn").classList.toggle("done", written);
+      $("wb-prom-btn").textContent = written ? "✓ 已写入仓库 Skill" : "写入本地工作区";
+    }
+
+    // SCENE 4: 3-LAYER FLYWHEEL (34.2 - 41.0s)
+    const s4 = sceneOpacity(t, 34.2, 41.0, 0.5, 0.5);
+    $("scene-loop").style.opacity = s4.toFixed(4);
+    if (s4 > 0) {
+      setReveal($("lp-hd"), invLerp(34.3, 35.0, t), 20);
+      setReveal($("lc-1"), invLerp(34.8, 35.6, t), 24, 0.97);
+      setReveal($("lc-2"), invLerp(35.2, 36.0, t), 24, 0.97);
+      setReveal($("lc-3"), invLerp(35.6, 36.4, t), 24, 0.97);
+    }
+
+    // SCENE 5: OUTRO / COVER (41.0 - 46.0s)
+    const s5 = sceneOpacity(t, 41.0, 46.5, 0.55, 0.01);
+    $("scene-outro").style.opacity = s5.toFixed(4);
+    if (s5 > 0) {
+      setReveal($("ot-badge"), invLerp(41.1, 41.8, t), 18);
+      setReveal($("ot-title"), invLerp(41.4, 42.3, t), 26);
+      setReveal($("ot-pill"), invLerp(42.1, 42.9, t), 20, 0.95);
+      setReveal($("ot-foot"), invLerp(42.6, 43.3, t), 14);
+    }
+  };
+
+  window.renderAt(17.5);
+</script>
+</body>
+</html>

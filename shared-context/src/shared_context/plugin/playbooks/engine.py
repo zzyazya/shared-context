@@ -41,6 +41,7 @@ from .llm import PlaybookDistillerLLM
 from .trace_extractor import (
     discover_workspace_transcript_files,
     extract_trace_from_jsonl,
+    filter_verified_skill_paths,
 )
 
 
@@ -337,6 +338,8 @@ class PlaybooksRouteEngine:
         raw: Mapping[str, Any],
         trace: SessionWorkflowTrace,
         existing_ids: set[str],
+        *,
+        workspace_root: Path | None = None,
     ) -> tuple[str, dict[str, Any] | None, str]:
         """Return (action, normalized_payload_or_none, reason)."""
 
@@ -353,7 +356,12 @@ class PlaybooksRouteEngine:
             if str(x).strip()
         ]
         tools_used = [str(x).strip() for x in (raw.get("tools_used") or []) if str(x).strip()]
-        skills_used = [str(x).strip() for x in (raw.get("skills_used") or []) if str(x).strip()]
+        raw_skills = [str(x).strip() for x in (raw.get("skills_used") or []) if str(x).strip()]
+        skills_used = (
+            filter_verified_skill_paths(raw_skills, workspace_root)
+            if workspace_root is not None
+            else raw_skills
+        )
         touched = [str(x).strip() for x in (raw.get("touched_patterns") or []) if str(x).strip()]
         err_sigs = [str(x).strip() for x in (raw.get("error_signatures") or []) if str(x).strip()]
         why_non_generic = str(grounding.get("why_non_generic") or "").strip()
@@ -551,7 +559,7 @@ class PlaybooksRouteEngine:
                     if not isinstance(raw_item, Mapping):
                         continue
                     action, payload, reason = self._validate_distilled_output(
-                        raw_item, anchor_trace, existing_ids
+                        raw_item, anchor_trace, existing_ids, workspace_root=ws_root
                     )
                     if action == "skip" or payload is None:
                         skipped.append({"session": "batch", "reason": reason})
@@ -632,7 +640,7 @@ class PlaybooksRouteEngine:
                         continue
 
                     action, payload, reason = self._validate_distilled_output(
-                        raw, trace, existing_ids
+                        raw, trace, existing_ids, workspace_root=ws_root
                     )
                     if action == "skip" or payload is None:
                         skipped.append({"session": trace.session_key, "reason": reason})
@@ -818,18 +826,23 @@ def check_playbook_local_availability(
             continue
         seen.add(key)
 
-        # Reject absolute paths or traversal segments
-        parts = Path(rel).parts
-        if Path(rel).is_absolute() or ".." in parts or ":" in rel:
+        # Reject absolute paths or traversal segments (allow explicit ~/ user-global refs)
+        is_user_home_ref = rel.startswith("~/")
+        check_rel = rel[2:].lstrip("/") if is_user_home_ref else rel
+        parts = Path(check_rel).parts
+        if not check_rel or Path(check_rel).is_absolute() or ".." in parts or ":" in check_rel:
             missing.append(raw_ref)
             continue
 
         location = ""
-        if ws_dir is not None and (ws_dir / rel).exists():
+        if is_user_home_ref:
+            if (home_dir / check_rel).exists():
+                location = "user_global"
+        elif ws_dir is not None and (ws_dir / check_rel).exists():
             location = "workspace"
-        elif ws_parent is not None and (ws_parent / rel).exists():
+        elif ws_parent is not None and (ws_parent / check_rel).exists():
             location = "sibling_repo"
-        elif (home_dir / rel).exists():
+        elif (home_dir / check_rel).exists():
             location = "user_global"
 
         if location:

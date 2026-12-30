@@ -44,7 +44,7 @@ function BriefView() {
   return (
     <SettingPage
       title="模块接手简报"
-      description={`基于当前项目（${workspaceData?.name || "未选择"}）已授权的核心规则、设计演进、阻塞项与同事方法，一键生成可直接贴给新人或 Agent 的结构化简报。`}
+      description={`基于当前项目（${workspaceData?.name || "未选择"}）已授权的核心规则、设计演进与团队实战流程，一键生成可直接贴给新人、测试或 Agent 的结构化简报。`}
     >
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -92,16 +92,14 @@ function BriefView() {
       {counts && (
         <div className="flex flex-wrap gap-2">
           <Badge tone="accent">规则 {counts.rules || 0}</Badge>
-          <Badge tone="neutral">设计 {counts.designs || 0}</Badge>
-          <Badge tone="danger">阻塞 {counts.blockers || 0}</Badge>
-          <Badge tone="warning">待验证 {counts.verifications || 0}</Badge>
-          <Badge tone="success">共享经验 {counts.methods || 0}</Badge>
+          <Badge tone="neutral">设计演进 {counts.designs || 0}</Badge>
+          <Badge tone="success">实战流程 {counts.methods || 0}</Badge>
         </div>
       )}
 
       {loading ? (
         <Card className="p-6">
-          <Spinner label="正在整合项目规则、设计演进与阻塞工作项…" />
+          <Spinner label="正在整合项目规则、设计演进与团队实战流程…" />
         </Card>
       ) : markdown ? (
         <Card className="p-6">

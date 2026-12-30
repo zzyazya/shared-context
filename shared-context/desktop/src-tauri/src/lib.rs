@@ -18,6 +18,11 @@ fn initial_nav_slot() -> &'static Mutex<Option<Value>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+pub(crate) fn initial_unity_project_slot() -> &'static Mutex<Option<String>> {
+    static SLOT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
 fn parse_nav_args(args: &[String]) -> (Option<String>, Option<String>, Option<String>, bool) {
     let mut module_id: Option<String> = None;
     let mut selected_id: Option<String> = None;
@@ -126,10 +131,27 @@ async fn open_local_path(path: String) -> Result<Value, String> {
 
 #[tauri::command]
 async fn take_initial_navigation() -> Value {
-    if let Ok(mut guard) = initial_nav_slot().lock() {
-        return guard.take().unwrap_or(Value::Null);
+    let mut nav = if let Ok(mut guard) = initial_nav_slot().lock() {
+        guard.take()
+    } else {
+        None
+    };
+    let unity_proj = if let Ok(guard) = initial_unity_project_slot().lock() {
+        guard.clone()
+    } else {
+        None
+    };
+    match (nav.take(), unity_proj) {
+        (Some(Value::Object(mut obj)), Some(up)) if !up.trim().is_empty() => {
+            obj.insert("unityProject".into(), json!(up));
+            Value::Object(obj)
+        }
+        (Some(v), _) => v,
+        (None, Some(up)) if !up.trim().is_empty() => {
+            json!({ "unityProject": up })
+        }
+        _ => Value::Null,
     }
-    Value::Null
 }
 
 #[tauri::command]
@@ -494,6 +516,9 @@ pub fn run() {
             }
             show_main_window(app);
             if let Some(project) = unity_project {
+                if let Ok(mut guard) = initial_unity_project_slot().lock() {
+                    *guard = Some(project.clone());
+                }
                 let _ = app.emit_to("main", "unity-project-hint", json!({ "projectPath": project }));
             }
             if let Some(mod_id) = module_id {
@@ -504,10 +529,15 @@ pub fn run() {
         .setup(|app| {
             let cli_args: Vec<String> = std::env::args().collect();
             let start_hidden = cli_args.iter().any(|a| a == "--start-hidden");
-            let (module_id, selected_id, _unity_project, test_popup) = parse_nav_args(&cli_args);
+            let (module_id, selected_id, unity_project, test_popup) = parse_nav_args(&cli_args);
             if let Some(mod_id) = module_id {
                 if let Ok(mut guard) = initial_nav_slot().lock() {
                     *guard = Some(build_nav_payload(&mod_id, selected_id.as_deref()));
+                }
+            }
+            if let Some(project_path) = unity_project {
+                if let Ok(mut guard) = initial_unity_project_slot().lock() {
+                    *guard = Some(project_path);
                 }
             }
 

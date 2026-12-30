@@ -732,14 +732,22 @@ function MethodsView({ tab }: ModuleViewProps) {
                     <span className="inline-flex items-center gap-1 font-semibold text-sky-400 mr-1">
                       <BookOpen className="w-3.5 h-3.5" /> 优先加载 Skill/规则：
                     </span>
-                    {selected.skills_used.map((s) => (
-                      <span
-                        key={s}
-                        className="px-2 py-0.5 rounded-md font-mono bg-sky-500/10 text-sky-300 border border-sky-500/20 selectable"
-                      >
-                        {s}
-                      </span>
-                    ))}
+                    {selected.skills_used.map((s) => {
+                      const isUserGlobal = s.startsWith("~/");
+                      return (
+                        <span
+                          key={s}
+                          title={isUserGlobal ? "用户全局 Skill（位于个人家目录，不要求存在于仓库）" : "项目仓库 Skill / 规则"}
+                          className={`px-2 py-0.5 rounded-md font-mono border selectable ${
+                            isUserGlobal
+                              ? "bg-violet-500/10 text-violet-300 border-violet-500/25"
+                              : "bg-sky-500/10 text-sky-300 border-sky-500/20"
+                          }`}
+                        >
+                          {s}
+                        </span>
+                      );
+                    })}
                   </div>
                 )}
                 {selected.tools_used && selected.tools_used.length > 0 && (

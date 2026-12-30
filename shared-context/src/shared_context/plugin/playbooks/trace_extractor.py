@@ -198,18 +198,27 @@ def _classify_tool_error_for_pitfall(
         excerpt = scrub_sensitive_text(" ".join(snippet.split()))[:180]
     return "whitelisted", category, sig, excerpt
 
+_GLOBAL_AGENT_DIR_PREFIXES = (
+    ".agents/",
+    ".codex/",
+    ".cursor/",
+    ".claude/",
+    ".gemini/",
+    ".codemaker/",
+)
 _SKILL_OR_RULE_PATH_RE = re.compile(
     r"(?i)(?:^|/)("
     r"AGENTS\.md|CLAUDE\.md|SKILL\.md|"
-    r"\.(?:agents|cursor|codex|codemaker)/[^\s\"'`,;)]+|"
+    r"\.(?:agents|cursor|codex|codemaker|claude|gemini)/[^\s\"'`,;)]+|"
     r"(?:rules|skills|workflows)/[^\s\"'`,;)]+\.(?:mdc|md|txt|yaml|yml|json)"
     r")$"
 )
 _INLINE_SKILL_OR_RULE_RE = re.compile(
-    r"(?i)(?:[A-Za-z]:[/\\][^\s\"'`,;)]*[/\\])?"
+    r"(?i)(?<![A-Za-z0-9_\u4e00-\u9fff/\\.-])"
+    r"(?:(?:[A-Za-z]:[/\\]|~/|/)[^\s\"'`,;)|<>?*]*[/\\])?"
     r"("
-    r"\.(?:agents|cursor|codex|codemaker)[/\\](?:rules|skills|workflows)[/\\][^\s\"'`,;)]+\.(?:mdc|md|txt|yaml|yml|json)|"
-    r"(?:[A-Za-z0-9_.-]+[/\\]){0,4}(?:SKILL\.md|AGENTS\.md|CLAUDE\.md)"
+    r"(?:~[/\\])?\.(?:agents|cursor|codex|codemaker|claude|gemini)[/\\](?:rules|skills|workflows)[/\\][^\s\"'`,;)|<>?*]+\.(?:mdc|md|txt|yaml|yml|json)|"
+    r"(?:[^\s\"'`,;)|<>?*:/\\]+[/\\]){0,6}(?:SKILL\.md|AGENTS\.md|CLAUDE\.md)"
     r")"
 )
 _SYSTEM_USER_PREFIXES = (
@@ -343,10 +352,24 @@ def _compact_name(raw: Any) -> str:
     return "".join(ch for ch in str(raw or "").casefold() if ch.isalnum())
 
 
-def _normalize_repo_rel(raw_path: str, workspace_root: Path | None) -> str:
+def _normalize_repo_rel(
+    raw_path: str,
+    workspace_root: Path | None,
+    *,
+    user_home: Path | None = None,
+) -> str:
     cleaned = str(raw_path or "").strip().strip('"').strip("'").replace("\\", "/")
     if not cleaned:
         return ""
+    if cleaned.startswith("~/"):
+        tail = cleaned[2:].lstrip("/")
+        return f"~/{tail}" if tail else ""
+
+    resolved_home = (
+        Path(user_home).expanduser().resolve()
+        if user_home is not None
+        else Path.home().resolve()
+    )
     if workspace_root is not None:
         root = workspace_root.resolve()
         candidate = Path(cleaned).expanduser()
@@ -357,13 +380,146 @@ def _normalize_repo_rel(raw_path: str, workspace_root: Path | None) -> str:
             return rel.strip("/")
         except (OSError, ValueError):
             pass
+
+    # Preserve ~/ prefix for user-global agent skills/rules outside the repository
+    # so cross-machine anchor health never mistakes them for missing repo files.
+    cand_abs = Path(cleaned).expanduser()
+    if cand_abs.is_absolute():
+        try:
+            home_rel = cand_abs.resolve(strict=False).relative_to(resolved_home).as_posix().strip("/")
+            if home_rel.casefold().startswith(_GLOBAL_AGENT_DIR_PREFIXES):
+                return f"~/{home_rel}"
+        except (OSError, ValueError):
+            pass
+
     # Fall back to tail relative path if it looks like a skill/rule path without leaking root
     match = _SKILL_OR_RULE_PATH_RE.search(cleaned)
     if match:
-        return match.group(1).lstrip("/")
+        tail = match.group(1).lstrip("/")
+        if tail.casefold().startswith(_GLOBAL_AGENT_DIR_PREFIXES):
+            # If the absolute path pointed to a user-global skill on disk, tag it with ~/
+            try:
+                if (resolved_home / Path(*tail.split("/"))).is_file():
+                    if workspace_root is None or not (workspace_root.resolve() / Path(*tail.split("/"))).is_file():
+                        return f"~/{tail}"
+            except OSError:
+                pass
+        return tail
     if not re.match(r"^[A-Za-z]:/|^/", cleaned):
         return cleaned.strip("/")
     return ""
+
+
+def _workspace_is_populated(workspace_root: Path | None) -> bool:
+    """Return True when ``workspace_root`` is a real non-empty project checkout on disk."""
+    if workspace_root is None:
+        return False
+    try:
+        root = workspace_root.resolve()
+        if not root.is_dir():
+            return False
+        return next(root.iterdir(), None) is not None
+    except OSError:
+        return False
+
+
+def filter_verified_skill_paths(
+    paths: Iterable[str],
+    workspace_root: Path | None,
+    *,
+    user_home: Path | None = None,
+) -> list[str]:
+    """Filter out speculative/non-existent skill/rule paths and tag user-global paths with ``~/``.
+
+    Only enforces disk existence when ``workspace_root`` is a real populated directory
+    (synthetic unit tests with empty temp directories remain unaffected).
+    """
+    resolved_home = (
+        Path(user_home).expanduser().resolve()
+        if user_home is not None
+        else Path.home().resolve()
+    )
+    populated = _workspace_is_populated(workspace_root)
+    ws_root = workspace_root.resolve() if workspace_root is not None else None
+    ws_parent = ws_root.parent if ws_root is not None else None
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        norm = str(raw or "").strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm:
+            continue
+
+        if norm.startswith("~/"):
+            tail = norm[2:].lstrip("/")
+            if not tail or ".." in tail.split("/"):
+                continue
+            if populated:
+                try:
+                    home_cand = (resolved_home / Path(*tail.split("/"))).resolve()
+                    if not (home_cand.is_relative_to(resolved_home) and home_cand.is_file()):
+                        continue
+                except OSError:
+                    continue
+            final = f"~/{tail}"
+        else:
+            if ".." in norm.split("/"):
+                continue
+            final = norm
+            if populated and ws_root is not None:
+                parts = norm.split("/")
+                in_ws = False
+                try:
+                    ws_cand = (ws_root / Path(*parts)).resolve()
+                    in_ws = ws_cand.is_relative_to(ws_root) and ws_cand.is_file()
+                except OSError:
+                    in_ws = False
+                if not in_ws and ws_parent is not None:
+                    try:
+                        sib_cand = (ws_parent / Path(*parts)).resolve()
+                        in_ws = sib_cand.is_relative_to(ws_parent) and sib_cand.is_file()
+                    except OSError:
+                        in_ws = False
+                if not in_ws:
+                    try:
+                        for child in ws_root.iterdir():
+                            if not child.is_dir() or child.name.startswith("."):
+                                continue
+                            nested = (child / Path(*parts)).resolve()
+                            if nested.is_relative_to(ws_root) and nested.is_file():
+                                in_ws = True
+                                break
+                    except OSError:
+                        pass
+                if not in_ws:
+                    if norm.casefold().startswith(_GLOBAL_AGENT_DIR_PREFIXES):
+                        try:
+                            home_cand = (resolved_home / Path(*parts)).resolve()
+                            if home_cand.is_relative_to(resolved_home) and home_cand.is_file():
+                                final = f"~/{norm}"
+                            else:
+                                continue
+                        except OSError:
+                            continue
+                    else:
+                        # Non-existent repo-relative probe (e.g. speculative Test-Path code/AGENTS.md)
+                        continue
+            elif norm.casefold().startswith(_GLOBAL_AGENT_DIR_PREFIXES):
+                try:
+                    home_cand = (resolved_home / Path(*norm.split("/"))).resolve()
+                    if home_cand.is_relative_to(resolved_home) and home_cand.is_file():
+                        if ws_root is None or not (ws_root / Path(*norm.split("/"))).is_file():
+                            final = f"~/{norm}"
+                except OSError:
+                    pass
+
+        key = final.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(final)
+    return out
 
 
 def _to_touched_pattern(rel_path: str) -> str:
@@ -390,16 +546,25 @@ def _is_skill_or_rule_path(rel_path: str) -> bool:
     return bool(_SKILL_OR_RULE_PATH_RE.search(str(rel_path or "").replace("\\", "/")))
 
 
-def _extract_inline_skill_paths(text: str, workspace_root: Path | None) -> list[str]:
+def _extract_inline_skill_paths(
+    text: str,
+    workspace_root: Path | None,
+    *,
+    user_home: Path | None = None,
+) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
     for match in _INLINE_SKILL_OR_RULE_RE.finditer(str(text or "")):
+        full = match.group(0).replace("\\", "/")
         raw = match.group(1).replace("\\", "/")
         if raw.startswith("./"):
             raw = raw[2:]
         if "*" in raw or "?" in raw:
             continue
-        norm = _normalize_repo_rel(raw, workspace_root) or raw
+        # Pass the full matched path first so user-home absolute paths get normalized to ~/...
+        norm = _normalize_repo_rel(full, workspace_root, user_home=user_home) or _normalize_repo_rel(
+            raw, workspace_root, user_home=user_home
+        ) or raw
         key = norm.casefold()
         if norm and key not in seen:
             seen.add(key)
@@ -407,13 +572,18 @@ def _extract_inline_skill_paths(text: str, workspace_root: Path | None) -> list[
     return found
 
 
-def _summarize_shell_command(cmd: str, workspace_root: Path | None) -> tuple[str, list[str], bool]:
+def _summarize_shell_command(
+    cmd: str,
+    workspace_root: Path | None,
+    *,
+    user_home: Path | None = None,
+) -> tuple[str, list[str], bool]:
     """Return (sanitized_tool_entry, skills_read_from_cmd, is_verification_cmd)."""
 
     raw = " ".join(str(cmd or "").split()).strip()
     if not raw:
         return "", [], False
-    skills_from_cmd = _extract_inline_skill_paths(raw, workspace_root)
+    skills_from_cmd = _extract_inline_skill_paths(raw, workspace_root, user_home=user_home)
     # Strip workspace absolute path prefix into relative form
     if workspace_root is not None:
         ws_posix = workspace_root.resolve().as_posix()
@@ -474,6 +644,8 @@ def _extract_mcp_or_tool_label(
     raw_tool_name: str,
     tool_input: Any,
     workspace_root: Path | None,
+    *,
+    user_home: Path | None = None,
 ) -> tuple[str, list[str], list[str], bool]:
     """Return (tool_label, skill_reads, touched_paths, is_verification)."""
 
@@ -497,11 +669,11 @@ def _extract_mcp_or_tool_label(
         for k in ("path", "Path", "file_path", "filePath", "target_file"):
             v = parsed_input.get(k)
             if isinstance(v, str):
-                rel = _normalize_repo_rel(v, workspace_root)
+                rel = _normalize_repo_rel(v, workspace_root, user_home=user_home)
                 if rel and _is_skill_or_rule_path(rel):
                     skills_read.append(rel)
                 else:
-                    skills_read.extend(_extract_inline_skill_paths(v, workspace_root))
+                    skills_read.extend(_extract_inline_skill_paths(v, workspace_root, user_home=user_home))
         return "", skills_read, [], False
 
     # 2. File write/patch tools -> capture touched directory/suffix patterns
@@ -513,14 +685,14 @@ def _extract_mcp_or_tool_label(
                 else str(parsed_input.get("patch") or parsed_input.get("input") or "")
             )
             for path_str in _PATCH_FILE_RE.findall(patch_text):
-                rel = _normalize_repo_rel(path_str, workspace_root)
+                rel = _normalize_repo_rel(path_str, workspace_root, user_home=user_home)
                 if rel:
                     touched_paths.append(rel)
         else:
             for k in ("path", "Path", "file_path", "filePath", "TargetFile", "destination"):
                 v = parsed_input.get(k)
                 if isinstance(v, str):
-                    rel = _normalize_repo_rel(v, workspace_root)
+                    rel = _normalize_repo_rel(v, workspace_root, user_home=user_home)
                     if rel:
                         touched_paths.append(rel)
         return "", [], touched_paths, False
@@ -533,7 +705,7 @@ def _extract_mcp_or_tool_label(
             or parsed_input.get("cmd")
             or (tool_input if isinstance(tool_input, str) else "")
         )
-        label, cmd_skills, is_verify = _summarize_shell_command(cmd, workspace_root)
+        label, cmd_skills, is_verify = _summarize_shell_command(cmd, workspace_root, user_home=user_home)
         return label, cmd_skills, [], is_verify
 
     # 4. MCP / Unity / Gateway / Domain tools -> HIGH VALUE WORKFLOW ANCHOR!
@@ -631,6 +803,7 @@ def _parse_jsonl_with_funnel(
     workspace_id: str,
     project_id: str,
     workspace_root: Path | None = None,
+    user_home: Path | None = None,
     max_lines: int = 4000,
 ) -> tuple[SessionWorkflowTrace | None, dict[str, Any]]:
     """Parse one JSONL transcript and return ``(trace_or_none, pitfall_funnel_stats)``."""
@@ -827,7 +1000,7 @@ def _parse_jsonl_with_funnel(
                         or node.get("args")
                     )
                     label, s_reads, t_paths, is_verify = _extract_mcp_or_tool_label(
-                        tname, tinput, workspace_root
+                        tname, tinput, workspace_root, user_home=user_home
                     )
                     if label:
                         _add_unique(tools_invoked, label, limit=32)
@@ -903,6 +1076,12 @@ def _parse_jsonl_with_funnel(
         goal_parts.append(user_turns[-1])
     user_goal = " | ".join(goal_parts)[:1200]
 
+    verified_skills = filter_verified_skill_paths(
+        skills_read,
+        workspace_root,
+        user_home=user_home,
+    )[:24]
+
     trace = SessionWorkflowTrace(
         session_key=sha256_text(f"{agent_name}:{path.name}:{user_goal[:120]}")[-16:],
         workspace_id=workspace_id,
@@ -910,7 +1089,7 @@ def _parse_jsonl_with_funnel(
         agent_name=canonical_agent_name(agent_name),
         occurred_at=latest_ts or now_iso(),
         user_goal=user_goal,
-        skills_and_rules_read=skills_read,
+        skills_and_rules_read=verified_skills,
         tools_invoked=tools_invoked,
         touched_patterns=touched_patterns,
         human_corrections=human_corrections,
@@ -932,6 +1111,7 @@ def extract_trace_from_jsonl(
     workspace_id: str,
     project_id: str,
     workspace_root: Path | None = None,
+    user_home: Path | None = None,
     max_lines: int = 4000,
 ) -> SessionWorkflowTrace | None:
     """Parse one JSONL transcript (Codex / Claude / Cursor / Antigravity) into a privacy-safe Workflow Trace."""
@@ -941,6 +1121,7 @@ def extract_trace_from_jsonl(
         workspace_id=workspace_id,
         project_id=project_id,
         workspace_root=workspace_root,
+        user_home=user_home,
         max_lines=max_lines,
     )
     return trace
@@ -1050,6 +1231,7 @@ def extract_trace_from_inbox_events(
 
     if not user_turns and not tools_invoked:
         return None
+    verified_skills = filter_verified_skill_paths(skills_read, workspace_root)[:24]
     user_goal = " | ".join(user_turns[:2] + (user_turns[-1:] if len(user_turns) > 2 else []))[:1200]
     return SessionWorkflowTrace(
         session_key=session_key or sha256_text(f"{agent_name}:{user_goal[:120]}")[-16:],
@@ -1058,7 +1240,7 @@ def extract_trace_from_inbox_events(
         agent_name=canonical_agent_name(agent_name),
         occurred_at=latest_ts or now_iso(),
         user_goal=user_goal,
-        skills_and_rules_read=skills_read,
+        skills_and_rules_read=verified_skills,
         tools_invoked=tools_invoked,
         touched_patterns=touched_patterns,
         human_corrections=human_corrections,

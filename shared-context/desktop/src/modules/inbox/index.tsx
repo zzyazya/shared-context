@@ -117,6 +117,9 @@ function InboxView({ tab }: ModuleViewProps) {
       const res = await api.teamHandoffDetail(handoffId);
       if (res.status === "ok") {
         setDetail(res);
+        setAutoReply(
+          res.collaboration_mode === "quick_query" || res.collaboration_mode === "collaborate",
+        );
         // Auto-load Change Bundle preview when attached!
         if (res.change_bundle || res.materials.some((m) => m.kind === "bundle")) {
           setLoadingBundle(true);

@@ -165,11 +165,19 @@ export async function pruneLocalReleases(): Promise<{
   return invoke("prune_local_releases");
 }
 
-export async function takeInitialNavigation(): Promise<{ moduleId?: string; params?: Record<string, string> } | null> {
+export async function takeInitialNavigation(): Promise<{
+  moduleId?: string;
+  params?: Record<string, string>;
+  unityProject?: string;
+} | null> {
   if (!isTauriRuntime()) return null;
   try {
-    const res = await invoke<{ moduleId?: string; params?: Record<string, string> } | null>("take_initial_navigation");
-    return res && res.moduleId ? res : null;
+    const res = await invoke<{
+      moduleId?: string;
+      params?: Record<string, string>;
+      unityProject?: string;
+    } | null>("take_initial_navigation");
+    return res && (res.moduleId || res.unityProject) ? res : null;
   } catch {
     return null;
   }

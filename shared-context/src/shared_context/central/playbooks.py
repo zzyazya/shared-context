@@ -141,6 +141,13 @@ class CentralPlaybooksService:
             )
         out: dict[str, list[str]] = {}
         for (pb_id, anchor), reports in grouped.items():
+            if anchor.startswith("~/"):
+                continue
+            # missing == 2 marks an anchor proven to live under a user's home directory
+            # (e.g. ~/.agents/skills/popo-doc/*), NOT a repository path — never flag stale
+            # just because another teammate or maintainer doesn't have that personal skill.
+            if any(miss == 2 for _u, _m, miss in reports):
+                continue
             missing_reporters = {u for u, _m, miss in reports if miss == 1}
             present_reporters = {u for u, _m, miss in reports if miss == 0}
             maintainer_missing = any(m == 1 and miss == 1 for _u, m, miss in reports)
@@ -202,7 +209,7 @@ class CentralPlaybooksService:
             ref_name = str(item.get("ref_name") or "origin/HEAD").strip()[:64]
             for anchor in list(item.get("missing_anchors") or [])[:24]:
                 clean_a = str(anchor or "").strip().replace("\\", "/")[:200]
-                if clean_a:
+                if clean_a and not clean_a.startswith("~/"):
                     rows_to_write.append((pb_id, clean_a, principal.user_id, is_maint, 1, ref_name, now))
                     accepted += 1
                     touched_ids.add(pb_id)
@@ -210,6 +217,12 @@ class CentralPlaybooksService:
                 clean_a = str(anchor or "").strip().replace("\\", "/")[:200]
                 if clean_a:
                     rows_to_write.append((pb_id, clean_a, principal.user_id, is_maint, 0, ref_name, now))
+                    accepted += 1
+                    touched_ids.add(pb_id)
+            for anchor in list(item.get("global_anchors") or [])[:24]:
+                clean_a = str(anchor or "").strip().replace("\\", "/")[:200]
+                if clean_a:
+                    rows_to_write.append((pb_id, clean_a, principal.user_id, is_maint, 2, ref_name, now))
                     accepted += 1
                     touched_ids.add(pb_id)
 

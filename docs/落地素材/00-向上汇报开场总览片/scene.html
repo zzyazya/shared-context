@@ -1,0 +1,840 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, initial-scale=1.0" />
+<title>EP00 — 一旦共享，所有人的电脑就像一台电脑（60s 向上汇报开场总览片）</title>
+<style>
+  :root {
+    --bg: #060911;
+    --surface: rgba(15, 21, 36, 0.94);
+    --border: rgba(148, 163, 184, 0.18);
+    --text: #f8fafc;
+    --text-2: #cbd5e1;
+    --muted: #8b9bb4;
+    --indigo: #818cf8;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px; height: 1080px; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: var(--font-sans); -webkit-font-smoothing: antialiased;
+  }
+
+  #stage {
+    position: relative; width: 1920px; height: 1080px; overflow: hidden;
+    background: radial-gradient(ellipse 94% 72% at 50% 0%, #171d3d 0%, #060911 70%);
+  }
+
+  .bg-grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(148,163,184,0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148,163,184,0.045) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 88% 82% at 50% 45%, black 35%, transparent 100%);
+  }
+
+  .aurora {
+    position: absolute; border-radius: 999px; filter: blur(130px);
+    pointer-events: none; will-change: transform, opacity;
+  }
+  #aurora-a {
+    width: 880px; height: 540px; left: -140px; top: -150px;
+    background: radial-gradient(circle, rgba(99,102,241,0.32), rgba(56,189,248,0.16) 60%, transparent);
+  }
+  #aurora-b {
+    width: 860px; height: 540px; right: -120px; bottom: -140px;
+    background: radial-gradient(circle, rgba(52,211,153,0.26), rgba(251,191,36,0.14) 60%, transparent);
+  }
+  #aurora-c {
+    width: 760px; height: 480px; left: 580px; top: 260px;
+    background: radial-gradient(circle, rgba(251,113,133,0.18), rgba(129,140,248,0.14) 60%, transparent);
+    opacity: 0.5;
+  }
+
+  .svg-ic { width: 18px; height: 18px; display: inline-block; vertical-align: -3px; flex-shrink: 0; }
+  .svg-ic-lg { width: 24px; height: 24px; flex-shrink: 0; }
+
+  .scene { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+
+  /* Top HUD */
+  .top-hud {
+    position: absolute; top: 26px; left: 50px; right: 50px;
+    display: flex; align-items: center; justify-content: space-between; z-index: 40;
+  }
+  .brand-pill {
+    display: inline-flex; align-items: center; gap: 12px;
+    padding: 9px 20px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.84); border: 1px solid rgba(148, 163, 184, 0.22);
+    backdrop-filter: blur(12px); font-size: 16px; font-weight: 700;
+    letter-spacing: 0.05em; color: var(--text-2);
+  }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: linear-gradient(135deg, #38bdf8, #34d399);
+    box-shadow: 0 0 14px rgba(56,189,248,0.9);
+  }
+  .ep-tag {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 9px 20px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.84); border: 1px solid rgba(148, 163, 184, 0.22);
+    font-size: 16px; color: var(--muted); font-family: var(--font-mono);
+  }
+  .ep-tag strong { color: #7dd3fc; font-weight: 700; }
+
+  /* ==================== SCENE 1: VISION HOOK ==================== */
+  #scene-vision {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 0 92px; text-align: center;
+  }
+  .kicker {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 10px 24px; border-radius: 999px;
+    background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.44);
+    color: #7dd3fc; font-size: 20px; font-weight: 700; letter-spacing: 0.05em; margin-bottom: 26px;
+  }
+  .hero-title {
+    font-size: 74px; font-weight: 800; line-height: 1.18; letter-spacing: -0.02em;
+    color: #fff; margin-bottom: 20px;
+  }
+  .hero-title .grad {
+    background: linear-gradient(135deg, #38bdf8 0%, #818cf8 42%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hero-sub {
+    font-size: 26px; color: var(--text-2); line-height: 1.5; max-width: 1460px; margin-bottom: 46px;
+  }
+  .vision-grid {
+    display: grid; grid-template-columns: 1fr 84px 1.12fr; align-items: stretch; width: 1580px;
+  }
+  .v-card {
+    text-align: left; padding: 30px 34px; border-radius: 22px;
+    background: var(--surface); border: 1px solid var(--border);
+    box-shadow: 0 26px 70px rgba(0,0,0,0.52); display: flex; flex-direction: column; gap: 14px;
+  }
+  .v-card.old { border-color: rgba(251,113,133,0.36); background: linear-gradient(145deg, rgba(44,18,28,0.84), rgba(14,20,34,0.94)); }
+  .v-card.new { border-color: rgba(52,211,153,0.48); background: linear-gradient(145deg, rgba(14,38,44,0.9), rgba(18,24,52,0.94)); box-shadow: 0 26px 74px rgba(52,211,153,0.16); }
+  .v-label { font-size: 18px; font-weight: 800; display: flex; align-items: center; gap: 9px; }
+  .v-card.old .v-label { color: #fda4af; }
+  .v-card.new .v-label { color: #6ee7b7; }
+  .v-list { list-style: none; display: flex; flex-direction: column; gap: 11px; font-size: 21px; color: #e2e8f0; line-height: 1.48; }
+  .v-list li { display: flex; align-items: flex-start; gap: 10px; }
+  .v-arrow {
+    display: flex; align-items: center; justify-content: center;
+  }
+  .arrow-orb {
+    width: 56px; height: 56px; border-radius: 50%;
+    background: linear-gradient(135deg, #38bdf8, #34d399);
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 0 32px rgba(56,189,248,0.55);
+  }
+
+  /* ==================== SCENE 2: DATA -> EVOLUTION LADDER ==================== */
+  #scene-arch {
+    padding: 98px 64px 112px;
+    display: flex; flex-direction: column; justify-content: center; gap: 22px;
+  }
+  .sec-hd { text-align: center; }
+  .sec-hd h2 { font-size: 46px; font-weight: 800; color: #fff; margin-bottom: 8px; }
+  .sec-hd p { font-size: 22px; color: var(--text-2); }
+
+  .layer-label {
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--font-mono); font-size: 14px; font-weight: 800; letter-spacing: 0.06em;
+    color: #94a3b8; padding: 0 6px;
+  }
+  .row-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; }
+  .data-card {
+    padding: 20px 22px; border-radius: 18px;
+    background: rgba(13, 19, 34, 0.92); border: 1px solid rgba(56,189,248,0.3);
+    display: flex; flex-direction: column; gap: 9px;
+    box-shadow: 0 18px 44px rgba(0,0,0,0.42);
+  }
+  .data-card .num { font-family: var(--font-mono); font-size: 13px; font-weight: 800; color: #7dd3fc; }
+  .data-card h3 { font-size: 21px; font-weight: 800; color: #fff; }
+  .data-card p { font-size: 15.5px; color: var(--text-2); line-height: 1.5; }
+  .data-card .pill {
+    margin-top: auto; padding: 6px 10px; border-radius: 8px;
+    background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.28);
+    font-family: var(--font-mono); font-size: 12.2px; color: #bae6fd;
+  }
+
+  .bridge-row {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; height: 34px; align-items: center;
+  }
+  .bridge-arrow {
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    font-family: var(--font-mono); font-size: 12.5px; color: #6ee7b7; font-weight: 700;
+  }
+
+  .cap-card {
+    padding: 22px 22px; border-radius: 18px;
+    background: linear-gradient(155deg, rgba(18, 28, 50, 0.96), rgba(12, 18, 32, 0.96));
+    border: 1px solid rgba(148,163,184,0.24);
+    display: flex; flex-direction: column; gap: 10px;
+    box-shadow: 0 22px 54px rgba(0,0,0,0.5);
+  }
+  .cap-card.t1 { border-top: 4px solid #fbbf24; }
+  .cap-card.t2 { border-top: 4px solid #fb7185; }
+  .cap-card.t3 { border-top: 4px solid #818cf8; }
+  .cap-card.t4 { border-top: 4px solid #34d399; }
+  .cap-tag { font-family: var(--font-mono); font-size: 13px; font-weight: 800; }
+  .cap-card h3 { font-size: 22px; font-weight: 800; color: #fff; }
+  .cap-card p { font-size: 15.8px; color: var(--text-2); line-height: 1.52; }
+  .cap-ep {
+    margin-top: auto; display: flex; justify-content: space-between; align-items: center;
+    padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.08);
+    font-family: var(--font-mono); font-size: 12.5px; color: #94a3b8;
+  }
+
+  /* ==================== SCENE 3: FLAGSHIP TRIO (REAL 1080P SCREENSHOTS!) ==================== */
+  #scene-trio {
+    padding: 96px 56px 116px;
+    display: flex; flex-direction: column; justify-content: center; gap: 26px;
+  }
+  .trio-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 26px; align-items: stretch;
+  }
+  .shot-card {
+    border-radius: 20px; overflow: hidden;
+    background: rgba(13, 18, 32, 0.96); border: 1.5px solid rgba(148,163,184,0.22);
+    box-shadow: 0 28px 72px rgba(0,0,0,0.58);
+    display: flex; flex-direction: column;
+    transition: border-color 0.2s;
+  }
+  .shot-card.c-ind { border-color: rgba(129,140,248,0.56); box-shadow: 0 28px 72px rgba(0,0,0,0.58), 0 0 34px rgba(99,102,241,0.2); }
+  .shot-card.c-cyan { border-color: rgba(56,189,248,0.56); box-shadow: 0 28px 72px rgba(0,0,0,0.58), 0 0 34px rgba(56,189,248,0.2); }
+  .shot-card.c-green { border-color: rgba(52,211,153,0.56); box-shadow: 0 28px 72px rgba(0,0,0,0.58), 0 0 34px rgba(52,211,153,0.2); }
+  .shot-frame {
+    position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden;
+    background: #060911; border-bottom: 1px solid rgba(255,255,255,0.1);
+  }
+  .shot-frame img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+    transform: scale(1.12); transform-origin: 50% 46%;
+  }
+  .shot-badge {
+    position: absolute; top: 12px; left: 12px;
+    padding: 5px 12px; border-radius: 8px;
+    background: rgba(7,10,18,0.88); border: 1px solid rgba(255,255,255,0.2);
+    backdrop-filter: blur(8px);
+    font-family: var(--font-mono); font-size: 13px; font-weight: 800; color: #fff;
+  }
+  .shot-body {
+    padding: 20px 22px 22px; display: flex; flex-direction: column; gap: 10px; flex: 1;
+  }
+  .shot-body h3 { font-size: 24px; font-weight: 800; color: #fff; }
+  .shot-body p { font-size: 17px; color: var(--text-2); line-height: 1.54; }
+  .shot-metric {
+    margin-top: auto; padding: 9px 12px; border-radius: 10px;
+    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.09);
+    font-family: var(--font-mono); font-size: 13px; color: #6ee7b7; font-weight: 700;
+  }
+
+  /* ==================== SCENE 4: DAILY QUARTET (2x2 REAL SCREENSHOTS!) ==================== */
+  #scene-quartet {
+    padding: 92px 60px 112px;
+    display: flex; flex-direction: column; justify-content: center; gap: 20px;
+  }
+  .q-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 22px;
+  }
+  .q-card {
+    display: grid; grid-template-columns: 380px 1fr; gap: 20px; align-items: center;
+    padding: 16px 22px 16px 16px; border-radius: 18px;
+    background: rgba(14, 20, 35, 0.94); border: 1px solid rgba(148,163,184,0.22);
+    box-shadow: 0 22px 54px rgba(0,0,0,0.48);
+  }
+  .q-thumb {
+    position: relative; width: 380px; aspect-ratio: 16 / 9; border-radius: 12px; overflow: hidden;
+    border: 1px solid rgba(255,255,255,0.14); background: #060911;
+  }
+  .q-thumb img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+    transform: scale(1.12); transform-origin: 50% 46%;
+  }
+  code.inline-code {
+    font-family: var(--font-mono); font-size: 0.9em; color: #7dd3fc;
+    background: rgba(9, 14, 26, 0.85); padding: 1px 6px; border-radius: 5px;
+    border: 1px solid rgba(56,189,248,0.22);
+  }
+  .q-ep {
+    position: absolute; top: 8px; left: 8px; padding: 3px 9px; border-radius: 6px;
+    background: rgba(6,9,17,0.88); border: 1px solid rgba(255,255,255,0.22);
+    font-family: var(--font-mono); font-size: 12px; font-weight: 800; color: #fde68a;
+  }
+  .q-info { display: flex; flex-direction: column; gap: 9px; }
+  .q-info h3 { font-size: 23px; font-weight: 800; color: #fff; }
+  .q-info p { font-size: 16.5px; color: var(--text-2); line-height: 1.5; }
+  .q-tag {
+    display: inline-flex; align-self: flex-start; padding: 5px 11px; border-radius: 8px;
+    background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.34);
+    font-family: var(--font-mono); font-size: 12.8px; color: #6ee7b7; font-weight: 700;
+  }
+
+  /* ==================== SCENE 5: GUARDRAILS & METRICS ==================== */
+  #scene-guard {
+    padding: 108px 72px 122px;
+    display: flex; flex-direction: column; justify-content: center; gap: 30px;
+  }
+  .g-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 22px; }
+  .g-card {
+    padding: 30px 26px; border-radius: 22px; background: var(--surface);
+    border: 1px solid var(--border); box-shadow: 0 26px 66px rgba(0,0,0,0.52);
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .g-card.g1 { border-top: 4px solid #38bdf8; }
+  .g-card.g2 { border-top: 4px solid #34d399; }
+  .g-card.g3 { border-top: 4px solid #fbbf24; }
+  .g-card.g4 { border-top: 4px solid #818cf8; }
+  .g-num { font-family: var(--font-mono); font-size: 40px; font-weight: 800; line-height: 1.1; }
+  .g-card.g1 .g-num { color: #7dd3fc; }
+  .g-card.g2 .g-num { color: #6ee7b7; }
+  .g-card.g3 .g-num { color: #fde68a; }
+  .g-card.g4 .g-num { color: #c7d2fe; }
+  .g-card h3 { font-size: 22px; font-weight: 800; color: #fff; }
+  .g-card p { font-size: 17px; color: var(--text-2); line-height: 1.56; }
+  .g-foot {
+    margin-top: auto; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08);
+    font-family: var(--font-mono); font-size: 13px; color: #94a3b8;
+  }
+
+  /* ==================== SCENE 6: ICEBERG & FINALE COVER ==================== */
+  #scene-outro {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 0 110px;
+  }
+  .outro-badge {
+    padding: 11px 26px; border-radius: 999px;
+    background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.46);
+    color: #7dd3fc; font-size: 20px; font-weight: 700; letter-spacing: 0.06em; margin-bottom: 28px;
+  }
+  .outro-title { font-size: 66px; font-weight: 800; line-height: 1.24; color: #fff; margin-bottom: 30px; }
+  .outro-title .grad {
+    background: linear-gradient(135deg, #38bdf8 0%, #818cf8 45%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .outro-sub { font-size: 26px; color: var(--text-2); max-width: 1380px; line-height: 1.5; margin-bottom: 34px; }
+  .flow-pill {
+    display: inline-flex; align-items: center; gap: 18px;
+    padding: 18px 36px; border-radius: 999px;
+    background: rgba(15, 22, 38, 0.94); border: 1.5px solid rgba(148,163,184,0.3);
+    box-shadow: 0 24px 64px rgba(0,0,0,0.55); font-size: 22px; font-weight: 700; margin-bottom: 34px;
+  }
+  .outro-foot { font-size: 20px; color: var(--muted); font-family: var(--font-mono); }
+
+  /* ==================== SUBTITLE & PROGRESS ==================== */
+  .subtitle-wrap {
+    position: absolute; left: 0; right: 0; bottom: 44px;
+    display: flex; justify-content: center; z-index: 50; pointer-events: none;
+  }
+  #subtitle {
+    padding: 12px 30px; border-radius: 999px;
+    background: rgba(6, 9, 17, 0.9); border: 1px solid rgba(148,163,184,0.24);
+    backdrop-filter: blur(14px); box-shadow: 0 12px 36px rgba(0,0,0,0.62);
+    font-size: 23px; font-weight: 600; color: #f8fafc; max-width: 1660px; text-align: center;
+  }
+  #subtitle .hl-c { color: #7dd3fc; font-weight: 700; }
+  #subtitle .hl-g { color: #6ee7b7; font-weight: 700; }
+  #subtitle .hl-y { color: #fde68a; font-weight: 700; }
+  #subtitle .hl-i { color: #a5b4fc; font-weight: 700; }
+
+  .chapter-bar {
+    position: absolute; left: 50px; right: 50px; bottom: 15px;
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; z-index: 50;
+  }
+  .chap-seg { height: 4px; border-radius: 4px; background: rgba(148,163,184,0.16); overflow: hidden; }
+  .chap-fill { height: 100%; width: 0%; border-radius: 4px; background: linear-gradient(90deg, #38bdf8, #818cf8, #34d399, #fbbf24); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg-grid"></div>
+  <div class="aurora" id="aurora-a"></div>
+  <div class="aurora" id="aurora-b"></div>
+  <div class="aurora" id="aurora-c"></div>
+
+  <div class="top-hud" id="top-hud">
+    <div class="brand-pill">
+      <span class="brand-dot"></span>
+      <span>SHARED-CONTEXT · 团队级 AI 协作总线</span>
+    </div>
+    <div class="ep-tag">
+      <span>OVERVIEW</span>
+      <span>·</span>
+      <strong id="hud-chapter">60 秒产品全景总览</strong>
+    </div>
+  </div>
+
+  <!-- ==================== SCENE 1: VISION HOOK (0.0 - 8.5s) ==================== -->
+  <section class="scene" id="scene-vision">
+    <div class="kicker" id="v-kicker">
+      <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#7dd3fc" stroke-width="2.2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
+      <span>打破误解：Shared-Context 绝不是“又一个静态知识库”</span>
+    </div>
+    <h1 class="hero-title" id="v-title">
+      一旦共享，<span class="grad">所有人的电脑就像一台电脑</span>
+    </h1>
+    <p class="hero-sub" id="v-sub">
+      当团队把规则、演进、工作流与受控 AI 协作权连成一张网，研发从“单机 AI 各自盲人摸象”跃迁为“全队 AI 协同作战”
+    </p>
+    <div class="vision-grid">
+      <div class="v-card old" id="v-old">
+        <div class="v-label">
+          <svg class="svg-ic-lg" viewBox="0 0 24 24" fill="none" stroke="#fb7185" stroke-width="2.2"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/><line x1="9" y1="8" x2="15" y2="12"/><line x1="15" y1="8" x2="9" y2="12"/></svg>
+          <span>单机 AI 孤岛（现状痛点）</span>
+        </div>
+        <ul class="v-list">
+          <li><span style="color:#fb7185;">✕</span><span>文档总过期，测试猜改动，新人一接手就踩老坑误回退</span></li>
+          <li><span style="color:#fb7185;">✕</span><span>不知道谁也在改同一张 Excel / Lua，Commit 时才爆雷</span></li>
+          <li><span style="color:#fb7185;">✕</span><span>大佬的评审规范与本地神级工作流锁在个人电脑里</span></li>
+          <li><span style="color:#fb7185;">✕</span><span>跨端联调、查报错全靠人肉发截图、走过去远程桌面</span></li>
+        </ul>
+      </div>
+
+      <div class="v-arrow" id="v-arrow">
+        <div class="arrow-orb">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#060911" stroke-width="2.8"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        </div>
+      </div>
+
+      <div class="v-card new" id="v-new">
+        <div class="v-label">
+          <svg class="svg-ic-lg" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          <span>Shared-Context 团队 AI 协作总线</span>
+        </div>
+        <ul class="v-list">
+          <li><span style="color:#34d399;">✓</span><span><strong>零源码上传</strong>，仅抽取高密度语义、清单与易失路径状态</span></li>
+          <li><span style="color:#34d399;">✓</span><span>沉淀<strong>活的设计演进</strong>与<strong>全队共享技能硬盘</strong>，越用越聪明</span></li>
+          <li><span style="color:#34d399;">✓</span><span>经显式授权，跨机器<strong>直接调度同事本地 AI 查验、预测与排障</strong></span></li>
+          <li><span style="color:#34d399;">✓</span><span>兼容 Codex / Antigravity / Claude Code / Cursor / Unity</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SCENE 2: 4 DATA -> 4 EVOLUTION TIERS (8.5 - 21.0s) ==================== -->
+  <section class="scene" id="scene-arch">
+    <div class="sec-hd" id="ar-hd">
+      <h2>产品演化逻辑：抽了什么数据，如何层层长出 <span style="color:#6ee7b7">4 阶能力</span>？</h2>
+      <p>底层只采“最小必要信号”（绝不传源码与闲聊），上层却能自然生长出从记忆到跨机操作权的完整飞轮</p>
+    </div>
+
+    <div class="layer-label" id="ar-l1">
+      <span>DATA EXTRACTION · 端侧抽取的 4 类高密度信号（源码与完整对话全留本机）</span>
+      <span style="color:#7dd3fc;">Stage 0 零模型预筛 · 过滤 80%+ 闲聊与 95%+ 报错噪声</span>
+    </div>
+    <div class="row-4">
+      <div class="data-card" id="d-1">
+        <div class="num">DATA 01 · 行为轨迹</div>
+        <h3>会话工作流与避坑指纹</h3>
+        <p>离线提取读过的 Skill、调过的脚本工具、人工纠偏与已闭环工具链报错。</p>
+        <div class="pill">5 重防爆漏斗 · 强锚点门禁</div>
+      </div>
+      <div class="data-card" id="d-2">
+        <div class="num">DATA 02 · 演进真相</div>
+        <h3>设计变更脉络</h3>
+        <p>按主题沉淀「原方案 → 新方案｜原因」，磁盘可读 <code class="inline-code">.md</code> 即唯一真相源。</p>
+        <div class="pill">MD-First · 有用/过时投票</div>
+      </div>
+      <div class="data-card" id="d-3">
+        <div class="num">DATA 03 · 资产索引</div>
+        <h3>规则与本地技能清单</h3>
+        <p>自动索引项目规范与 <code class="inline-code">.agents/skills</code>，中央仅存 Manifest 与摘要。</p>
+        <div class="pill">Owner Read-through 30s 验签</div>
+      </div>
+      <div class="data-card" id="d-4">
+        <div class="num">DATA 04 · 实时软状态</div>
+        <h3>未提交 WIP 与变更包</h3>
+        <p>仅上报相对路径/热度与短时内存补丁，提完即消、72h 自动硬删。</p>
+        <div class="pill">100 人团队恒定 1–2 MB</div>
+      </div>
+    </div>
+
+    <div class="bridge-row" id="ar-bridge">
+      <div class="bridge-arrow">▼ 沉淀复用 ▼</div>
+      <div class="bridge-arrow">▼ 提前感知 ▼</div>
+      <div class="bridge-arrow">▼ 经验附体 ▼</div>
+      <div class="bridge-arrow">▼ 跨机协作 ▼</div>
+    </div>
+
+    <div class="layer-label" id="ar-l2">
+      <span>CAPABILITY EVOLUTION · 基于上述数据层层演化出的 4 阶产品能力</span>
+      <span style="color:#6ee7b7;">从“共享知识”跃迁到“共享全队 AI 算力与本地环境”</span>
+    </div>
+    <div class="row-4">
+      <div class="cap-card t1" id="c-1">
+        <div class="cap-tag" style="color:#fde68a;">TIER 1 · 活记忆与技能硬盘</div>
+        <h3>测试省心 · 新人零坑开工</h3>
+        <p>QA 30 秒锁落地改动；新人一键模块简报拦截误回退；跨项目盲搜并一键安装同事技能。</p>
+        <div class="cap-ep"><span>对应场景</span><strong style="color:#fde68a;">EP05 · EP06</strong></div>
+      </div>
+      <div class="cap-card t2" id="c-2">
+        <div class="cap-tag" style="color:#fda4af;">TIER 2 · Commit 前冲突免疫</div>
+        <h3>撞车雷达与 Excel 秒审</h3>
+        <p>未提交即预警撞车；S1 零模型 62ms 单元格对比 + 2h 免打扰；复杂代码跨机 AI 协商拆口。</p>
+        <div class="cap-ep"><span>对应场景</span><strong style="color:#fda4af;">EP07</strong></div>
+      </div>
+      <div class="cap-card t3" id="c-3">
+        <div class="cap-tag" style="color:#c7d2fe;">TIER 3 · 专家分身附体</div>
+        <h3>我就是同事 A</h3>
+        <p>一键加载主程/主策的蒸馏方法论与自审红线，策划能审出规范代码，程序能写出一流 PRD。</p>
+        <div class="cap-ep"><span>对应场景</span><strong style="color:#c7d2fe;">EP01</strong></div>
+      </div>
+      <div class="cap-card t4" id="c-4">
+        <div class="cap-tag" style="color:#6ee7b7;">TIER 4 · 跨机 AI 操作权</div>
+        <h3>AI 替人并行跑通全流程</h3>
+        <p>零提交变更包接力、隔空跟同事 AI 聊着修 Bug、1→3 一键并发预测策划/客户端/QA 真实环境。</p>
+        <div class="cap-ep"><span>对应场景</span><strong style="color:#6ee7b7;">EP02 · EP03 · EP04</strong></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SCENE 3: FLAGSHIP TRIO (21.0 - 33.0s) ==================== -->
+  <section class="scene" id="scene-trio">
+    <div class="sec-hd" id="tr-hd">
+      <h2>三大高光王炸：当 AI 打破单机围墙，团队协同发生质变</h2>
+      <p>全部基于真实 Codex / Antigravity / 桌面工作台交互界面，即看即会、开箱即用</p>
+    </div>
+    <div class="trio-grid">
+      <div class="shot-card c-ind" id="tr-1">
+        <div class="shot-frame">
+          <img src="../01-我就是同事A-专家分身/keyframes/03-codex-audit.png" alt="EP01 专家分身" />
+          <div class="shot-badge" style="color:#c7d2fe;">EP01 · 专家分身</div>
+        </div>
+        <div class="shot-body">
+          <h3>我就是同事 A（双向角色附体）</h3>
+          <p>策划一句 <code class="inline-code">@shared-context</code> 化身主程审出高危 GC 与公共模块侵入；程序化身主策写出结构化 PRD。</p>
+          <div class="shot-metric">核心大佬经验 0 成本复制给全队</div>
+        </div>
+      </div>
+
+      <div class="shot-card c-cyan" id="tr-2">
+        <div class="shot-frame">
+          <img src="../02-一键功能团队预测/keyframes/03-parallel-verify.png" alt="EP02 一键团队预测" />
+          <div class="shot-badge" style="color:#7dd3fc;">EP02 · 1→3 团队预测</div>
+        </div>
+        <div class="shot-body">
+          <h3>一键并发实测全队真实环境</h3>
+          <p>写完代码一键扇出策划、客户端、QA 三端本地 AI 并行查表/试合/审回归，3→1 汇总续写原窗口。</p>
+          <div class="shot-metric">提前拦截配表/资源/回归三端隐患</div>
+        </div>
+      </div>
+
+      <div class="shot-card c-green" id="tr-3">
+        <div class="shot-frame">
+          <img src="../03-隔空跟同事AI聊着修Bug/keyframes/03-remote-fix.png" alt="EP03 隔空修Bug" />
+          <div class="shot-badge" style="color:#6ee7b7;">EP03 · 隔空聊着修 Bug</div>
+        </div>
+        <div class="shot-body">
+          <h3>不用走过去，直接跟同事 AI 聊</h3>
+          <p>同事卡死 Git 与 Excel 冲突？显式授权后你直接和他的本地 AI 对话诊断并引导修复，顺手沉淀避坑卡。</p>
+          <div class="shot-metric">告别肉身跑工位与远程桌面抢鼠标</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SCENE 4: DAILY QUARTET (33.0 - 44.5s) ==================== -->
+  <section class="scene" id="scene-quartet">
+    <div class="sec-hd" id="qt-hd">
+      <h2>高频日常四重奏：覆盖交接、工具共享、测试新人与防撞表</h2>
+      <p>每一集都是可直接发给同事照抄指令落地的真实生产力场景</p>
+    </div>
+    <div class="q-grid">
+      <div class="q-card" id="qt-1">
+        <div class="q-thumb">
+          <img src="../04-零提交变更包与AI接力/keyframes/03-workbench-review.png" alt="EP04 零提交变更包" />
+          <span class="q-ep">EP04 · 变更包接力</span>
+        </div>
+        <div class="q-info">
+          <h3>零提交投递 + 138ms 绿灯试合</h3>
+          <p>未 Commit 打包 Lua + Excel 直投收件箱，S2 零污染试合 + 弹窗「自动回传」直接唤醒原开发线程。</p>
+          <span class="q-tag">S2 本地试合 · continue_reply 续接</span>
+        </div>
+      </div>
+
+      <div class="q-card" id="qt-2">
+        <div class="q-thumb">
+          <img src="../05-共享全队的技能硬盘/keyframes/02-blind-recall-readthrough.png" alt="EP05 共享技能硬盘" />
+          <span class="q-ep">EP05 · 共享技能硬盘</span>
+        </div>
+        <div class="q-info">
+          <h3>跨项目盲搜工作流 + 一键装进本地</h3>
+          <p>不用在群里问“谁有拆包脚本”——盲搜即命中跨项目团队技能，30s 验签回源并 S4 一键晋升为本地 SKILL。</p>
+          <span class="q-tag">Owner Read-through · S4 锚点巡检</span>
+        </div>
+      </div>
+
+      <div class="q-card" id="qt-3">
+        <div class="q-thumb">
+          <img src="../06-设计演进与模块接手简报/keyframes/03-newbie-brief.png" alt="EP06 设计演进与简报" />
+          <span class="q-ep">EP06 · 演进与简报</span>
+        </div>
+        <div class="q-info">
+          <h3>QA 30 秒锁变更 · 新人防误回退</h3>
+          <p>清晰记录「原方案 → 新方案｜原因」；新人一键生成《模块接手简报》，AI 当场拦截回退老漏洞。</p>
+          <span class="q-tag">MD-First 真相源 · 多词分词简报</span>
+        </div>
+      </div>
+
+      <div class="q-card" id="qt-4">
+        <div class="q-thumb">
+          <img src="../07-提前撞车与Excel秒级预审/keyframes/02-excel-fastlane.png" alt="EP07 提前撞车与秒审" />
+          <span class="q-ep">EP07 · 防撞表预审</span>
+        </div>
+        <div class="q-info">
+          <h3>未提交雷达 + 62ms 零模型秒审</h3>
+          <p>没 Commit 就发现撞车；Excel 直出单元格级碰撞表 + 2h 免打扰免弹窗；复杂代码双端 AI 提前拆口。</p>
+          <span class="q-tag">S1 0 Token 快车道 · 2h 免打扰</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SCENE 5: GUARDRAILS & SECURITY (44.5 - 53.5s) ==================== -->
+  <section class="scene" id="scene-guard">
+    <div class="sec-hd" id="gd-hd">
+      <h2>工程护城河与隐私红线：让团队 <span style="color:#7dd3fc">敢共享</span>、后台 <span style="color:#6ee7b7">打不爆</span></h2>
+      <p>所有上限均经过本机源码级压测验证，绝不为了炫技牺牲安全性与可控性</p>
+    </div>
+    <div class="g-grid">
+      <div class="g-card g1" id="g-1">
+        <div class="g-num">0 行</div>
+        <h3>源码与表正文零上传</h3>
+        <p>源码、二进制 Excel、完整聊天记录永远留在本机；跨机读取走 30 秒一次性验签回源，补丁阅后即焚。</p>
+        <div class="g-foot">PolicyGate · Owner Read-through</div>
+      </div>
+
+      <div class="g-card g2" id="g-2">
+        <div class="g-num">55 ms</div>
+        <h3>极致省 Token 与防爆漏斗</h3>
+        <p>S1 Excel 预审零 LLM 毫秒级出表；Stage 0 过滤 80% 闲聊，5 重漏斗滤掉 95%+ 噪声报错，不把中央服变日志库。</p>
+        <div class="g-foot">0 Token 预筛 · 300 篇/项目硬上限</div>
+      </div>
+
+      <div class="g-card g3" id="g-3">
+        <div class="g-num">100%</div>
+        <h3>显式授权与零绩效监控</h3>
+        <p>任何跨机 AI 查验/操作均需对方弹窗同意并全链路留痕；只围绕协作事实，绝不统计代码行数或在线时长。</p>
+        <div class="g-foot">单次可撤回 · 支持 2h 免打扰</div>
+      </div>
+
+      <div class="g-card g4" id="g-4">
+        <div class="g-num">1~2 MB</div>
+        <h3>MD-First 架构与静默升级</h3>
+        <p>100 人冲突软状态恒定 1–2 MB；身份面与业务面物理隔离，升级重构零重注册，桌面与 Sidecar 静默热更。</p>
+        <div class="g-foot">可读 .md 即真相 · 索引毫秒重建</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SCENE 6: ICEBERG & OUTRO COVER (53.5 - 60.0s) ==================== -->
+  <section class="scene" id="scene-outro">
+    <div class="outro-badge" id="ot-badge">SHARED-CONTEXT · TEAM AI MESH</div>
+    <h1 class="outro-title" id="ot-title">
+      今天展示的 7 个场景，只是冰山一角<br/>
+      <span class="grad">一旦共享，所有人的电脑就像一台电脑</span>
+    </h1>
+    <p class="outro-sub" id="ot-sub">
+      每多一位同事开启共享、沉淀一条顺手的工作流，全队 AI 的能力边界就会成倍放大——欢迎一起探索、使用与共建！
+    </p>
+    <div class="flow-pill" id="ot-pill">
+      <span style="color:#7dd3fc">开启共享</span>
+      <span style="color:#64748b">→</span>
+      <span style="color:#c7d2fe">沉淀 1 条工作流</span>
+      <span style="color:#64748b">→</span>
+      <span style="color:#6ee7b7">解锁全队 AI 协作网络</span>
+    </div>
+    <div class="outro-foot" id="ot-foot">
+      Codex · Antigravity · Claude Code · Cursor · Unity · Shared-Context Workbench
+    </div>
+  </section>
+
+  <div class="subtitle-wrap">
+    <div id="subtitle"></div>
+  </div>
+
+  <div class="chapter-bar">
+    <div class="chap-seg"><div class="chap-fill" id="cf-0"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-1"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-2"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-3"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-4"></div></div>
+  </div>
+</div>
+
+<script>
+  const DURATION = 60.0;
+  window.SCENE_META = {
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    duration: DURATION,
+    keyframes: [
+      { name: "01-vision", t: 5.6 },
+      { name: "02-data-evolution", t: 17.5 },
+      { name: "03-flagship-trio", t: 29.5 },
+      { name: "04-daily-quartet", t: 41.2 },
+      { name: "05-guardrails", t: 50.2 },
+      { name: "cover", t: 57.5 },
+    ],
+  };
+
+  const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+  const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+  const easeOutCubic = (x) => 1 - Math.pow(1 - clamp(x), 3);
+  const lerp = (a, b, p) => a + (b - a) * p;
+  const $ = (id) => document.getElementById(id);
+
+  function setReveal(el, p, dy = 20, scaleFrom = 0.98) {
+    const e = easeOutCubic(p);
+    el.style.opacity = e.toFixed(4);
+    el.style.transform = `translate3d(0, ${(1 - e) * dy}px, 0) scale(${lerp(scaleFrom, 1, e).toFixed(4)})`;
+  }
+
+  function sceneOpacity(t, start, end, fadeIn = 0.55, fadeOut = 0.55) {
+    if (t < start - 0.05 || t > end + 0.05) return 0;
+    return Math.min(easeOutCubic(invLerp(start, start + fadeIn, t)), easeOutCubic(1 - invLerp(end - fadeOut, end, t)));
+  }
+
+  const SUBTITLES = [
+    { a: 0.2, b: 8.2, html: '很多同事以为它只是“知识库”——其实它是把全队本地 AI 连成一台电脑的 <span class="hl-c">团队级协作总线</span>' },
+    { a: 8.6, b: 14.8, html: '底层严守 <span class="hl-c">零源码上传</span>，只抽取行为轨迹、设计演进、技能清单与未提交软状态 4 类高密度信号' },
+    { a: 14.8, b: 20.6, html: '基于这 4 类信号，能力层层生长：<span class="hl-y">活记忆</span> → <span class="hl-c">冲突免疫</span> → <span class="hl-i">专家分身</span> → <span class="hl-g">跨机 AI 操作权</span>' },
+    { a: 21.1, b: 32.6, html: '三大高光场景：<span class="hl-i">双向专家分身</span>、<span class="hl-c">1→3 一键并发团队预测</span>、<span class="hl-g">隔空跟同事 AI 聊着修 Bug</span>' },
+    { a: 33.1, b: 44.1, html: '叠加 <span class="hl-y">零提交变更包</span>、<span class="hl-c">共享技能硬盘</span>、<span class="hl-g">演进与简报</span>、<span class="hl-y">62ms Excel 预审</span>，覆盖每日研发全链路' },
+    { a: 44.6, b: 53.1, html: '<span class="hl-c">0 源码上传</span> · <span class="hl-g">55ms 零模型快车道</span> · <span class="hl-y">100% 显式授权留痕</span>，既好用又让团队完全放心' },
+  ];
+
+  window.renderAt = function renderAt(t) {
+    $("aurora-a").style.transform = `translate3d(${Math.sin(t * 0.28) * 44}px, ${Math.cos(t * 0.22) * 28}px, 0)`;
+    $("aurora-b").style.transform = `translate3d(${Math.cos(t * 0.26) * 42}px, ${Math.sin(t * 0.24) * 28}px, 0)`;
+    $("aurora-c").style.transform = `translate3d(${Math.sin(t * 0.2 + 1) * 50}px, ${Math.cos(t * 0.18) * 32}px, 0)`;
+
+    let chap = "60 秒产品全景总览";
+    if (t >= 0 && t < 8.5) chap = "01 · 打破单机 AI 孤岛";
+    else if (t >= 8.5 && t < 21.0) chap = "02 · 4 类数据抽取 → 4 阶能力演化";
+    else if (t >= 21.0 && t < 33.0) chap = "03 · 三大高光王炸场景";
+    else if (t >= 33.0 && t < 44.5) chap = "04 · 高频研发四重奏";
+    else if (t >= 44.5 && t < 53.5) chap = "05 · 工程护城河与安全红线";
+    else chap = "这只是冰山一角 · 欢迎全队共建";
+    $("hud-chapter").textContent = chap;
+
+    $("cf-0").style.width = `${invLerp(0, 8.5, t) * 100}%`;
+    $("cf-1").style.width = `${invLerp(8.5, 21.0, t) * 100}%`;
+    $("cf-2").style.width = `${invLerp(21.0, 33.0, t) * 100}%`;
+    $("cf-3").style.width = `${invLerp(33.0, 44.5, t) * 100}%`;
+    $("cf-4").style.width = `${invLerp(44.5, 60.0, t) * 100}%`;
+
+    const activeSub = SUBTITLES.find((s) => t >= s.a && t < s.b);
+    const subEl = $("subtitle");
+    if (activeSub) {
+      const subOp = Math.min(
+        easeOutCubic(invLerp(activeSub.a, activeSub.a + 0.3, t)),
+        easeOutCubic(1 - invLerp(activeSub.b - 0.3, activeSub.b, t))
+      );
+      subEl.innerHTML = activeSub.html;
+      subEl.style.opacity = subOp.toFixed(4);
+      subEl.style.transform = `translate3d(0, ${(1 - subOp) * 10}px, 0)`;
+    } else {
+      subEl.style.opacity = "0";
+    }
+
+    // SCENE 1: VISION (0 - 8.5s)
+    const s1 = sceneOpacity(t, 0.0, 8.5, 0.5, 0.55);
+    $("scene-vision").style.opacity = s1.toFixed(4);
+    if (s1 > 0) {
+      setReveal($("v-kicker"), invLerp(0.15, 0.85, t), 16);
+      setReveal($("v-title"), invLerp(0.45, 1.3, t), 26);
+      setReveal($("v-sub"), invLerp(1.0, 1.8, t), 18);
+      setReveal($("v-old"), invLerp(1.8, 2.7, t), 24);
+      setReveal($("v-arrow"), invLerp(2.3, 3.1, t), 12, 0.7);
+      setReveal($("v-new"), invLerp(2.5, 3.4, t), 24);
+    }
+
+    // SCENE 2: DATA -> EVOLUTION (8.5 - 21.0s)
+    const s2 = sceneOpacity(t, 8.5, 21.0, 0.55, 0.55);
+    $("scene-arch").style.opacity = s2.toFixed(4);
+    if (s2 > 0) {
+      setReveal($("ar-hd"), invLerp(8.6, 9.4, t), 18);
+      setReveal($("ar-l1"), invLerp(9.2, 9.9, t), 10);
+      setReveal($("d-1"), invLerp(9.6, 10.4, t), 20);
+      setReveal($("d-2"), invLerp(10.0, 10.8, t), 20);
+      setReveal($("d-3"), invLerp(10.4, 11.2, t), 20);
+      setReveal($("d-4"), invLerp(10.8, 11.6, t), 20);
+
+      setReveal($("ar-bridge"), invLerp(12.2, 13.0, t), 10);
+      setReveal($("ar-l2"), invLerp(12.8, 13.5, t), 10);
+      setReveal($("c-1"), invLerp(13.3, 14.2, t), 24);
+      setReveal($("c-2"), invLerp(13.8, 14.7, t), 24);
+      setReveal($("c-3"), invLerp(14.3, 15.2, t), 24);
+      setReveal($("c-4"), invLerp(14.8, 15.7, t), 24);
+    }
+
+    // SCENE 3: FLAGSHIP TRIO (21.0 - 33.0s)
+    const s3 = sceneOpacity(t, 21.0, 33.0, 0.55, 0.55);
+    $("scene-trio").style.opacity = s3.toFixed(4);
+    if (s3 > 0) {
+      setReveal($("tr-hd"), invLerp(21.1, 21.9, t), 18);
+      setReveal($("tr-1"), invLerp(21.7, 22.7, t), 28, 0.96);
+      setReveal($("tr-2"), invLerp(22.4, 23.4, t), 28, 0.96);
+      setReveal($("tr-3"), invLerp(23.1, 24.1, t), 28, 0.96);
+
+      // Gentle sequential elevation spotlight on cards 1 -> 2 -> 3
+      const p1 = Math.sin(clamp(invLerp(23.5, 26.2, t)) * Math.PI);
+      const p2 = Math.sin(clamp(invLerp(26.0, 28.7, t)) * Math.PI);
+      const p3 = Math.sin(clamp(invLerp(28.5, 31.2, t)) * Math.PI);
+      if (t >= 23.5) {
+        $("tr-1").style.transform = `translate3d(0, ${(-p1 * 10).toFixed(1)}px, 0) scale(${(1 + p1 * 0.025).toFixed(4)})`;
+        $("tr-2").style.transform = `translate3d(0, ${(-p2 * 10).toFixed(1)}px, 0) scale(${(1 + p2 * 0.025).toFixed(4)})`;
+        $("tr-3").style.transform = `translate3d(0, ${(-p3 * 10).toFixed(1)}px, 0) scale(${(1 + p3 * 0.025).toFixed(4)})`;
+      }
+    }
+
+    // SCENE 4: DAILY QUARTET (33.0 - 44.5s)
+    const s4 = sceneOpacity(t, 33.0, 44.5, 0.55, 0.55);
+    $("scene-quartet").style.opacity = s4.toFixed(4);
+    if (s4 > 0) {
+      setReveal($("qt-hd"), invLerp(33.1, 33.9, t), 18);
+      setReveal($("qt-1"), invLerp(33.8, 34.7, t), 24, 0.97);
+      setReveal($("qt-2"), invLerp(34.3, 35.2, t), 24, 0.97);
+      setReveal($("qt-3"), invLerp(34.9, 35.8, t), 24, 0.97);
+      setReveal($("qt-4"), invLerp(35.5, 36.4, t), 24, 0.97);
+    }
+
+    // SCENE 5: GUARDRAILS (44.5 - 53.5s)
+    const s5 = sceneOpacity(t, 44.5, 53.5, 0.55, 0.55);
+    $("scene-guard").style.opacity = s5.toFixed(4);
+    if (s5 > 0) {
+      setReveal($("gd-hd"), invLerp(44.6, 45.4, t), 18);
+      setReveal($("g-1"), invLerp(45.2, 46.0, t), 24, 0.96);
+      setReveal($("g-2"), invLerp(45.6, 46.4, t), 24, 0.96);
+      setReveal($("g-3"), invLerp(46.0, 46.8, t), 24, 0.96);
+      setReveal($("g-4"), invLerp(46.4, 47.2, t), 24, 0.96);
+    }
+
+    // SCENE 6: ICEBERG & OUTRO COVER (53.5 - 60.0s)
+    const s6 = sceneOpacity(t, 53.5, 60.5, 0.6, 0.01);
+    $("scene-outro").style.opacity = s6.toFixed(4);
+    if (s6 > 0) {
+      setReveal($("ot-badge"), invLerp(53.6, 54.4, t), 16);
+      setReveal($("ot-title"), invLerp(54.0, 55.0, t), 26);
+      setReveal($("ot-sub"), invLerp(54.7, 55.6, t), 18);
+      setReveal($("ot-pill"), invLerp(55.3, 56.2, t), 18, 0.95);
+      setReveal($("ot-foot"), invLerp(55.9, 56.7, t), 12);
+    }
+  };
+
+  window.renderAt(29.5);
+</script>
+</body>
+</html>

@@ -42,8 +42,10 @@ export interface WorkbenchContextValue {
   services: ServicesStatusSnapshot | null;
   bootstrap: BootstrapSnapshot | null;
   loadingBootstrap: boolean;
+  initializingServices: boolean;
   bootstrapError: string;
   sseConnected: boolean;
+  unityProjectHint: string;
 
   projects: TeamProjectSummary[];
   activeProjectId: string;
@@ -143,8 +145,10 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
   const [services, setServices] = useState<ServicesStatusSnapshot | null>(null);
   const [bootstrap, setBootstrap] = useState<BootstrapSnapshot | null>(null);
   const [loadingBootstrap, setLoadingBootstrap] = useState(true);
+  const [initializingServices, setInitializingServices] = useState(true);
   const [bootstrapError, setBootstrapError] = useState("");
   const [sseConnected, setSseConnected] = useState(false);
+  const [unityProjectHint, setUnityProjectHint] = useState("");
 
   const [projects, setProjects] = useState<TeamProjectSummary[]>([]);
   const [activeProjectId, setActiveProjectIdState] = useState<string>(() => {
@@ -287,6 +291,9 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     try {
       const snap = await fetchServiceStatus();
       setServices(snap);
+      if (snap.sidecar.running) {
+        setInitializingServices(false);
+      }
       return snap;
     } catch {
       return null;
@@ -459,18 +466,28 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     };
   }, [checkUpdates]);
 
-  // Initial load + cold-start CLI navigation (--module / --selected) + periodic gentle service heartbeat
+  // Initial load + cold-start CLI navigation (--module / --selected / --unity-project) + periodic gentle service heartbeat
   useEffect(() => {
     void refreshAll();
     void takeInitialNavigation().then((nav) => {
+      if (nav?.unityProject) {
+        setUnityProjectHint(nav.unityProject);
+      }
       if (nav?.moduleId) {
         openTab(nav.moduleId, nav.params);
       }
     });
+    // Allow brief startup grace while Rust autostart brings Sidecar up on fresh launch
+    const startupGrace = window.setTimeout(() => {
+      setInitializingServices(false);
+    }, 4500);
     const timer = window.setInterval(() => {
       void refreshServices();
     }, 15000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearTimeout(startupGrace);
+      window.clearInterval(timer);
+    };
   }, [openTab, refreshAll, refreshServices]);
 
   // Reload workspace & conflict count when project switcher changes
@@ -546,6 +563,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       },
       onUnityProjectHint: ({ projectPath }) => {
         if (!disposed && projectPath) {
+          setUnityProjectHint(projectPath);
           notify(`已从 Unity 工程唤起：${projectPath}`, "info");
         }
       },
@@ -639,8 +657,10 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       services,
       bootstrap,
       loadingBootstrap,
+      initializingServices,
       bootstrapError,
       sseConnected,
+      unityProjectHint,
       projects,
       activeProjectId,
       setActiveProjectId,
@@ -684,7 +704,8 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       runHotUpdate,
     }),
     [
-      theme, toggleTheme, setTheme, services, bootstrap, loadingBootstrap, bootstrapError, sseConnected,
+      theme, toggleTheme, setTheme, services, bootstrap, loadingBootstrap, initializingServices,
+      bootstrapError, sseConnected, unityProjectHint,
       projects, activeProjectId, setActiveProjectId, workspaceData, loadingWorkspace, workspaceQuery,
       inboxItems, loadingInbox, notifications, conflictFileCount, capabilities, badges,
       tabs, activeTabId, openTab, closeTab, focusTab, sidebarOpen, commandPaletteOpen,

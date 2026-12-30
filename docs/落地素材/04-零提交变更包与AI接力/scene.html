@@ -1,0 +1,1063 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, initial-scale=1.0" />
+<title>EP04 — 不提交代码，把我的现场直接派给同事的 AI</title>
+<style>
+  :root {
+    --bg: #070a12;
+    --surface: rgba(15, 21, 36, 0.95);
+    --wb-bg: #0c0f16;
+    --wb-side: #111520;
+    --wb-card: #151b2a;
+    --agent-bg: #0d1017;
+    --agent-bar: #111520;
+    --agent-bubble: #1d2332;
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #8b9bb4;
+    --indigo: #818cf8;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px; height: 1080px; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: var(--font-sans); -webkit-font-smoothing: antialiased;
+  }
+
+  #stage {
+    position: relative; width: 1920px; height: 1080px; overflow: hidden;
+    background: radial-gradient(ellipse 92% 70% at 50% 0%, #111a38 0%, #070a12 68%);
+  }
+
+  .bg-grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(148,163,184,0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148,163,184,0.045) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 86% 80% at 50% 45%, black 35%, transparent 100%);
+  }
+
+  .aurora {
+    position: absolute; border-radius: 999px; filter: blur(120px);
+    pointer-events: none; will-change: transform, opacity;
+  }
+  #aurora-a {
+    width: 820px; height: 520px; left: -120px; top: -140px;
+    background: radial-gradient(circle, rgba(99,102,241,0.3), rgba(56,189,248,0.14) 60%, transparent);
+  }
+  #aurora-b {
+    width: 800px; height: 520px; right: -100px; bottom: -140px;
+    background: radial-gradient(circle, rgba(52,211,153,0.24), rgba(56,189,248,0.1) 60%, transparent);
+  }
+
+  .svg-ic { width: 18px; height: 18px; display: inline-block; vertical-align: -3px; flex-shrink: 0; }
+  .svg-ic-lg { width: 26px; height: 26px; }
+  .svg-ic-sm { width: 14px; height: 14px; vertical-align: -2px; }
+
+  #camera { position: absolute; inset: 0; transform-origin: 50% 50%; will-change: transform; }
+  .scene { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+
+  /* Top HUD */
+  .top-hud {
+    position: absolute; top: 26px; left: 50px; right: 50px;
+    display: flex; align-items: center; justify-content: space-between;
+    z-index: 40; will-change: opacity, transform;
+  }
+  .brand-pill {
+    display: inline-flex; align-items: center; gap: 12px;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.82); border: 1px solid rgba(148, 163, 184, 0.2);
+    backdrop-filter: blur(12px); font-size: 16px; font-weight: 600;
+    letter-spacing: 0.04em; color: var(--text-2);
+  }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: linear-gradient(135deg, #818cf8, #34d399);
+    box-shadow: 0 0 12px rgba(129,140,248,0.85);
+  }
+  .ep-tag {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.82); border: 1px solid rgba(148, 163, 184, 0.2);
+    font-size: 16px; color: var(--muted); font-family: var(--font-mono);
+  }
+  .ep-tag strong { color: #a5b4fc; font-weight: 700; }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 7px;
+    font-size: 12.5px; font-weight: 700; font-family: var(--font-mono); white-space: nowrap;
+  }
+  .chip-wf { background: rgba(99,102,241,0.2); color: #c7d2fe; border: 1px solid rgba(129,140,248,0.42); }
+  .chip-ln { background: rgba(251,191,36,0.18); color: #fde68a; border: 1px solid rgba(251,191,36,0.44); }
+  .chip-ok { background: rgba(52,211,153,0.16); color: #6ee7b7; border: 1px solid rgba(52,211,153,0.46); }
+  .chip-bad { background: rgba(251,113,133,0.18); color: #fda4af; border: 1px solid rgba(251,113,133,0.46); }
+  .chip-cyan { background: rgba(56,189,248,0.18); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.44); }
+
+  /* ==================== SCENE 1: HOOK ==================== */
+  #scene-hook {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 0 110px; text-align: center;
+  }
+  .hook-kicker {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 10px 22px; border-radius: 999px;
+    background: rgba(99, 102, 241, 0.16); border: 1px solid rgba(129, 140, 248, 0.44);
+    color: #c7d2fe; font-size: 20px; font-weight: 600; letter-spacing: 0.05em; margin-bottom: 28px;
+  }
+  .hook-title {
+    font-size: 72px; font-weight: 800; line-height: 1.18; letter-spacing: -0.02em;
+    background: linear-gradient(180deg, #ffffff 10%, #cbd5e1 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: 22px;
+  }
+  .hook-title .accent {
+    background: linear-gradient(135deg, #818cf8 0%, #38bdf8 48%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hook-sub {
+    font-size: 28.5px; color: var(--text-2); font-weight: 500; line-height: 1.5;
+    max-width: 1420px; margin-bottom: 52px;
+  }
+  .compare-row { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; width: 1480px; }
+  .compare-card {
+    text-align: left; padding: 28px 34px; border-radius: 22px;
+    border: 1px solid var(--border); background: var(--surface);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+  }
+  .compare-card.old { border-color: rgba(251,113,133,0.3); background: linear-gradient(145deg, rgba(32,18,28,0.85), rgba(15,21,36,0.88)); }
+  .compare-card.new { border-color: rgba(52,211,153,0.44); background: linear-gradient(145deg, rgba(16,36,40,0.88), rgba(17,24,46,0.92)); box-shadow: 0 24px 70px rgba(52,211,153,0.14); }
+  .compare-label { font-size: 18px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; gap: 10px; }
+  .compare-card.old .compare-label { color: var(--rose); }
+  .compare-card.new .compare-label { color: var(--emerald); }
+  .compare-text { font-size: 23px; line-height: 1.55; color: var(--text); font-weight: 500; }
+
+  /* ==================== SCENE 2 & 4: DUAL SPLIT ==================== */
+  .dual-stage {
+    position: absolute; left: 48px; right: 48px; top: 96px; bottom: 118px;
+    display: grid; grid-template-columns: 1fr 148px 1fr; align-items: stretch;
+  }
+
+  .mac-win {
+    display: flex; flex-direction: column; border-radius: 20px; background: var(--agent-bg);
+    border: 1px solid rgba(148,163,184,0.22);
+    box-shadow: 0 30px 84px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.08);
+    overflow: hidden; position: relative;
+  }
+  .mac-win.glow-indigo { border-color: rgba(129,140,248,0.55); box-shadow: 0 30px 86px rgba(0,0,0,0.65), 0 0 38px rgba(99,102,241,0.2); }
+  .mac-win.glow-green { border-color: rgba(52,211,153,0.56); box-shadow: 0 30px 86px rgba(0,0,0,0.65), 0 0 40px rgba(52,211,153,0.2); }
+
+  .win-bar {
+    height: 48px; padding: 0 18px; background: var(--agent-bar);
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+  }
+  .win-dots { display: flex; gap: 7px; align-items: center; }
+  .win-dot { width: 11px; height: 11px; border-radius: 50%; }
+  .win-dot.r { background: #ef4444; opacity: 0.8; }
+  .win-dot.y { background: #f59e0b; opacity: 0.8; }
+  .win-dot.g { background: #10b981; opacity: 0.8; }
+  .win-title { font-size: 15.5px; font-weight: 600; color: var(--text-2); display: flex; align-items: center; gap: 8px; }
+  .codex-subbar {
+    height: 38px; padding: 0 20px; border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; color: #94a3b8; font-family: var(--font-mono); flex-shrink: 0;
+  }
+  .codex-subbar strong { color: #f1f5f9; font-family: var(--font-sans); }
+
+  .stream {
+    flex: 1; padding: 18px 22px 12px; display: flex; flex-direction: column; gap: 13px; overflow: hidden;
+  }
+  .wip-box {
+    padding: 12px 16px; border-radius: 12px;
+    background: rgba(99,102,241,0.09); border: 1px solid rgba(129,140,248,0.34);
+    font-size: 14px; color: #e2e8f0; display: flex; flex-direction: column; gap: 7px;
+  }
+  .wip-files { display: flex; gap: 10px; flex-wrap: wrap; font-family: var(--font-mono); font-size: 12.8px; }
+  .wip-tag { padding: 4px 10px; border-radius: 7px; background: rgba(15,23,42,0.9); border: 1px solid rgba(148,163,184,0.22); color: #93c5fd; }
+  .wip-tag.xl { color: #6ee7b7; border-color: rgba(52,211,153,0.34); }
+
+  .real-user-msg {
+    align-self: flex-end; max-width: 94%; padding: 12px 17px; border-radius: 18px;
+    background: var(--agent-bubble); border: 1px solid rgba(255,255,255,0.12);
+    color: #f8fafc; font-size: 16px; line-height: 1.5; font-weight: 500;
+  }
+  .at-tag {
+    display: inline-block; padding: 1px 7px; margin-right: 6px; border-radius: 6px;
+    background: rgba(99,102,241,0.24); border: 1px solid rgba(129,140,248,0.48);
+    color: #c7d2fe; font-family: var(--font-mono); font-size: 14px; font-weight: 700;
+  }
+  .cursor-blink { display: inline-block; width: 2.5px; height: 17px; background: #818cf8; vertical-align: -3px; margin-left: 2px; }
+
+  .tool-trace {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 14px; border-radius: 10px;
+    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.1);
+    font-family: var(--font-mono); font-size: 13px; color: #cbd5e1;
+  }
+  .tool-trace .fn { color: #a5b4fc; font-weight: 700; }
+  .tool-trace .ok { color: #34d399; font-weight: 700; }
+
+  .bundle-receipt {
+    padding: 14px 16px; border-radius: 13px;
+    background: rgba(16, 36, 40, 0.72); border: 1px solid rgba(52,211,153,0.42);
+    font-size: 14px; color: #d1fae5; line-height: 1.58;
+  }
+
+  /* Simulated Windows Desktop Background on Right Side of Scene 2 / Scene 4 */
+  .desktop-bg {
+    flex: 1; position: relative; overflow: hidden;
+    background: radial-gradient(ellipse 80% 70% at 30% 25%, #162244 0%, #090d18 75%);
+    display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-end;
+    padding: 28px 28px 66px;
+  }
+  .desktop-hint {
+    position: absolute; top: 28px; left: 28px; right: 28px;
+    padding: 14px 18px; border-radius: 13px;
+    background: rgba(15, 21, 36, 0.76); border: 1px solid rgba(148,163,184,0.16);
+    font-size: 14.5px; color: #94a3b8; display: flex; align-items: center; justify-content: space-between;
+  }
+  .win-taskbar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 42px;
+    background: rgba(10, 14, 24, 0.96); border-top: 1px solid rgba(255,255,255,0.08);
+    padding: 0 18px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; color: #94a3b8; font-family: var(--font-mono);
+  }
+  .tray-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 4px 10px; border-radius: 7px; background: rgba(99,102,241,0.16); color: #c7d2fe;
+  }
+
+  /* 1:1 Faithful Tauri Floating Notifier Card (matching our b9 NotifierApp.tsx!) */
+  .tauri-popup {
+    width: 620px; border-radius: 16px;
+    background: #141926; border: 1.5px solid rgba(129,140,248,0.52);
+    box-shadow: 0 26px 70px rgba(0,0,0,0.78), 0 0 36px rgba(99,102,241,0.22);
+    overflow: hidden;
+  }
+  .tauri-popup.green { border-color: rgba(52,211,153,0.58); box-shadow: 0 26px 70px rgba(0,0,0,0.78), 0 0 36px rgba(52,211,153,0.22); }
+  .tp-accent { height: 4px; background: linear-gradient(90deg, #6366f1, #8b5cf6, #38bdf8); }
+  .tp-accent.green { background: linear-gradient(90deg, #10b981, #34d399, #38bdf8); }
+  .tp-hd {
+    padding: 14px 18px 10px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .tp-who { display: flex; align-items: center; gap: 10px; font-size: 15.5px; font-weight: 700; color: #fff; }
+  .tp-av {
+    width: 34px; height: 34px; border-radius: 9px; background: rgba(99,102,241,0.24);
+    border: 1px solid rgba(129,140,248,0.45); color: #c7d2fe;
+    display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 800;
+  }
+  .tp-body { padding: 6px 18px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .tp-title { font-size: 18px; font-weight: 700; color: #f8fafc; line-height: 1.38; }
+  .tp-summary { font-size: 14.5px; color: #cbd5e1; line-height: 1.5; }
+  .tp-meta {
+    display: inline-flex; align-items: center; gap: 8px; align-self: flex-start;
+    padding: 4px 10px; border-radius: 7px; background: #0c0f16;
+    border: 1px solid rgba(148,163,184,0.2); font-family: var(--font-mono); font-size: 12.5px; color: #93c5fd;
+  }
+  .tp-cli-strip {
+    margin: 0 18px 12px; padding: 10px 14px; border-radius: 10px;
+    background: #0c0f16; border: 1px solid rgba(148,163,184,0.18);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 12.5px; color: #cbd5e1;
+  }
+  .tp-pills { display: flex; align-items: center; gap: 6px; }
+  .tp-pill-warn { padding: 2px 8px; border-radius: 6px; background: rgba(245,158,11,0.15); border: 1px solid rgba(251,191,36,0.4); color: #fde68a; font-size: 11.5px; }
+  .tp-pill-ok { padding: 2px 8px; border-radius: 6px; background: rgba(16,185,129,0.15); border: 1px solid rgba(52,211,153,0.45); color: #6ee7b7; font-size: 11.5px; font-weight: 700; }
+  .tp-agent-btn {
+    padding: 5px 12px; border-radius: 7px; background: rgba(99,102,241,0.22);
+    border: 1px solid rgba(129,140,248,0.5); color: #c7d2fe; font-weight: 700; font-size: 12.5px;
+  }
+  .tp-agent-btn.green { background: rgba(16,185,129,0.22); border-color: rgba(52,211,153,0.55); color: #6ee7b7; }
+  .tp-foot {
+    padding: 11px 18px; background: #10141f; border-top: 1px solid rgba(255,255,255,0.08);
+    display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #94a3b8;
+  }
+  .tp-open-btn {
+    padding: 7px 15px; border-radius: 9px; background: #4f46e5; color: #fff; font-weight: 700;
+    box-shadow: 0 6px 18px rgba(79,70,229,0.45);
+  }
+
+  /* Bridge */
+  .bridge-col { position: relative; display: flex; align-items: center; justify-content: center; }
+  .bridge-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .hub-node {
+    z-index: 5; width: 122px; padding: 14px 8px; border-radius: 17px;
+    background: rgba(13, 20, 36, 0.96); border: 1.5px solid rgba(129, 140, 248, 0.62);
+    box-shadow: 0 0 36px rgba(99, 102, 241, 0.34); text-align: center;
+  }
+  .hub-node.green { border-color: rgba(52,211,153,0.68); box-shadow: 0 0 36px rgba(52,211,153,0.34); }
+  .hub-node .b-name { font-size: 13px; font-weight: 800; color: #fff; margin-top: 5px; }
+  .hub-node .b-sub { font-size: 10.5px; color: #a5b4fc; margin-top: 2px; font-family: var(--font-mono); }
+
+  /* ==================== SCENE 3: FULL WORKBENCH INBOX REVIEW (S2 + CODE DIFF + EXCEL DIFF + LAUNCH) ==================== */
+  .wb-shell {
+    position: absolute; left: 48px; right: 48px; top: 92px; bottom: 114px;
+    border-radius: 20px; background: var(--wb-bg);
+    border: 1.5px solid rgba(129,140,248,0.42);
+    box-shadow: 0 34px 96px rgba(0,0,0,0.72), 0 0 42px rgba(99,102,241,0.16);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .wb-grid {
+    flex: 1; display: grid; grid-template-columns: 330px 1fr; min-height: 0;
+  }
+  .wb-list {
+    background: var(--wb-side); border-right: 1px solid rgba(255,255,255,0.08);
+    padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .wb-item {
+    padding: 14px 14px; border-radius: 12px; background: rgba(255,255,255,0.025);
+    border: 1px solid transparent; display: flex; flex-direction: column; gap: 6px;
+  }
+  .wb-item.active {
+    background: rgba(99,102,241,0.14); border-color: rgba(129,140,248,0.45);
+    box-shadow: inset 3px 0 0 #818cf8;
+  }
+  .wb-item-title { font-size: 15px; font-weight: 700; color: #f8fafc; line-height: 1.38; }
+  .wb-item-sub { font-size: 12.5px; color: #94a3b8; }
+
+  .wb-detail {
+    padding: 18px 24px; display: flex; flex-direction: column; gap: 14px; overflow: hidden;
+  }
+  .wb-detail-hd {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-bottom: 12px; border-bottom: 1px solid rgba(255,255,255,0.08);
+  }
+  .wb-detail-hd h2 { font-size: 22px; font-weight: 800; color: #fff; }
+
+  /* One-Click CLI Launch Bar (1:1 faithful to inbox/index.tsx!) */
+  .launch-bar {
+    padding: 12px 18px; border-radius: 13px;
+    background: rgba(21, 27, 42, 0.96); border: 1.5px solid rgba(129,140,248,0.42);
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .launch-bar.launched { border-color: rgba(52,211,153,0.65); background: rgba(16, 40, 38, 0.85); }
+  .launch-opts { display: flex; align-items: center; gap: 16px; font-size: 14px; color: #e2e8f0; }
+  .fake-select {
+    padding: 5px 12px; border-radius: 8px; background: #0c0f16;
+    border: 1px solid rgba(148,163,184,0.28); font-family: var(--font-mono); font-size: 13px; color: #f8fafc;
+  }
+  .fake-chk { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; color: #cbd5e1; }
+  .chk-box {
+    width: 16px; height: 16px; border-radius: 4px; background: #4f46e5; color: #fff;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 800;
+  }
+  .chk-box.green { background: #059669; }
+  .launch-cta {
+    padding: 8px 18px; border-radius: 10px; background: #4f46e5; color: #fff;
+    font-size: 14.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 7px;
+    box-shadow: 0 8px 22px rgba(79,70,229,0.45);
+  }
+  .launch-cta.done { background: #059669; box-shadow: 0 8px 22px rgba(5,150,105,0.45); }
+
+  /* S2 Zero-Pollution Trial Merge Banner */
+  .s2-banner {
+    padding: 12px 18px; border-radius: 13px;
+    background: linear-gradient(135deg, rgba(16,185,129,0.16), rgba(56,189,248,0.08));
+    border: 1.5px solid rgba(52,211,153,0.52);
+    display: flex; align-items: center; justify-content: space-between; font-size: 15px;
+  }
+  .s2-left { display: flex; align-items: center; gap: 12px; color: #d1fae5; font-weight: 700; }
+
+  /* Side-by-Side Code Diff + Excel Diff Review */
+  .review-split {
+    flex: 1; display: grid; grid-template-columns: 1.05fr 1fr; gap: 16px; min-height: 0;
+  }
+  .panel-box {
+    border-radius: 13px; background: #090c13; border: 1px solid rgba(255,255,255,0.11);
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .panel-hd {
+    padding: 9px 14px; background: #121724; border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--font-mono); font-size: 13px; color: #e2e8f0; font-weight: 700;
+  }
+  .diff-lines { padding: 10px 0; font-family: var(--font-mono); font-size: 13.5px; line-height: 1.65; }
+  .dl { padding: 3px 14px; white-space: pre; }
+  .dl.ctx { color: #8b9bb4; }
+  .dl.del { background: rgba(244,63,94,0.15); color: #fda4af; }
+  .dl.add { background: rgba(16,185,129,0.15); color: #6ee7b7; }
+
+  .xl-tbl { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 13px; }
+  .xl-tbl th, .xl-tbl td { padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,0.07); text-align: left; }
+  .xl-tbl th { color: #94a3b8; font-size: 12px; background: rgba(255,255,255,0.02); }
+  .xl-mod { color: #fde68a; }
+  .xl-add { background: rgba(16,185,129,0.1); color: #6ee7b7; }
+  .old-val { color: #fda4af; text-decoration: line-through; margin-right: 6px; }
+  .new-val { color: #6ee7b7; font-weight: 700; }
+
+  /* ==================== SCENE 5: OUTRO / COVER ==================== */
+  #scene-outro {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 0 120px;
+  }
+  .outro-badge {
+    padding: 11px 24px; border-radius: 999px;
+    background: rgba(99,102,241,0.16); border: 1px solid rgba(129,140,248,0.48);
+    color: #c7d2fe; font-size: 20px; font-weight: 700; letter-spacing: 0.06em; margin-bottom: 30px;
+  }
+  .outro-title { font-size: 64px; font-weight: 800; line-height: 1.24; color: #fff; margin-bottom: 34px; }
+  .outro-title .grad {
+    background: linear-gradient(135deg, #a5b4fc 0%, #38bdf8 48%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .flow-pill {
+    display: inline-flex; align-items: center; gap: 18px;
+    padding: 18px 36px; border-radius: 999px;
+    background: rgba(15, 22, 38, 0.92); border: 1.5px solid rgba(148,163,184,0.28);
+    box-shadow: 0 24px 64px rgba(0,0,0,0.55); font-size: 22.5px; font-weight: 700; margin-bottom: 40px;
+  }
+  .outro-foot { font-size: 22px; color: var(--muted); }
+
+  /* ==================== SUBTITLE & PROGRESS ==================== */
+  .subtitle-wrap {
+    position: absolute; left: 0; right: 0; bottom: 44px;
+    display: flex; justify-content: center; z-index: 50; pointer-events: none;
+  }
+  #subtitle {
+    padding: 12px 30px; border-radius: 999px;
+    background: rgba(7, 10, 18, 0.88); border: 1px solid rgba(148,163,184,0.24);
+    backdrop-filter: blur(14px); box-shadow: 0 12px 36px rgba(0,0,0,0.62);
+    font-size: 23px; font-weight: 600; color: #f8fafc; max-width: 1620px; text-align: center;
+  }
+  #subtitle .hl { color: #a5b4fc; font-weight: 700; }
+  #subtitle .hl-cyan { color: #7dd3fc; font-weight: 700; }
+  #subtitle .hl-green { color: #6ee7b7; font-weight: 700; }
+
+  .chapter-bar {
+    position: absolute; left: 50px; right: 50px; bottom: 15px;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; z-index: 50;
+  }
+  .chap-seg { height: 4px; border-radius: 4px; background: rgba(148,163,184,0.16); overflow: hidden; }
+  .chap-fill { height: 100%; width: 0%; border-radius: 4px; background: linear-gradient(90deg, #818cf8, #38bdf8, #34d399); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg-grid"></div>
+  <div class="aurora" id="aurora-a"></div>
+  <div class="aurora" id="aurora-b"></div>
+
+  <div class="top-hud" id="top-hud">
+    <div class="brand-pill">
+      <span class="brand-dot"></span>
+      <span>SHARED-CONTEXT · 团队级 AI 协作总线</span>
+    </div>
+    <div class="ep-tag">
+      <span>EP 04</span>
+      <span>·</span>
+      <strong id="hud-chapter">零提交变更包与 AI 接力</strong>
+    </div>
+  </div>
+
+  <div id="camera">
+    <!-- ==================== SCENE 1: HOOK (0.0 - 5.0s) ==================== -->
+    <section class="scene" id="scene-hook">
+      <div class="hook-kicker" id="hk-kicker">✦ 场景 04 · 一条「同步给我」如何衍生完整跨机协作闭环</div>
+      <h1 class="hook-title" id="hk-title">
+        不提交代码，<span class="accent">把我的现场直接派给同事的 AI</span>
+      </h1>
+      <p class="hook-sub" id="hk-sub">
+        本地未提交代码 Diff + Excel 单元格差异一键打包 → 对方零污染试合红绿灯 → 一键拉起 CLI 接力自动回传
+      </p>
+      <div class="compare-row">
+        <div class="compare-card old" id="hk-old">
+          <div class="compare-label">✕ 传统中途协作方式</div>
+          <div class="compare-text">代码和配表还没法提交，只能手动打包压缩发聊天软件、截一堆图解释改了哪几格，对方合入还怕撞车</div>
+        </div>
+        <div class="compare-card new" id="hk-new">
+          <div class="compare-label">✦ 零提交变更包 + AI 接力</div>
+          <div class="compare-text">一句话连现场带差异直推对方桌面弹窗，零污染试合亮绿灯，点一下拉起对方 AI 干完自动回传</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 2: ZERO-COMMIT PACKAGING -> TAURI POPUP (5.0 - 17.2s) ==================== -->
+    <section class="scene" id="scene-send">
+      <div class="dual-stage">
+        <!-- LEFT: Colleague A's Codex packing uncommitted Lua + Excel -->
+        <div class="mac-win glow-indigo" id="sd-left">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">
+              <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#a5b4fc" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+              <span>Codex · 发起方电脑（EMP-2008 苏策）</span>
+            </div>
+            <span class="chip chip-ln">未 commit · 不污染分支</span>
+          </div>
+          <div class="codex-subbar">
+            <div>demo-game-client / <strong>连招窗口与配表联动调整</strong></div>
+            <span>● MCP 已连接</span>
+          </div>
+          <div class="stream">
+            <div class="wip-box" id="sd-wip">
+              <div style="font-weight:700;color:#c7d2fe;">当前本地未提交改动（工作区 WIP）：</div>
+              <div class="wip-files">
+                <span class="wip-tag">M Lua/Combat/SkillCombo.lua</span>
+                <span class="wip-tag xl">M Config/SkillsTable.xlsx</span>
+              </div>
+            </div>
+
+            <div class="real-user-msg" id="sd-u1">
+              <span class="at-tag">@shared-context</span><span id="sd-u1-text"></span><span class="cursor-blink" id="sd-u1-cur"></span>
+            </div>
+
+            <div class="tool-trace" id="sd-t1">
+              <span><span class="fn">handoff_work_intent</span>(to="EMP-1001", include_local_changes="auto")</span>
+              <span class="ok">✓ 42 KB</span>
+            </div>
+
+            <div class="bundle-receipt" id="sd-rcpt">
+              <strong>✓ 本地变更包已生成并投递给 EMP-1001（陈工）：</strong><br/>
+              • 已提取 1 份 Git 文本补丁 + 1 份 Excel 单元格级差异（无需推送 Git）<br/>
+              • 已绑定当前会话锚点 <code>th_combo_04</code>，对方回传后可直接续接
+            </div>
+          </div>
+        </div>
+
+        <!-- CENTER: Bundle Beam -->
+        <div class="bridge-col">
+          <svg class="bridge-svg" viewBox="0 0 148 850">
+            <path d="M 0 425 L 148 425" fill="none" stroke="rgba(129,140,248,0.22)" stroke-width="3" />
+            <path id="sd-beam" d="M 0 425 L 148 425" fill="none" stroke="#818cf8" stroke-width="5" stroke-dasharray="160" stroke-dashoffset="160" />
+          </svg>
+          <div class="hub-node" id="sd-hub">
+            <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24" fill="none" stroke="#a5b4fc" stroke-width="2.2"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+            <div class="b-name">变更包直达</div>
+            <div class="b-sub">SSE 实时推送</div>
+          </div>
+        </div>
+
+        <!-- RIGHT: Receiver PC in Tray State -> Authentic Tauri Bottom-Right Floating Popup! -->
+        <div class="mac-win" id="sd-right">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">接收方电脑桌面 · EMP-1001（陈工）</div>
+            <span class="chip chip-wf">工作台常驻托盘</span>
+          </div>
+          <div class="desktop-bg">
+            <div class="desktop-hint">
+              <span>主窗口最小化在系统托盘时，新变更包到达自动弹出原生悬浮通知卡片</span>
+              <span class="chip chip-cyan">SSE 毫秒触达</span>
+            </div>
+
+            <!-- 1:1 Authentic Tauri NotifierApp Card -->
+            <div class="tauri-popup" id="sd-popup">
+              <div class="tp-accent"></div>
+              <div class="tp-hd">
+                <div class="tp-who">
+                  <div class="tp-av">苏策</div>
+                  <span>苏策（EMP-2008）</span>
+                  <span class="chip chip-wf">含变更包</span>
+                </div>
+                <span style="font-family:var(--font-mono);font-size:12px;color:#64748b;">刚刚</span>
+              </div>
+              <div class="tp-body">
+                <div class="tp-title">连招窗口期调整与 SkillsTable 配表联动，请审阅并补服务端校验</div>
+                <div class="tp-summary">已附带未提交 Lua 补丁与 Excel 单元格差异，支持零污染试合或一键拉起本机 CLI 接手。</div>
+                <div class="tp-meta">变更包 2 文件 · 补丁 1 · 配表 1</div>
+              </div>
+              <div class="tp-cli-strip">
+                <div class="tp-pills">
+                  <span style="font-weight:700;color:#e2e8f0;">快捷拉起 CLI</span>
+                  <span class="tp-pill-warn">全权限</span>
+                  <span class="tp-pill-ok">✓ 自动回传</span>
+                </div>
+                <div class="tp-pills">
+                  <span class="tp-agent-btn">⚡ Codex</span>
+                  <span class="tp-agent-btn">CodeMaker</span>
+                </div>
+              </div>
+              <div class="tp-foot">
+                <span>稍后处理 &nbsp;·&nbsp; ✓ 知道了</span>
+                <span class="tp-open-btn" id="sd-open-btn">在工作台查看 ↗</span>
+              </div>
+            </div>
+
+            <div class="win-taskbar">
+              <span>Windows 桌面 · 正常开发中</span>
+              <span class="tray-pill">● Shared Context (1 未读)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 3: FULL WORKBENCH INBOX REVIEW (17.2 - 34.0s) ==================== -->
+    <section class="scene" id="scene-wb">
+      <div class="wb-shell" id="wb-shell">
+        <div class="win-bar">
+          <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+          <div class="win-title">Shared Context 桌面工作台 · 同步给我（Inbox 审阅视图）</div>
+          <span class="chip chip-ok">● Sidecar 运行中 · 中央服在线</span>
+        </div>
+
+        <div class="wb-grid">
+          <!-- Left Inbox List -->
+          <div class="wb-list">
+            <div style="font-size:13px;font-weight:700;color:#94a3b8;padding:4px 4px;">同步给我（3）</div>
+            <div class="wb-item active">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span class="chip chip-ln">待处理</span>
+                <span class="chip chip-wf">变更包 2</span>
+              </div>
+              <div class="wb-item-title">连招窗口期调整与 SkillsTable 配表联动</div>
+              <div class="wb-item-sub">苏策 (EMP-2008) · 刚刚</div>
+            </div>
+            <div class="wb-item">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span class="chip chip-ok">已解决</span>
+                <span style="font-size:11.5px;color:#64748b;font-family:var(--font-mono)">昨日</span>
+              </div>
+              <div class="wb-item-title" style="color:#cbd5e1">护盾反伤公式边界确认</div>
+              <div class="wb-item-sub">林测 (EMP-3005)</div>
+            </div>
+            <div class="wb-item">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span class="chip chip-ok">已解决</span>
+                <span style="font-size:11.5px;color:#64748b;font-family:var(--font-mono)">2天前</span>
+              </div>
+              <div class="wb-item-title" style="color:#cbd5e1">客户端音效预制体缺失排查</div>
+              <div class="wb-item-sub">周工 (EMP-1012)</div>
+            </div>
+          </div>
+
+          <!-- Right Flagship Change Bundle Inspector -->
+          <div class="wb-detail">
+            <div class="wb-detail-hd">
+              <div>
+                <div style="display:flex;gap:8px;margin-bottom:5px;">
+                  <span class="chip chip-wf">双向协作</span>
+                  <span class="chip chip-cyan">代码变更包 · 2 文件 · 42 KB</span>
+                </div>
+                <h2>连招窗口期调整与 SkillsTable 配表联动，请审阅并补服务端校验</h2>
+              </div>
+              <span class="chip chip-ok">✓ 自动解包完成</span>
+            </div>
+
+            <!-- Flagship S2 Zero-Pollution Local Trial Merge Traffic Light -->
+            <div class="s2-banner" id="wb-s2">
+              <div class="s2-left">
+                <span class="chip chip-ok" style="font-size:13.5px;padding:5px 12px;">🟢 绿灯 · 可直接合入</span>
+                <span>本地无污染试合预演：2/2 补丁零冲突，工作区未修改任何字节</span>
+              </div>
+              <span style="font-family:var(--font-mono);font-size:13px;color:#6ee7b7;">git merge-file · 138ms</span>
+            </div>
+
+            <!-- Dual Side-by-Side DiffViewer + ExcelDiffTable -->
+            <div class="review-split">
+              <div class="panel-box" id="wb-code">
+                <div class="panel-hd">
+                  <span>代码补丁 · Lua/Combat/SkillCombo.lua</span>
+                  <span style="color:#7dd3fc">DiffViewer</span>
+                </div>
+                <div class="diff-lines">
+                  <div class="dl ctx">  local SkillTable = require("Config.SkillsTable")</div>
+                  <div class="dl ctx">  function SkillCombo:CanChain(skillId, elapsed)</div>
+                  <div class="dl ctx">      local cfg = SkillTable.Get(skillId)</div>
+                  <div class="dl ctx">      if not cfg then return false end</div>
+                  <div class="dl del">-     local window = 0.60  -- 旧版硬编码窗口</div>
+                  <div class="dl add">+     local window = cfg.ComboWindowSec or 0.85</div>
+                  <div class="dl add">+     if elapsed &gt; window then return false end</div>
+                  <div class="dl ctx">      return self:CheckEnergy(cfg.Cost)</div>
+                  <div class="dl ctx">  end</div>
+                </div>
+              </div>
+
+              <div class="panel-box" id="wb-excel">
+                <div class="panel-hd">
+                  <span>Excel 配表差异 · SkillsTable.xlsx</span>
+                  <span style="color:#6ee7b7">单元格级对比</span>
+                </div>
+                <table class="xl-tbl">
+                  <thead>
+                    <tr><th>行标识</th><th>技能名</th><th>ComboWindowSec 变更</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr class="xl-mod">
+                      <td>[~Row 101]</td>
+                      <td>寒冰斩</td>
+                      <td><span class="old-val">0.60</span> → <span class="new-val">0.85</span></td>
+                    </tr>
+                    <tr class="xl-mod">
+                      <td>[~Row 102]</td>
+                      <td>烈焰突刺</td>
+                      <td><span class="old-val">0.55</span> → <span class="new-val">0.75</span></td>
+                    </tr>
+                    <tr class="xl-add">
+                      <td>[+Row 105]</td>
+                      <td>疾风连刺</td>
+                      <td><span class="new-val">新增整行 (Window=0.90)</span></td>
+                    </tr>
+                    <tr class="xl-mod">
+                      <td>[~Row 108]</td>
+                      <td>旋风重斩</td>
+                      <td><span class="old-val">0.70</span> → <span class="new-val">0.95</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- One-Click CLI Launch Bar -->
+            <div class="launch-bar" id="wb-launch">
+              <div class="launch-opts">
+                <strong style="color:#fff;">一键启动 Agent 处理</strong>
+                <span class="fake-select">Codex CLI ▾</span>
+                <span class="fake-chk"><span class="chk-box">✓</span> 全权限免确认</span>
+                <span class="fake-chk"><span class="chk-box green">✓</span> 完成后自动回传</span>
+              </div>
+              <div class="launch-cta" id="wb-cta">▶ 立即启动接手</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 4: AUTO-REPLY & RESUME ORIGINAL SESSION (34.0 - 40.8s) ==================== -->
+    <section class="scene" id="scene-return">
+      <div class="dual-stage">
+        <!-- LEFT: Receiver's Visible CLI finishes & Auto-Replies -->
+        <div class="mac-win glow-green" id="rt-left">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">
+              <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+              <span>Codex CLI · 陈工本机已自动接手并完工</span>
+            </div>
+            <span class="chip chip-ok">auto_reply 已触发</span>
+          </div>
+          <div class="codex-subbar">
+            <div>demo-game-client · 真实工作区执行（全程留痕）</div>
+            <span style="color:#6ee7b7">EXIT 0 · 已回传</span>
+          </div>
+          <div class="stream">
+            <div class="tool-trace">
+              <span><span class="fn" style="color:#6ee7b7">✓ apply_change_bundle</span> · 已无冲突合入 Lua 补丁与配表变更</span>
+              <span class="ok">OK</span>
+            </div>
+            <div class="bundle-receipt" id="rt-work">
+              <strong>✓ 已按审阅要求完成补充与自检：</strong><br/>
+              1. 已在服务端 <code>ServerComboValidator.lua</code> 补齐 <code>ComboWindowSec</code> 范围防作弊校验（≤ 1.5s）<br/>
+              2. 已执行 <code>ExportTable.py</code> 导表与 <code>luac -p</code>（0 错），16/16 连招单测全通过<br/>
+              3. 已通过 <code>/collaboration/launch-finished</code> 将完整结论自动回传给苏策！
+            </div>
+
+            <div class="panel-box" style="border-color:rgba(52,211,153,0.34);">
+              <div class="panel-hd" style="color:#6ee7b7;">
+                <span>ServerComboValidator.lua · 服务端补齐改动</span>
+                <span>16/16 PASS</span>
+              </div>
+              <div class="diff-lines" style="font-size:13px;padding:8px 0;">
+                <div class="dl ctx">  function Validator:CheckComboWindow(cfg)</div>
+                <div class="dl add">+     assert(cfg.ComboWindowSec &gt; 0 and cfg.ComboWindowSec &lt;= 1.5,</div>
+                <div class="dl add">+         "combo_window_out_of_bounds")</div>
+                <div class="dl ctx">      return true</div>
+                <div class="dl ctx">  end</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- CENTER: Emerald Auto-Reply Beam -->
+        <div class="bridge-col">
+          <svg class="bridge-svg" viewBox="0 0 148 850">
+            <path d="M 0 425 L 148 425" fill="none" stroke="rgba(52,211,153,0.22)" stroke-width="3" />
+            <path id="rt-beam" d="M 0 425 L 148 425" fill="none" stroke="#34d399" stroke-width="5" stroke-dasharray="160" stroke-dashoffset="160" />
+          </svg>
+          <div class="hub-node green" id="rt-hub">
+            <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.2"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+            <div class="b-name">自动回传</div>
+            <div class="b-sub" style="color:#6ee7b7">续接原会话</div>
+          </div>
+        </div>
+
+        <!-- RIGHT: Sender A's Desktop Gets Reply Card -> One-Click Continue Original Session! -->
+        <div class="mac-win glow-green" id="rt-right">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">发起方电脑桌面 · EMP-2008（苏策）</div>
+            <span class="chip chip-ok">收到协作回传</span>
+          </div>
+          <div class="desktop-bg">
+            <div class="desktop-hint">
+              <span>点击「续接原会话」直接唤醒原来的 Codex 对话线程（th_combo_04），上下文无缝衔接</span>
+              <span class="chip chip-ok">continue_reply</span>
+            </div>
+
+            <div class="tauri-popup green" id="rt-popup">
+              <div class="tp-accent green"></div>
+              <div class="tp-hd">
+                <div class="tp-who">
+                  <div class="tp-av" style="background:rgba(16,185,129,0.22);border-color:rgba(52,211,153,0.5);color:#6ee7b7;">陈工</div>
+                  <span>陈工（EMP-1001）</span>
+                  <span class="chip chip-ok">协作回传</span>
+                </div>
+                <span style="font-family:var(--font-mono);font-size:12px;color:#6ee7b7;">via codex</span>
+              </div>
+              <div class="tp-body">
+                <div class="tp-title">回复：连招窗口期调整与 SkillsTable 配表联动</div>
+                <div class="tp-summary">已合入改动并补齐服务端防作弊校验，导表与 16/16 单测全部通过，你可以直接继续后续调优！</div>
+              </div>
+              <div class="tp-cli-strip" style="border-color:rgba(52,211,153,0.4);">
+                <div class="tp-pills">
+                  <span style="font-weight:700;color:#6ee7b7;">续接原会话</span>
+                  <span class="tp-pill-warn">全权限</span>
+                </div>
+                <div class="tp-pills">
+                  <span class="tp-agent-btn green">⚡ Codex (续接 th_combo_04)</span>
+                </div>
+              </div>
+              <div class="tp-foot">
+                <span>闭环耗时 ~45 秒 · 零手动拷贝</span>
+                <span class="tp-open-btn" style="background:#059669;">在工作台查看 ↗</span>
+              </div>
+            </div>
+
+            <div class="win-taskbar">
+              <span>Windows 桌面 · 原对话随时续接</span>
+              <span class="tray-pill" style="background:rgba(16,185,129,0.18);color:#6ee7b7;">✓ 协作已闭环</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 5: OUTRO / COVER (40.8 - 45.5s) ==================== -->
+    <section class="scene" id="scene-outro">
+      <div class="outro-badge" id="ot-badge">SHARED-CONTEXT · TEAM AI MESH</div>
+      <h1 class="outro-title" id="ot-title">
+        告别发压缩包、截图与口头对齐<br/>
+        <span class="grad">未提交现场一键投递，对方 AI 接力闭环回传</span>
+      </h1>
+      <div class="flow-pill" id="ot-pill">
+        <span style="color:#c7d2fe">零提交变更包</span>
+        <span style="color:#64748b">→</span>
+        <span style="color:#6ee7b7">S2 试合红绿灯</span>
+        <span style="color:#64748b">→</span>
+        <span style="color:#fde68a">Excel 单元格 Diff</span>
+        <span style="color:#64748b">→</span>
+        <span style="color:#7dd3fc">拉起 CLI 自动回传</span>
+      </div>
+      <div class="outro-foot" id="ot-foot">
+        一旦共享，所有人的电脑就像一台电脑 · 场景 04 / 零提交变更包与 AI 接力
+      </div>
+    </section>
+  </div>
+
+  <div class="subtitle-wrap">
+    <div id="subtitle"></div>
+  </div>
+
+  <div class="chapter-bar">
+    <div class="chap-seg"><div class="chap-fill" id="cf-0"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-1"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-2"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-3"></div></div>
+  </div>
+</div>
+
+<script>
+  const DURATION = 45.5;
+  window.SCENE_META = {
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    duration: DURATION,
+    keyframes: [
+      { name: "01-hook", t: 3.2 },
+      { name: "02-bundle-popup", t: 14.5 },
+      { name: "03-workbench-review", t: 31.8 },
+      { name: "04-autoreply-resume", t: 39.2 },
+      { name: "cover", t: 43.2 },
+    ],
+  };
+
+  const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+  const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+  const easeOutCubic = (x) => 1 - Math.pow(1 - clamp(x), 3);
+  const easeInOutCubic = (x) => {
+    x = clamp(x);
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  };
+  const easeOutBack = (x) => {
+    x = clamp(x);
+    const c1 = 1.45, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  };
+  const lerp = (a, b, p) => a + (b - a) * p;
+  const $ = (id) => document.getElementById(id);
+
+  function setReveal(el, p, dy = 18, scaleFrom = 0.985) {
+    const e = easeOutCubic(p);
+    el.style.opacity = e.toFixed(4);
+    el.style.transform = `translate3d(0, ${(1 - e) * dy}px, 0) scale(${lerp(scaleFrom, 1, e).toFixed(4)})`;
+  }
+
+  function setTypewriter(textEl, curEl, fullText, startT, endT, t) {
+    const rawP = (t - startT) / (endT - startT);
+    const count = Math.floor(clamp(rawP) * fullText.length);
+    textEl.textContent = fullText.slice(0, count);
+    const typing = rawP > 0 && rawP < 1.1;
+    curEl.style.display = typing ? "inline-block" : "none";
+    if (typing) curEl.style.opacity = Math.sin(t * 14) > -0.2 ? "1" : "0.15";
+  }
+
+  function sceneOpacity(t, start, end, fadeIn = 0.5, fadeOut = 0.5) {
+    if (t < start - 0.05 || t > end + 0.05) return 0;
+    return Math.min(easeOutCubic(invLerp(start, start + fadeIn, t)), easeOutCubic(1 - invLerp(end - fadeOut, end, t)));
+  }
+
+  const SEND_PROMPT = "把我本地对连招代码和配表的未提交改动打包同步给 EMP-1001，让他审阅并补上服务端校验";
+
+  const SUBTITLES = [
+    { a: 0.2, b: 4.8, html: '哪怕只是一条「同步给我」，背后也是 <span class="hl">零提交现场快照 + 跨机 AI 接力闭环</span>' },
+    { a: 5.1, b: 10.6, html: '本地改完代码和 Excel <span class="hl">不用 commit、不污染分支</span>，一句话打包未提交现场投递给同事' },
+    { a: 10.6, b: 17.0, html: '对方主窗缩在托盘也能 <span class="hl-cyan">右下角秒弹悬浮窗</span>，支持直接快捷拉起 CLI 或进工作台审阅' },
+    { a: 17.2, b: 22.8, html: '点进「同步给我」，系统自动无污染跑完 <span class="hl-green">S2 git merge-file 试合预演</span>，138ms 亮出绿灯' },
+    { a: 22.8, b: 28.8, html: '同屏直观审阅 <span class="hl-cyan">代码高亮 Diff 与 Excel 单元格增删改</span>，彻底告别盲猜二进制表改了哪几格' },
+    { a: 28.8, b: 33.8, html: '勾选「完成后自动回传」，点一下 <span class="hl-green">立即启动本机 Codex CLI</span> 带着完整上下文接手干活' },
+    { a: 34.0, b: 40.6, html: '对方 AI 改完并跑过校验后 <span class="hl-green">自动回传</span>，发起方弹窗一键「续接原会话」无缝继续推进' },
+  ];
+
+  window.renderAt = function renderAt(t) {
+    $("aurora-a").style.transform = `translate3d(${Math.sin(t * 0.34) * 38}px, ${Math.cos(t * 0.24) * 24}px, 0)`;
+    $("aurora-b").style.transform = `translate3d(${Math.cos(t * 0.3) * 36}px, ${Math.sin(t * 0.26) * 26}px, 0)`;
+
+    let chap = "零提交变更包与 AI 接力";
+    if (t >= 5.0 && t < 17.2) chap = "01 · 零提交打包 → 托盘秒弹悬浮窗";
+    else if (t >= 17.2 && t < 34.0) chap = "02 · S2 试合绿灯 + 代码/Excel Diff + 一键拉起 CLI";
+    else if (t >= 34.0 && t < 40.8) chap = "03 · 自动回传 → 一键续接原会话";
+    else if (t >= 40.8) chap = "跨机 AI 接力闭环";
+    $("hud-chapter").textContent = chap;
+
+    $("cf-0").style.width = `${invLerp(0, 5.0, t) * 100}%`;
+    $("cf-1").style.width = `${invLerp(5.0, 17.2, t) * 100}%`;
+    $("cf-2").style.width = `${invLerp(17.2, 34.0, t) * 100}%`;
+    $("cf-3").style.width = `${invLerp(34.0, 45.5, t) * 100}%`;
+
+    const activeSub = SUBTITLES.find((s) => t >= s.a && t < s.b);
+    const subEl = $("subtitle");
+    if (activeSub) {
+      const subOp = Math.min(
+        easeOutCubic(invLerp(activeSub.a, activeSub.a + 0.28, t)),
+        easeOutCubic(1 - invLerp(activeSub.b - 0.26, activeSub.b, t))
+      );
+      subEl.innerHTML = activeSub.html;
+      subEl.style.opacity = subOp.toFixed(4);
+      subEl.style.transform = `translate3d(0, ${(1 - subOp) * 10}px, 0)`;
+    } else {
+      subEl.style.opacity = "0";
+    }
+
+    // Gentle camera push-in onto the Workbench Inspector during S2 + Diff + CLI Launch!
+    let camScale = 1.0, camX = 0, camY = 0, zoomFactor = 0;
+    if (t >= 23.2 && t < 33.8) {
+      const zIn = easeInOutCubic(invLerp(23.2, 24.4, t));
+      const zOut = easeInOutCubic(invLerp(32.7, 33.8, t));
+      zoomFactor = zIn * (1 - zOut);
+      camScale = lerp(1.0, 1.08, zoomFactor);
+      camX = lerp(0, -68, zoomFactor);
+      camY = lerp(0, -14, zoomFactor);
+    }
+    $("camera").style.transform = `translate3d(${camX.toFixed(2)}px, ${camY.toFixed(2)}px, 0) scale(${camScale.toFixed(4)})`;
+    $("top-hud").style.opacity = (1 - zoomFactor).toFixed(4);
+    $("top-hud").style.transform = `translate3d(0, ${(-zoomFactor * 16).toFixed(1)}px, 0)`;
+
+    // SCENE 1: HOOK
+    const s1 = sceneOpacity(t, 0.0, 5.0, 0.45, 0.5);
+    $("scene-hook").style.opacity = s1.toFixed(4);
+    if (s1 > 0) {
+      setReveal($("hk-kicker"), invLerp(0.15, 0.8, t), 16);
+      setReveal($("hk-title"), invLerp(0.4, 1.2, t), 26);
+      setReveal($("hk-sub"), invLerp(0.85, 1.6, t), 18);
+      setReveal($("hk-old"), invLerp(1.5, 2.2, t), 24);
+      setReveal($("hk-new"), invLerp(1.9, 2.65, t), 24);
+    }
+
+    // SCENE 2: SEND BUNDLE -> FLOATING TAURI POPUP (5.0 - 17.2s)
+    const s2 = sceneOpacity(t, 5.0, 17.2, 0.5, 0.5);
+    $("scene-send").style.opacity = s2.toFixed(4);
+    if (s2 > 0) {
+      setReveal($("sd-left"), invLerp(5.0, 5.8, t), 20, 0.985);
+      setReveal($("sd-right"), invLerp(5.2, 6.0, t), 20, 0.985);
+      setReveal($("sd-hub"), invLerp(5.5, 6.2, t), 10, 0.92);
+      setReveal($("sd-wip"), invLerp(5.4, 6.1, t), 12);
+
+      setReveal($("sd-u1"), invLerp(5.9, 6.3, t), 12);
+      setTypewriter($("sd-u1-text"), $("sd-u1-cur"), SEND_PROMPT, 6.1, 9.2, t);
+      setReveal($("sd-t1"), invLerp(9.3, 9.9, t), 10);
+      setReveal($("sd-rcpt"), invLerp(10.0, 10.7, t), 14);
+
+      $("sd-beam").setAttribute("stroke-dashoffset", lerp(160, 0, easeInOutCubic(invLerp(9.8, 11.2, t))).toFixed(1));
+
+      // Floating Tauri notification card slides smoothly from bottom-right
+      const popP = invLerp(11.1, 12.1, t);
+      const popE = easeOutBack(popP);
+      $("sd-popup").style.opacity = clamp(popP * 1.4).toFixed(4);
+      $("sd-popup").style.transform = `translate3d(0, ${(1 - popE) * 46}px, 0) scale(${lerp(0.94, 1, popE).toFixed(4)})`;
+
+      // Highlight click on "在工作台查看" right before transition
+      const clickedOpen = t >= 15.6;
+      $("sd-open-btn").style.transform = clickedOpen ? "scale(0.96)" : "scale(1)";
+      $("sd-open-btn").style.background = clickedOpen ? "#059669" : "#4f46e5";
+      $("sd-open-btn").textContent = clickedOpen ? "正在定位详情…" : "在工作台查看 ↗";
+    }
+
+    // SCENE 3: WORKBENCH INBOX REVIEW (17.2 - 34.0s)
+    const s3 = sceneOpacity(t, 17.2, 34.0, 0.5, 0.5);
+    $("scene-wb").style.opacity = s3.toFixed(4);
+    if (s3 > 0) {
+      setReveal($("wb-shell"), invLerp(17.2, 18.0, t), 20, 0.98);
+      setReveal($("wb-s2"), invLerp(18.6, 19.4, t), 14, 0.98);
+      setReveal($("wb-code"), invLerp(20.6, 21.4, t), 18, 0.98);
+      setReveal($("wb-excel"), invLerp(21.6, 22.4, t), 18, 0.98);
+      setReveal($("wb-launch"), invLerp(26.2, 27.0, t), 14, 0.98);
+
+      const launched = t >= 29.8;
+      $("wb-launch").classList.toggle("launched", launched);
+      $("wb-cta").classList.toggle("done", launched);
+      $("wb-cta").textContent = launched ? "✓ 已拉起 Codex CLI（干完自动回传）" : "▶ 立即启动接手";
+    }
+
+    // SCENE 4: AUTO-REPLY -> RESUME ORIGINAL SESSION (34.0 - 40.8s)
+    const s4 = sceneOpacity(t, 34.0, 40.8, 0.5, 0.5);
+    $("scene-return").style.opacity = s4.toFixed(4);
+    if (s4 > 0) {
+      setReveal($("rt-left"), invLerp(34.0, 34.8, t), 20, 0.985);
+      setReveal($("rt-right"), invLerp(34.2, 35.0, t), 20, 0.985);
+      setReveal($("rt-hub"), invLerp(34.5, 35.2, t), 10, 0.92);
+      setReveal($("rt-work"), invLerp(34.6, 35.4, t), 14);
+
+      $("rt-beam").setAttribute("stroke-dashoffset", lerp(160, 0, easeInOutCubic(invLerp(35.4, 36.8, t))).toFixed(1));
+      const rpP = invLerp(36.7, 37.6, t);
+      const rpE = easeOutBack(rpP);
+      $("rt-popup").style.opacity = clamp(rpP * 1.4).toFixed(4);
+      $("rt-popup").style.transform = `translate3d(0, ${(1 - rpE) * 42}px, 0) scale(${lerp(0.94, 1, rpE).toFixed(4)})`;
+    }
+
+    // SCENE 5: OUTRO / COVER (40.8 - 45.5s)
+    const s5 = sceneOpacity(t, 40.8, 46.0, 0.55, 0.01);
+    $("scene-outro").style.opacity = s5.toFixed(4);
+    if (s5 > 0) {
+      setReveal($("ot-badge"), invLerp(40.9, 41.6, t), 18);
+      setReveal($("ot-title"), invLerp(41.2, 42.1, t), 26);
+      setReveal($("ot-pill"), invLerp(41.9, 42.7, t), 20, 0.95);
+      setReveal($("ot-foot"), invLerp(42.4, 43.1, t), 14);
+    }
+  };
+
+  window.renderAt(31.8);
+</script>
+</body>
+</html>

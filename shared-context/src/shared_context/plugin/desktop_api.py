@@ -1860,7 +1860,7 @@ class DesktopControlApi:
             return {"status": "unavailable", "error": str(exc)}
 
     def team_methods_check_anchors(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Run zero-LLM origin/HEAD anchor health check across local enabled workspaces (S4)."""
+        """Run zero-LLM origin/HEAD anchor health check across matching local workspaces (S4)."""
         project_id = str(body.get("project_id") or "").strip()
         try:
             call = self._broker_caller()
@@ -1874,7 +1874,16 @@ class DesktopControlApi:
             return {"status": "unavailable", "error": "无法拉取项目 Playbook 列表"}
 
         playbooks = list(listed.get("playbooks") or [])
-        all_reports: list[dict[str, Any]] = []
+        playbooks_by_project: dict[str, list[dict[str, Any]]] = {}
+        for pb in playbooks:
+            if not isinstance(pb, dict):
+                continue
+            pb_proj = str(pb.get("project_id") or project_id or "").strip()
+            if not pb_proj:
+                continue
+            playbooks_by_project.setdefault(pb_proj.casefold(), []).append(pb)
+
+        merged_reports: dict[str, dict[str, Any]] = {}
         scanned_workspaces: list[dict[str, Any]] = []
         for ws in self.sidecar.state.list_workspaces():
             if not ws.enabled or not ws.root_path:
@@ -1882,18 +1891,61 @@ class DesktopControlApi:
             ws_root = Path(ws.root_path)
             if not ws_root.is_dir():
                 continue
-            eval_res = evaluate_playbooks_anchor_health(ws_root, playbooks)
+            ws_proj = str(
+                self.sidecar._resolve_project_id_for_workspace(ws) or ws.workspace_id or ""
+            ).strip()
+            if project_id and ws_proj.casefold() != project_id.casefold():
+                continue
+            matched_playbooks = playbooks_by_project.get(ws_proj.casefold(), [])
+            if not matched_playbooks:
+                continue
+            eval_res = evaluate_playbooks_anchor_health(ws_root, matched_playbooks)
             scanned_workspaces.append(
                 {
                     "workspace_id": ws.workspace_id,
+                    "project_id": ws_proj,
                     "root_path": str(ws_root),
                     "status": eval_res.get("status"),
                     "ref_name": eval_res.get("ref_name", ""),
                     "missing_total": eval_res.get("missing_total", 0),
                 }
             )
-            if eval_res.get("status") == "ok":
-                all_reports.extend(eval_res.get("reports") or [])
+            if eval_res.get("status") != "ok":
+                continue
+            # Merge multi-repo results for the same project so a second workspace
+            # never overwrites a present/global anchor with a false missing report.
+            for rep in eval_res.get("reports") or []:
+                pb_id = str(rep.get("playbook_id") or "").strip()
+                if not pb_id:
+                    continue
+                slot = merged_reports.setdefault(
+                    pb_id,
+                    {
+                        "playbook_id": pb_id,
+                        "ref_name": str(rep.get("ref_name") or "origin/HEAD"),
+                        "present": set(),
+                        "global": set(),
+                        "missing": set(),
+                    },
+                )
+                slot["present"].update(rep.get("present_anchors") or [])
+                slot["global"].update(rep.get("global_anchors") or [])
+                slot["missing"].update(rep.get("missing_anchors") or [])
+
+        all_reports: list[dict[str, Any]] = []
+        for slot in merged_reports.values():
+            present_set = set(slot["present"])
+            global_set = set(slot["global"]) - present_set
+            missing_set = set(slot["missing"]) - present_set - global_set
+            all_reports.append(
+                {
+                    "playbook_id": slot["playbook_id"],
+                    "ref_name": slot["ref_name"],
+                    "present_anchors": sorted(present_set),
+                    "global_anchors": sorted(global_set),
+                    "missing_anchors": sorted(missing_set),
+                }
+            )
 
         central_res: dict[str, Any] = {}
         if all_reports:

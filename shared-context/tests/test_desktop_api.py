@@ -468,3 +468,90 @@ def test_desktop_api_team_bundle_preview_cli_launch_and_sse(
         bob_server.server_close()
         broker_server.shutdown()
         broker_server.server_close()
+
+
+def test_parse_design_outline_tolerant_of_trailing_sections_and_extra_pipes() -> None:
+    from shared_context.plugin.desktop_projections import parse_design_outline
+
+    md = (
+        "# 战斗技能设计\n\n"
+        "## 当前方案\n统一由配置表驱动。\n\n"
+        "## 演进过程\n\n"
+        "### 冷却与消耗\n"
+        "- 冷却计算｜客户端本地写死 → 统一读 Skill.xlsx｜避免双端不一致｜联调时更容易排查\n"
+        "这是一段补充说明，不应导致整份脉络丢失。\n"
+        "- 能量回复｜每秒固定 +10 → 按职业系数计算｜兼顾近战与远程手感\n\n"
+        "## 参考文档\n"
+        "- Assets/Docs/Combat.md\n"
+    )
+    outline = parse_design_outline(md)
+    assert len(outline) == 1
+    assert outline[0]["title"] == "冷却与消耗"
+    assert len(outline[0]["changes"]) == 2
+    assert outline[0]["changes"][0]["title"] == "冷却计算"
+    assert "避免双端不一致｜联调时更容易排查" == outline[0]["changes"][0]["reason"]
+    assert outline[0]["changes"][1]["title"] == "能量回复"
+
+
+def test_build_module_brief_multi_token_and_playbook_anchors() -> None:
+    from shared_context.plugin.desktop_projections import build_module_brief
+
+    workspace_data = {
+        "name": "qz_unity",
+        "items": [
+            {
+                "id": "d1",
+                "kind": "docs",
+                "title": "动画状态机规范",
+                "text": "所有角色动画必须走状态机导出脚本",
+                "feedback": {"archived": False},
+            },
+            {
+                "id": "d2",
+                "kind": "docs",
+                "title": "动画与音频同步约定",
+                "text": "关键帧事件触发音频播放",
+                "feedback": {"archived": False},
+            },
+            {
+                "id": "d3",
+                "kind": "docs",
+                "title": "已归档音频老规范",
+                "text": "废弃",
+                "feedback": {"archived": True},
+            },
+            {
+                "id": "ds1",
+                "kind": "designs",
+                "title": "音频总线混音架构",
+                "text": "从单轨切到 Wwise 分组混音",
+                "feedback": {"archived": False},
+            },
+            {
+                "id": "pb1",
+                "kind": "methods",
+                "playbook_id": "pb_app_1",
+                "title": "移动端逆向分析流程",
+                "owner_name": "张三",
+                "text": "快速梳理第三方包结构",
+                "triggers": ["拆解 App", "安装包结构"],
+                "tools_used": ["Tools/ExportAudioBank.py", "unityMCP:manage_scene"],
+                "skills_used": ["skills/app-unpack/SKILL.md"],
+                "error_signatures": ["cmd:ExportAudioBank.py|UnicodeDecodeError|gbk"],
+            },
+        ],
+    }
+
+    # Multi-word quick topic ("动画 音频"): dual-match ranks first, single-token matches still included
+    brief = build_module_brief(workspace_data, topic="动画 音频")
+    assert brief["status"] == "ok"
+    assert [r["id"] for r in brief["rules"]] == ["d2", "d1"]
+    assert [d["id"] for d in brief["designs"]] == ["ds1"]
+    assert brief["counts"] == {"rules": 2, "designs": 1, "methods": 0}
+
+    # Playbook anchor matching via triggers / tools_used / skills_used
+    pb_brief = build_module_brief(workspace_data, topic="拆解 App")
+    assert [m["id"] for m in pb_brief["methods"]] == ["pb1"]
+    tool_brief = build_module_brief(workspace_data, topic="ExportAudioBank")
+    assert [m["id"] for m in tool_brief["methods"]] == ["pb1"]
+

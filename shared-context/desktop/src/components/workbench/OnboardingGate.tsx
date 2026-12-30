@@ -1,15 +1,56 @@
-import React, { useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, Cpu, ShieldCheck, Sparkles, UserCheck } from "lucide-react";
-import { Badge, Button, Card, Input } from "@/components/ui/primitives";
-import { api } from "@/core/api";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Download,
+  FolderGit2,
+  Monitor,
+  Server,
+  ShieldCheck,
+  Sparkles,
+  UserCheck,
+} from "lucide-react";
+import { Badge, Button, Card, Input, StatusDot } from "@/components/ui/primitives";
+import { api, createDesktopShortcut, isTauriRuntime } from "@/core/api";
 import { useWorkbench } from "@/core/workbench-context";
 
+const ROLE_PRESETS = ["程序-Unity客户端", "程序-Lua/逻辑", "程序-服务端", "策划", "美术", "QA"];
+
+function formatOnboardingError(rawReason?: string, aiMessage?: string): string {
+  if (aiMessage && aiMessage.trim()) return aiMessage.trim();
+  const code = String(rawReason || "").trim();
+  if (!code) return "登记未完成，请检查工号格式与本机服务状态";
+  if (code.includes("user_id") || code.includes("format")) {
+    return "工号格式不正确，请输入 gz 加 4 或 5 位数字（例如 gz0012）";
+  }
+  if (code.includes("endpoint_revoked")) {
+    return "本机设备凭据已被中央服撤销，请先在「服务与状态」或设置中清理本地缓存后重试。";
+  }
+  if (code.includes("central") || code.includes("unreachable") || code.includes("timeout")) {
+    return "无法连接团队中央服，请确认内网连通且中央服在线后重试。";
+  }
+  return `登记失败：${code}`;
+}
+
 export function OnboardingGate() {
-  const { bootstrap, refreshAll, notify, openTab } = useWorkbench();
+  const {
+    bootstrap,
+    unityProjectHint,
+    refreshAll,
+    notify,
+    openTab,
+    updateInfo,
+    updating,
+    runHotUpdate,
+  } = useWorkbench();
+
   const [userId, setUserId] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [jobTitle, setJobTitle] = useState("");
   const [workspacePath, setWorkspacePath] = useState("");
+  const [enableInitialWorkspace, setEnableInitialWorkspace] = useState(true);
+  const [makeShortcut, setMakeShortcut] = useState(() => isTauriRuntime());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [sharedConflict, setSharedConflict] = useState<{
@@ -18,22 +59,48 @@ export function OnboardingGate() {
   } | null>(null);
 
   const detectedAgents = useMemo(() => bootstrap?.agents || [], [bootstrap?.agents]);
-  const [selectedAgents, setSelectedAgents] = useState<Record<string, boolean>>(() => {
+  const [selectedAgents, setSelectedAgents] = useState<Record<string, boolean>>({});
+  const agentsSyncedRef = useRef(false);
+  const workspacePrefilledRef = useRef(false);
+
+  // Sync detected agents whenever bootstrap finishes loading so installed Agents are pre-selected
+  useEffect(() => {
+    if (agentsSyncedRef.current || detectedAgents.length === 0) return;
+    agentsSyncedRef.current = true;
     const initial: Record<string, boolean> = {};
-    for (const a of bootstrap?.agents || []) {
-      initial[a.id] = a.detected || a.mcp_installed;
+    for (const a of detectedAgents) {
+      initial[a.id] = Boolean(a.detected || a.mcp_installed);
     }
-    return initial;
-  });
+    setSelectedAgents(initial);
+  }, [detectedAgents]);
+
+  // Auto-fill initial project directory when launched from Unity Tools/mcp服务
+  useEffect(() => {
+    if (workspacePrefilledRef.current || !unityProjectHint) return;
+    workspacePrefilledRef.current = true;
+    setWorkspacePath((prev) => prev || unityProjectHint);
+  }, [unityProjectHint]);
 
   const toggleAgent = (id: string) => {
     setSelectedAgents((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const cleanUid = userId.trim().toLowerCase();
+  const uidValid = /^gz\d{4,5}$/.test(cleanUid);
+  const centralReachable = Boolean(bootstrap?.central.reachable);
+  const centralConfigured = Boolean(bootstrap?.central.configured);
+
   const submit = async (confirmShared = false) => {
-    const cleanUid = userId.trim().toLowerCase();
-    if (!/^gz\d{4,5}$/.test(cleanUid)) {
+    if (!uidValid) {
       setError("请输入规范工号（格式为 gz 加 4 或 5 位数字，例如 gz0012）");
+      return;
+    }
+    if (!displayName.trim()) {
+      setError("请填写你的姓名或常用昵称，方便同事在收件箱与冲突雷达中识别");
+      return;
+    }
+    if (!jobTitle.trim()) {
+      setError("请选择或填写你的岗位（例如 程序-Unity客户端 / 策划 / 美术）");
       return;
     }
     setSubmitting(true);
@@ -42,12 +109,13 @@ export function OnboardingGate() {
       const agents = Object.entries(selectedAgents)
         .filter(([, on]) => on)
         .map(([id]) => id);
+      const effectiveWorkspace = enableInitialWorkspace ? workspacePath.trim() : "";
       const res = await api.onboarding({
         user_id: cleanUid,
         display_name: displayName.trim(),
         job_title: jobTitle.trim(),
         agents,
-        workspace_path: workspacePath.trim(),
+        workspace_path: effectiveWorkspace,
         confirm_shared_user_id: confirmShared,
       });
       if (res.status === "needs_user_confirmation") {
@@ -58,11 +126,25 @@ export function OnboardingGate() {
         return;
       }
       if (res.status !== "ok") {
-        setError(res.ai_message || res.reason || "登记未完成，请检查工号与本机服务状态");
+        setError(formatOnboardingError(res.reason, res.ai_message));
         return;
       }
+
+      if (makeShortcut && isTauriRuntime()) {
+        try {
+          await createDesktopShortcut();
+        } catch {
+          // best-effort shortcut creation
+        }
+      }
+
       setSharedConflict(null);
-      notify("成员登记完成，欢迎进入 Shared Context 工作台！", "success");
+      notify(
+        makeShortcut && isTauriRuntime()
+          ? `注册成功（${displayName.trim()} · ${cleanUid}），已创建桌面快捷方式！`
+          : `注册成功（${displayName.trim()} · ${cleanUid}），欢迎进入工作台！`,
+        "success",
+      );
       await refreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -72,65 +154,122 @@ export function OnboardingGate() {
   };
 
   return (
-    <div className="h-full w-full overflow-y-auto flex items-center justify-center p-8 bg-[var(--bg)]">
-      <Card className="w-full max-w-2xl p-7 space-y-6 shadow-2xl border-[var(--border-strong)]">
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent)] mb-1.5">
-              <Sparkles className="w-4 h-4" /> 首次启动引导 · 免密设备绑定
+    <div className="h-full w-full overflow-y-auto flex items-center justify-center p-6 sm:p-8 bg-[var(--bg)]">
+      <Card className="w-full max-w-2xl p-6 sm:p-7 space-y-5 shadow-2xl border-[var(--border-strong)]">
+        {/* Header & Environment Status */}
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent)]">
+              <Sparkles className="w-4 h-4" /> 新成员首次注册 · 免密设备绑定
             </div>
             <h1 className="text-[22px] font-semibold text-[var(--text)]">欢迎使用 Shared Context 工作台</h1>
-            <p className="text-[13.5px] text-[var(--text-muted)] mt-1.5 leading-relaxed">
-              无需设置密码。登记工号与基本信息后，工作台将自动复用本机设备凭据直连团队中央服。
+            <p className="text-[13px] text-[var(--text-muted)] leading-relaxed">
+              完成一次性身份注册后，工作台与本机 AI Agent 将自动通过本机设备凭据直连团队中央服，无需密码。
             </p>
           </div>
-          <Button size="sm" variant="ghost" onClick={() => openTab("services")}>
-            查看服务状态
-          </Button>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          <div>
-            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-              工号 <span className="text-[var(--danger)]">*</span>
-            </label>
-            <Input
-              value={userId}
-              onChange={(e) => setUserId(e.target.value)}
-              placeholder="如 gz0008"
-              className="font-mono"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-              姓名 / 昵称
-            </label>
-            <Input
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="方便同事在收件箱识别"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-              岗位
-            </label>
-            <Input
-              value={jobTitle}
-              onChange={(e) => setJobTitle(e.target.value)}
-              placeholder="程序 / 策划 / 美术"
-            />
+          <div className="flex items-center gap-2">
+            <Badge tone={centralReachable ? "success" : "warning"}>
+              <StatusDot tone={centralReachable ? "success" : "warning"} />
+              <Server className="w-3 h-3" />
+              {centralReachable ? "中央服在线" : centralConfigured ? "中央服未连通" : "本机模式"}
+            </Badge>
+            <Button size="xs" variant="ghost" onClick={() => openTab("services")}>
+              服务状态
+            </Button>
           </div>
         </div>
 
+        {/* Optional Update Nudge before registration */}
+        {updateInfo?.update_available && !updating && (
+          <div className="rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <Download className="w-4 h-4 text-[var(--accent)] shrink-0" />
+              <span className="text-[var(--text)] truncate">
+                检测到中央服已有更新版本 (Build #{updateInfo.remote?.build_number})，建议先更新再完成注册
+              </span>
+            </div>
+            <Button size="xs" variant="primary" onClick={() => void runHotUpdate()}>
+              立即更新
+            </Button>
+          </div>
+        )}
+
+        {/* Step 1: Identity */}
+        <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/40 p-4">
+          <div className="text-xs font-semibold text-[var(--text)] flex items-center gap-2">
+            <span className="w-5 h-5 rounded-full bg-[var(--accent)] text-white text-[11px] flex items-center justify-center">
+              1
+            </span>
+            填写你的团队身份（用于协作归属、收件箱投递与冲突雷达展示）
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                工号 <span className="text-[var(--danger)]">*</span>
+              </label>
+              <Input
+                value={userId}
+                onChange={(e) => setUserId(e.target.value)}
+                placeholder="如 gz0008"
+                className="font-mono"
+                autoFocus
+              />
+              {userId.trim() && !uidValid && (
+                <div className="text-[11px] text-[var(--warning)] mt-1">需为 gz + 4~5 位数字</div>
+              )}
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                姓名 / 昵称 <span className="text-[var(--danger)]">*</span>
+              </label>
+              <Input
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="如 张三"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                岗位 <span className="text-[var(--danger)]">*</span>
+              </label>
+              <Input
+                value={jobTitle}
+                onChange={(e) => setJobTitle(e.target.value)}
+                placeholder="程序 / 策划 / 美术"
+              />
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <span className="text-[11px] text-[var(--text-muted)] mr-1">快捷选择岗位：</span>
+            {ROLE_PRESETS.map((role) => (
+              <button
+                key={role}
+                type="button"
+                onClick={() => setJobTitle(role)}
+                className={`px-2 py-0.5 rounded-md text-[11px] border cursor-pointer transition-colors ${
+                  jobTitle === role
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                    : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)]"
+                }`}
+              >
+                {role}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Step 2: Agent MCP & Hook Setup */}
         <div className="space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-[13.5px] font-medium text-[var(--text)] inline-flex items-center gap-1.5">
-              <Cpu className="w-4 h-4 text-[var(--accent)]" /> 勾选需要接入 MCP & Hook 的本机 Agent
+            <span className="text-xs font-semibold text-[var(--text)] inline-flex items-center gap-2">
+              <span className="w-5 h-5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] flex items-center justify-center">
+                2
+              </span>
+              <Cpu className="w-3.5 h-3.5 text-[var(--accent)]" /> 自动接入本机 AI Agent（MCP & Hook）
             </span>
-            <span className="text-xs text-[var(--text-muted)]">后续可随时在「Agent 接入」调整</span>
+            <span className="text-[11px] text-[var(--text-muted)]">后续可随时在「Agent 接入」调整</span>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {detectedAgents.map((agent) => {
               const checked = Boolean(selectedAgents[agent.id]);
               return (
@@ -138,23 +277,23 @@ export function OnboardingGate() {
                   key={agent.id}
                   type="button"
                   onClick={() => toggleAgent(agent.id)}
-                  className={`flex items-center justify-between px-3.5 py-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
+                  className={`flex items-center justify-between px-3 py-2 rounded-lg border text-left cursor-pointer transition-colors ${
                     checked
                       ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                       : "border-[var(--border)] bg-[var(--bg)] hover:bg-[var(--surface-subtle)]"
                   }`}
                 >
                   <div className="min-w-0">
-                    <div className="text-[13.5px] font-medium text-[var(--text)] flex items-center gap-2">
+                    <div className="text-[13px] font-medium text-[var(--text)] flex items-center gap-2">
                       <span>{agent.name}</span>
                       {agent.detected && <Badge tone="success">已检测到</Badge>}
                     </div>
-                    <div className="text-xs text-[var(--text-muted)] mt-0.5">
-                      {agent.mcp_installed ? "MCP 已安装" : "将写入 MCP 与 Hook"}
+                    <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                      {agent.mcp_installed ? "MCP 已安装，将保持同步" : "注册时自动写入 MCP 与 Hook"}
                     </div>
                   </div>
                   <CheckCircle2
-                    className={`w-4.5 h-4.5 shrink-0 ${
+                    className={`w-4 h-4 shrink-0 ${
                       checked ? "text-[var(--accent)]" : "text-[var(--border-strong)]"
                     }`}
                   />
@@ -164,20 +303,54 @@ export function OnboardingGate() {
           </div>
         </div>
 
-        <div>
-          <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">
-            初始项目目录（可选）
-          </label>
-          <Input
-            value={workspacePath}
-            onChange={(e) => setWorkspacePath(e.target.value)}
-            placeholder="例如 F:\project\qz_luaworkspace（可留空，稍后在工作区设置中添加）"
-            className="font-mono"
-          />
+        {/* Step 3: Initial Workspace & Desktop Shortcut */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--text)] cursor-pointer">
+              <span className="w-5 h-5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] flex items-center justify-center">
+                3
+              </span>
+              <FolderGit2 className="w-3.5 h-3.5 text-[var(--accent)]" />
+              <span>启用初始项目目录（可选）</span>
+            </label>
+            {unityProjectHint && (
+              <Badge tone="accent">已自动识别当前 Unity 工程</Badge>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={enableInitialWorkspace}
+              onChange={(e) => setEnableInitialWorkspace(e.target.checked)}
+              className="cursor-pointer"
+              title="勾选后注册时自动启用下方目录"
+            />
+            <Input
+              value={workspacePath}
+              disabled={!enableInitialWorkspace}
+              onChange={(e) => setWorkspacePath(e.target.value)}
+              placeholder="例如 F:\project\qz_luaworkspace（可留空，稍后在工作区设置中添加）"
+              className="font-mono flex-1"
+            />
+          </div>
+
+          {isTauriRuntime() && (
+            <label className="flex items-center gap-2 pt-1 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={makeShortcut}
+                onChange={(e) => setMakeShortcut(e.target.checked)}
+                className="cursor-pointer"
+              />
+              <Monitor className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+              <span>同时在桌面创建「Shared Context 工作台」快捷方式（下次无需打开 Unity 即可直接启动）</span>
+            </label>
+          )}
         </div>
 
+        {/* Multi-device confirmation for returning users */}
         {sharedConflict && (
-          <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 space-y-2">
+          <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3.5 space-y-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--warning)]">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               该工号已绑定其他活跃设备
@@ -209,14 +382,14 @@ export function OnboardingGate() {
           </div>
         )}
 
-        <div className="flex items-center justify-between pt-2 border-t border-[var(--border)]">
-          <span className="text-[11px] text-[var(--text-muted)] inline-flex items-center gap-1">
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border)]">
+          <span className="text-[11px] text-[var(--text-muted)] inline-flex items-center gap-1.5">
             <ShieldCheck className="w-3.5 h-3.5 text-[var(--success)]" />
-            个人 API Key 仅存本机，永不上传中央服
+            源码正文默认不上传，个人 API Key 仅存本机
           </span>
           <Button variant="primary" size="md" loading={submitting} onClick={() => void submit(false)}>
-            <UserCheck className="w-3.5 h-3.5" />
-            完成登记并进入工作台
+            <UserCheck className="w-4 h-4" />
+            完成注册并进入工作台
           </Button>
         </div>
       </Card>

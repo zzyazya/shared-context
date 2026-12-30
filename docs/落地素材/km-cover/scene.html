@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, initial-scale=1.0" />
+<title>KM 封面 — 一旦共享，所有人的电脑就像一台电脑</title>
+<style>
+  :root {
+    --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px; height: 1080px; overflow: hidden;
+    background: #060912; color: #f8fafc;
+    font-family: var(--font-sans); -webkit-font-smoothing: antialiased;
+  }
+
+  #stage {
+    position: relative; width: 1920px; height: 1080px; overflow: hidden;
+    background: radial-gradient(ellipse 96% 80% at 50% 0%, #1a234a 0%, #070b15 68%);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 58px 86px; gap: 38px;
+  }
+
+  .bg-grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(148,163,184,0.06) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148,163,184,0.06) 1px, transparent 1px);
+    background-size: 56px 56px;
+    mask-image: radial-gradient(ellipse 90% 86% at 50% 48%, black 40%, transparent 100%);
+  }
+  .glow-l {
+    position: absolute; width: 820px; height: 560px; left: -120px; top: -120px; border-radius: 999px;
+    background: radial-gradient(circle, rgba(56,189,248,0.34), rgba(99,102,241,0.18) 60%, transparent);
+    filter: blur(120px);
+  }
+  .glow-r {
+    position: absolute; width: 860px; height: 560px; right: -120px; bottom: -140px; border-radius: 999px;
+    background: radial-gradient(circle, rgba(52,211,153,0.34), rgba(56,189,248,0.14) 60%, transparent);
+    filter: blur(120px);
+  }
+
+  .content {
+    position: relative; z-index: 10; width: 100%;
+    display: flex; flex-direction: column; align-items: center; text-align: center; gap: 32px;
+  }
+
+  .brand-badge {
+    display: inline-flex; align-items: center; gap: 16px;
+    padding: 14px 34px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.86); border: 2px solid rgba(56,189,248,0.52);
+    box-shadow: 0 12px 36px rgba(0,0,0,0.45);
+    font-family: var(--font-mono); font-size: 30px; font-weight: 800; letter-spacing: 0.06em; color: #7dd3fc;
+  }
+  .dot {
+    width: 16px; height: 16px; border-radius: 50%;
+    background: linear-gradient(135deg, #38bdf8, #34d399);
+    box-shadow: 0 0 18px rgba(52,211,153,0.95);
+  }
+
+  .title-block { display: flex; flex-direction: column; gap: 16px; }
+  .hero-main {
+    font-size: 108px; font-weight: 900; line-height: 1.12; letter-spacing: -0.02em; color: #ffffff;
+    text-shadow: 0 12px 40px rgba(0,0,0,0.55);
+  }
+  .hero-main .hl-red { color: #fda4af; }
+  .hero-main .hl-green {
+    background: linear-gradient(135deg, #38bdf8 0%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hero-sub {
+    font-size: 52px; font-weight: 800; line-height: 1.2; color: #cbd5e1;
+  }
+
+  /* Iconic Visual Contrast Bar (Readable even at 240x135 KM feed thumbnail!) */
+  .compare-panel {
+    width: 100%; max-width: 1700px;
+    display: grid; grid-template-columns: 0.92fr 104px 1.16fr; align-items: stretch;
+  }
+  .cmp-box {
+    border-radius: 26px; padding: 34px 38px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px;
+    box-shadow: 0 28px 72px rgba(0,0,0,0.55);
+  }
+  .cmp-box.old {
+    background: linear-gradient(145deg, rgba(52, 20, 34, 0.88), rgba(15, 21, 36, 0.94));
+    border: 2px solid rgba(251,113,133,0.48);
+  }
+  .cmp-box.new {
+    background: linear-gradient(145deg, rgba(14, 46, 52, 0.92), rgba(20, 28, 62, 0.95));
+    border: 2.5px solid rgba(52,211,153,0.68);
+    box-shadow: 0 28px 80px rgba(52,211,153,0.22);
+  }
+
+  .cmp-tag {
+    font-size: 28px; font-weight: 800; letter-spacing: 0.03em;
+    display: inline-flex; align-items: center; gap: 10px;
+  }
+  .cmp-box.old .cmp-tag { color: #fda4af; }
+  .cmp-box.new .cmp-tag { color: #6ee7b7; }
+
+  .chain {
+    display: flex; align-items: center; justify-content: center; gap: 14px;
+    font-family: var(--font-mono); font-weight: 900;
+  }
+  .node {
+    padding: 14px 24px; border-radius: 16px; font-size: 38px;
+  }
+  .node.dim {
+    background: rgba(255,255,255,0.07); border: 1.5px solid rgba(251,113,133,0.4); color: #fecdd3;
+  }
+  .node.ai-glow {
+    background: linear-gradient(135deg, rgba(56,189,248,0.28), rgba(52,211,153,0.28));
+    border: 2px solid #34d399; color: #ffffff;
+    box-shadow: 0 0 28px rgba(52,211,153,0.4);
+  }
+  .node.human {
+    background: rgba(129,140,248,0.2); border: 1.5px solid rgba(129,140,248,0.55); color: #e0e7ff;
+  }
+  .arr { font-size: 36px; color: #94a3b8; font-weight: 900; }
+  .arr.glow { color: #34d399; font-size: 44px; }
+
+  .cmp-desc { font-size: 28px; font-weight: 600; color: #cbd5e1; }
+  .cmp-box.new .cmp-desc { color: #d1fae5; }
+
+  .mid-arrow { display: flex; align-items: center; justify-content: center; }
+  .mid-orb {
+    width: 72px; height: 72px; border-radius: 50%;
+    background: linear-gradient(135deg, #38bdf8, #34d399);
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 0 40px rgba(56,189,248,0.65);
+  }
+
+  /* Bottom 4 Giant Pillars */
+  .pillars {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 22px; width: 100%; max-width: 1700px;
+  }
+  .pillar {
+    padding: 20px 22px; border-radius: 18px;
+    background: rgba(15, 23, 42, 0.88); border: 1.5px solid rgba(148,163,184,0.26);
+    display: flex; align-items: center; justify-content: center; gap: 14px;
+    font-size: 32px; font-weight: 800; color: #f8fafc;
+    box-shadow: 0 14px 36px rgba(0,0,0,0.42);
+  }
+  .pillar.p1 { border-bottom: 4px solid #818cf8; }
+  .pillar.p2 { border-bottom: 4px solid #38bdf8; }
+  .pillar.p3 { border-bottom: 4px solid #34d399; }
+  .pillar.p4 { border-bottom: 4px solid #fbbf24; }
+  .p-dot { width: 14px; height: 14px; border-radius: 50%; flex-shrink: 0; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg-grid"></div>
+  <div class="glow-l"></div>
+  <div class="glow-r"></div>
+
+  <div class="content">
+    <div class="brand-badge">
+      <span class="dot"></span>
+      <span>SHARED-CONTEXT · 团队级 AI 协作总线</span>
+    </div>
+
+    <div class="title-block">
+      <h1 class="hero-main">从 <span class="hl-red">AI-A-B-AI</span> 到 <span class="hl-green">AI 面对 AI</span></h1>
+      <div class="hero-sub">团队级 AI 上下文共享与跨机协作 · 减少研发沟通摩擦</div>
+    </div>
+
+    <div class="compare-panel">
+      <div class="cmp-box old">
+        <div class="cmp-tag">✕ 传统单机 AI 孤岛（高摩擦）</div>
+        <div class="chain">
+          <span class="node dim">AI</span>
+          <span class="arr">→</span>
+          <span class="node dim">人 A</span>
+          <span class="arr">→</span>
+          <span class="node dim">人 B</span>
+          <span class="arr">→</span>
+          <span class="node dim">AI</span>
+        </div>
+        <div class="cmp-desc">口述转述失真 · 撞表撞代码 · 重复踩坑</div>
+      </div>
+
+      <div class="mid-arrow">
+        <div class="mid-orb">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#060912" stroke-width="3"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        </div>
+      </div>
+
+      <div class="cmp-box new">
+        <div class="cmp-tag">✓ Shared-Context 跨机协作（零源码上传）</div>
+        <div class="chain">
+          <span class="node human">人 A</span>
+          <span class="arr glow">↔</span>
+          <span class="node ai-glow">AI</span>
+          <span class="arr glow">⇄</span>
+          <span class="node ai-glow">AI</span>
+          <span class="arr glow">↔</span>
+          <span class="node human">人 B</span>
+        </div>
+        <div class="cmp-desc">自动同步上下文 · 显式授权直连 · 源码不出本机</div>
+      </div>
+    </div>
+
+    <div class="pillars">
+      <div class="pillar p1"><span class="p-dot" style="background:#818cf8;"></span><span>大佬专家分身</span></div>
+      <div class="pillar p2"><span class="p-dot" style="background:#38bdf8;"></span><span>一键团队预测</span></div>
+      <div class="pillar p3"><span class="p-dot" style="background:#34d399;"></span><span>隔空 AI 修 Bug</span></div>
+      <div class="pillar p4"><span class="p-dot" style="background:#fbbf24;"></span><span>62ms 防撞表</span></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  window.SCENE_META = {
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    duration: 1.0,
+    keyframes: [{ name: "cover", t: 0.5 }],
+  };
+  window.renderAt = function () {};
+</script>
+</body>
+</html>

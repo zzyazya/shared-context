@@ -64,6 +64,7 @@ def build(output: Path, *, skip_compile: bool = False) -> Path:
         "schema": "shared_context_workbench_release.v1",
         "version": __version__,
         "build_number": time.time_ns(),
+        "built_at_epoch": int(time.time()),
         "platform": "win-x64",
         "executable": "shared-context-workbench.exe",
         "files": files,

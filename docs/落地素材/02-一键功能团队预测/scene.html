@@ -1,0 +1,1221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, initial-scale=1.0" />
+<title>EP02 — 一键功能团队预测：单窗口扇出策划/程序/测试三端联合预演</title>
+<style>
+  :root {
+    --bg: #070a12;
+    --surface: rgba(15, 21, 36, 0.94);
+    --agent-bg: #0d1017;
+    --agent-bar: #111520;
+    --agent-bubble: #1d2332;
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #8b9bb4;
+    --indigo: #818cf8;
+    --indigo-bright: #a5b4fc;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px; height: 1080px; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: var(--font-sans); -webkit-font-smoothing: antialiased;
+  }
+
+  #stage {
+    position: relative; width: 1920px; height: 1080px; overflow: hidden;
+    background: radial-gradient(ellipse 92% 70% at 50% 0%, #101b36 0%, #070a12 68%);
+  }
+
+  .bg-grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(148,163,184,0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148,163,184,0.045) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 86% 80% at 50% 45%, black 35%, transparent 100%);
+  }
+
+  .aurora {
+    position: absolute; border-radius: 999px; filter: blur(120px);
+    pointer-events: none; will-change: transform, opacity;
+  }
+  #aurora-a {
+    width: 820px; height: 520px; left: -120px; top: -140px;
+    background: radial-gradient(circle, rgba(99,102,241,0.3), rgba(56,189,248,0.12) 60%, transparent);
+  }
+  #aurora-b {
+    width: 780px; height: 520px; right: -100px; bottom: -140px;
+    background: radial-gradient(circle, rgba(52,211,153,0.22), rgba(56,189,248,0.1) 60%, transparent);
+  }
+  #aurora-c {
+    width: 720px; height: 480px; left: 600px; top: -160px;
+    background: radial-gradient(circle, rgba(251,191,36,0.2), rgba(129,140,248,0.12) 60%, transparent);
+    opacity: 0;
+  }
+
+  .svg-ic { width: 18px; height: 18px; display: inline-block; vertical-align: -3px; flex-shrink: 0; }
+  .svg-ic-lg { width: 26px; height: 26px; }
+  .svg-ic-sm { width: 14px; height: 14px; vertical-align: -2px; }
+
+  #camera {
+    position: absolute; inset: 0;
+    transform-origin: 50% 50%; will-change: transform;
+  }
+
+  .scene { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+
+  /* Top HUD */
+  .top-hud {
+    position: absolute; top: 26px; left: 50px; right: 50px;
+    display: flex; align-items: center; justify-content: space-between;
+    z-index: 40; will-change: opacity, transform;
+  }
+  .brand-pill {
+    display: inline-flex; align-items: center; gap: 12px;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.82); border: 1px solid rgba(148, 163, 184, 0.2);
+    backdrop-filter: blur(12px); font-size: 16px; font-weight: 600;
+    letter-spacing: 0.04em; color: var(--text-2);
+  }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: linear-gradient(135deg, #818cf8, #34d399);
+    box-shadow: 0 0 12px rgba(129,140,248,0.85);
+  }
+  .ep-tag {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.82); border: 1px solid rgba(148, 163, 184, 0.2);
+    font-size: 16px; color: var(--muted); font-family: var(--font-mono);
+  }
+  .ep-tag strong { color: var(--cyan); font-weight: 700; }
+
+  /* Shared Window Chrome */
+  .mac-win {
+    display: flex; flex-direction: column;
+    border-radius: 20px; background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 28px 80px rgba(0,0,0,0.62), inset 0 1px 0 rgba(255,255,255,0.08);
+    overflow: hidden; position: relative;
+  }
+  .mac-win.agent-app { background: var(--agent-bg); border-color: rgba(148,163,184,0.22); }
+  .mac-win.glow-cyan { border-color: rgba(56,189,248,0.52); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 38px rgba(56,189,248,0.18); }
+  .mac-win.glow-gold { border-color: rgba(251,191,36,0.55); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 36px rgba(251,191,36,0.18); }
+  .mac-win.glow-indigo { border-color: rgba(129,140,248,0.55); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 36px rgba(99,102,241,0.2); }
+  .mac-win.glow-green { border-color: rgba(52,211,153,0.55); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 36px rgba(52,211,153,0.18); }
+
+  .win-bar {
+    height: 48px; padding: 0 18px;
+    background: var(--agent-bar);
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+  }
+  .win-dots { display: flex; gap: 7px; align-items: center; }
+  .win-dot { width: 11px; height: 11px; border-radius: 50%; }
+  .win-dot.r { background: #ef4444; opacity: 0.78; }
+  .win-dot.y { background: #f59e0b; opacity: 0.78; }
+  .win-dot.g { background: #10b981; opacity: 0.78; }
+  .win-title { font-size: 15.5px; font-weight: 600; color: var(--text-2); display: flex; align-items: center; gap: 8px; }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 7px;
+    font-size: 12.5px; font-weight: 700; font-family: var(--font-mono); white-space: nowrap;
+  }
+  .chip-wf { background: rgba(99,102,241,0.2); color: #c7d2fe; border: 1px solid rgba(129,140,248,0.38); }
+  .chip-ln { background: rgba(251,191,36,0.18); color: #fde68a; border: 1px solid rgba(251,191,36,0.44); }
+  .chip-ok { background: rgba(52,211,153,0.16); color: #6ee7b7; border: 1px solid rgba(52,211,153,0.44); }
+  .chip-bad { background: rgba(251,113,133,0.18); color: #fda4af; border: 1px solid rgba(251,113,133,0.44); }
+  .chip-cyan { background: rgba(56,189,248,0.18); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.42); }
+
+  /* ==================== SCENE 1: HERO HOOK ==================== */
+  #scene-hook {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 0 120px; text-align: center;
+  }
+  .hook-kicker {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 10px 22px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.44);
+    color: #7dd3fc; font-size: 20px; font-weight: 600; letter-spacing: 0.05em; margin-bottom: 28px;
+  }
+  .hook-title {
+    font-size: 74px; font-weight: 800; line-height: 1.18; letter-spacing: -0.02em;
+    background: linear-gradient(180deg, #ffffff 10%, #cbd5e1 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: 22px;
+  }
+  .hook-title .accent {
+    background: linear-gradient(135deg, #fbbf24 0%, #38bdf8 50%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hook-sub {
+    font-size: 29px; color: var(--text-2); font-weight: 500; line-height: 1.5;
+    max-width: 1380px; margin-bottom: 52px;
+  }
+  .compare-row { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; width: 1480px; }
+  .compare-card {
+    text-align: left; padding: 28px 34px; border-radius: 22px;
+    border: 1px solid var(--border); background: var(--surface);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+  }
+  .compare-card.old {
+    border-color: rgba(251, 113, 133, 0.3);
+    background: linear-gradient(145deg, rgba(32, 18, 28, 0.85), rgba(15, 21, 36, 0.88));
+  }
+  .compare-card.new {
+    border-color: rgba(52, 211, 153, 0.44);
+    background: linear-gradient(145deg, rgba(16, 36, 40, 0.88), rgba(17, 24, 46, 0.92));
+    box-shadow: 0 24px 70px rgba(52, 211, 153, 0.14);
+  }
+  .compare-label { font-size: 18px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; gap: 10px; }
+  .compare-card.old .compare-label { color: var(--rose); }
+  .compare-card.new .compare-label { color: var(--emerald); }
+  .compare-text { font-size: 23px; line-height: 1.55; color: var(--text); font-weight: 500; }
+
+  /* ==================== SCENE 2: 1 -> 3 FAN-OUT ==================== */
+  .fanout-stage {
+    position: absolute; left: 48px; right: 48px; top: 96px; bottom: 118px;
+    display: grid; grid-template-columns: 880px 190px 1fr; align-items: stretch;
+  }
+
+  /* Authentic Codex Elements */
+  .codex-body {
+    flex: 1; display: flex; flex-direction: column; min-height: 0; background: var(--agent-bg);
+  }
+  .codex-subbar {
+    height: 38px; padding: 0 20px; border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; color: #94a3b8; font-family: var(--font-mono); flex-shrink: 0;
+  }
+  .codex-subbar strong { color: #f1f5f9; font-family: var(--font-sans); }
+  .codex-stream {
+    flex: 1; padding: 18px 22px 10px; display: flex; flex-direction: column; gap: 13px; overflow: hidden;
+  }
+  .wip-strip {
+    padding: 10px 14px; border-radius: 11px;
+    background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.28);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    font-size: 13.5px; color: #bae6fd;
+  }
+  .wip-strip code { font-family: var(--font-mono); color: #7dd3fc; font-weight: 700; }
+
+  .real-user-msg {
+    align-self: flex-end; max-width: 94%;
+    padding: 12px 18px; border-radius: 18px;
+    background: var(--agent-bubble); border: 1px solid rgba(255,255,255,0.12);
+    color: #f8fafc; font-size: 16.5px; line-height: 1.52; font-weight: 500;
+  }
+  .at-tag {
+    display: inline-block; padding: 1px 7px; margin-right: 6px; border-radius: 6px;
+    background: rgba(56, 189, 248, 0.2); border: 1px solid rgba(56, 189, 248, 0.48);
+    color: #7dd3fc; font-family: var(--font-mono); font-size: 14.5px; font-weight: 700;
+  }
+  .cursor-blink {
+    display: inline-block; width: 2.5px; height: 18px; background: #38bdf8;
+    vertical-align: -3px; margin-left: 2px;
+  }
+
+  .dispatch-box {
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .tool-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 14px; border-radius: 10px;
+    background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.09);
+    font-family: var(--font-mono); font-size: 13px; color: #cbd5e1;
+  }
+  .tool-row.gold { border-left: 3px solid #fbbf24; }
+  .tool-row.indigo { border-left: 3px solid #818cf8; }
+  .tool-row.green { border-left: 3px solid #34d399; }
+  .tool-row .fn { color: #7dd3fc; font-weight: 700; }
+
+  .agent-composer {
+    margin: 0 18px 15px; padding: 10px 14px; border-radius: 13px;
+    background: #141926; border: 1px solid rgba(255,255,255,0.11);
+    display: flex; flex-direction: column; gap: 7px; flex-shrink: 0;
+  }
+  .composer-placeholder { font-size: 13px; color: #64748b; }
+  .composer-footer { display: flex; align-items: center; justify-content: space-between; }
+  .composer-chips { display: flex; gap: 8px; font-family: var(--font-mono); font-size: 11.5px; color: #94a3b8; }
+  .c-chip { padding: 3px 8px; border-radius: 6px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); }
+  .c-chip.on { color: #6ee7b7; border-color: rgba(52,211,153,0.34); background: rgba(16,185,129,0.08); }
+  .send-btn { width: 28px; height: 28px; border-radius: 8px; background: #0284c7; display: flex; align-items: center; justify-content: center; }
+
+  /* Center Fan-Out SVG */
+  .fan-bridge {
+    position: relative; display: flex; align-items: center; justify-content: center;
+  }
+  .fan-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .hub-node {
+    z-index: 5; width: 122px; padding: 15px 8px; border-radius: 18px;
+    background: rgba(13, 20, 36, 0.96); border: 1.5px solid rgba(56, 189, 248, 0.62);
+    box-shadow: 0 0 40px rgba(56, 189, 248, 0.34); text-align: center;
+  }
+  .hub-node .b-name { font-size: 13.5px; font-weight: 800; color: #fff; margin-top: 5px; }
+  .hub-node .b-sub { font-size: 11px; color: #7dd3fc; margin-top: 2px; font-family: var(--font-mono); }
+
+  /* Right Column: 3 Colleague Floating Notifier Popups */
+  .peers-col {
+    display: flex; flex-direction: column; justify-content: space-between; gap: 18px;
+  }
+  .notifier-card {
+    flex: 1; border-radius: 18px;
+    background: rgba(15, 21, 36, 0.95); border: 1px solid rgba(148,163,184,0.2);
+    box-shadow: 0 20px 56px rgba(0,0,0,0.58); overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+  .notifier-top-bar { height: 4px; width: 100%; }
+  .notifier-top-bar.gold { background: linear-gradient(90deg, #f59e0b, #fbbf24, #fb7185); }
+  .notifier-top-bar.indigo { background: linear-gradient(90deg, #6366f1, #38bdf8); }
+  .notifier-top-bar.green { background: linear-gradient(90deg, #10b981, #34d399, #38bdf8); }
+  .notifier-body {
+    flex: 1; padding: 16px 20px; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+  }
+  .notif-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .notif-who { display: flex; align-items: center; gap: 10px; }
+  .mini-av {
+    width: 36px; height: 36px; border-radius: 10px; font-size: 14px; font-weight: 800; color: #fff;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .mini-av.gold { background: linear-gradient(135deg, #f59e0b, #ea580c); }
+  .mini-av.indigo { background: linear-gradient(135deg, #6366f1, #0284c7); }
+  .mini-av.green { background: linear-gradient(135deg, #059669, #0891b2); }
+  .notif-who h4 { font-size: 17px; font-weight: 700; color: #fff; }
+  .notif-who span { font-size: 12.5px; color: var(--muted); font-family: var(--font-mono); }
+  .notif-task { font-size: 15.5px; color: #e2e8f0; line-height: 1.5; }
+  .notif-task code { font-family: var(--font-mono); font-size: 13.5px; color: #7dd3fc; background: rgba(15,23,42,0.9); padding: 1px 6px; border-radius: 5px; }
+  .notif-actions {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.07); font-size: 12.5px;
+  }
+  .notif-btn {
+    padding: 5px 12px; border-radius: 8px; font-weight: 700; font-size: 12.5px;
+    background: rgba(56,189,248,0.18); border: 1px solid rgba(56,189,248,0.45); color: #bae6fd;
+  }
+  .notif-btn.gold { background: rgba(245,158,11,0.2); border-color: rgba(251,191,36,0.5); color: #fde68a; }
+  .notif-btn.green { background: rgba(16,185,129,0.2); border-color: rgba(52,211,153,0.5); color: #a7f3d0; }
+
+  /* ==================== SCENE 3: 3-COLUMN PARALLEL LOCAL AI VERIFICATION ==================== */
+  .tri-stage {
+    position: absolute; left: 48px; right: 48px; top: 96px; bottom: 118px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .tri-banner {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 22px; border-radius: 14px;
+    background: rgba(15, 22, 38, 0.9); border: 1px solid rgba(148,163,184,0.2);
+  }
+  .tri-banner .tb-left { display: flex; align-items: center; gap: 12px; font-size: 18px; font-weight: 700; color: #f8fafc; }
+  .tri-grid {
+    flex: 1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; min-height: 0;
+  }
+  .peer-win-body {
+    flex: 1; padding: 18px 20px; display: flex; flex-direction: column; gap: 13px; overflow: hidden;
+  }
+  .env-pill-row {
+    display: flex; flex-wrap: wrap; gap: 7px; font-family: var(--font-mono); font-size: 12px;
+  }
+  .env-pill {
+    padding: 4px 9px; border-radius: 7px; background: rgba(255,255,255,0.045);
+    border: 1px solid rgba(255,255,255,0.1); color: #94a3b8;
+  }
+
+  /* Mini Excel Cell Table inside Designer PC */
+  .mini-excel {
+    border-radius: 11px; border: 1px solid rgba(251,191,36,0.34);
+    background: #0a0e17; overflow: hidden; font-family: var(--font-mono); font-size: 13px;
+  }
+  .mini-excel-hd {
+    padding: 7px 12px; background: rgba(251,191,36,0.1);
+    border-bottom: 1px solid rgba(251,191,36,0.22);
+    color: #fde68a; font-weight: 700; display: flex; justify-content: space-between;
+  }
+  .xl-grid { width: 100%; border-collapse: collapse; }
+  .xl-grid th, .xl-grid td {
+    padding: 7px 10px; border-bottom: 1px solid rgba(255,255,255,0.06); text-align: left;
+  }
+  .xl-grid th { color: #94a3b8; font-size: 11.5px; background: rgba(255,255,255,0.02); }
+  .xl-grid td { color: #e2e8f0; }
+  .xl-hot { background: rgba(244, 63, 94, 0.22); color: #fda4af !important; font-weight: 700; }
+
+  /* S2 Probe Card inside Client PC */
+  .probe-card {
+    border-radius: 11px; border: 1px solid rgba(129,140,248,0.34);
+    background: #0a0e17; padding: 13px 15px; display: flex; flex-direction: column; gap: 9px;
+    font-size: 13.5px;
+  }
+  .probe-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; border-radius: 8px; background: rgba(255,255,255,0.03);
+  }
+  .probe-row code { font-family: var(--font-mono); color: #cbd5e1; font-size: 12.5px; }
+
+  /* QA Dialogue inside Tester PC */
+  .qa-dialog {
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .qa-q {
+    align-self: flex-end; max-width: 94%; padding: 9px 13px; border-radius: 13px;
+    background: #1d2332; border: 1px solid rgba(255,255,255,0.1);
+    font-size: 14px; color: #f8fafc; line-height: 1.48;
+  }
+  .qa-a {
+    padding: 11px 14px; border-radius: 11px;
+    background: rgba(16,185,129,0.08); border: 1px solid rgba(52,211,153,0.3);
+    font-size: 13.8px; color: #d1fae5; line-height: 1.5;
+  }
+
+  /* Alert Finding Box & Auto-Reply Footer */
+  .mini-trace {
+    display: flex; align-items: center; gap: 7px;
+    padding: 7px 11px; border-radius: 9px;
+    background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.08);
+    font-family: var(--font-mono); font-size: 12px; color: #94a3b8;
+  }
+  .mini-trace .fn { color: #7dd3fc; font-weight: 700; }
+  .mini-trace .fn.gold { color: #fcd34d; }
+  .mini-trace .fn.green { color: #6ee7b7; }
+  .prev-bubble {
+    align-self: flex-end; max-width: 88%;
+    padding: 9px 16px; border-radius: 15px;
+    background: rgba(29, 35, 50, 0.55); border: 1px solid rgba(255,255,255,0.07);
+    color: #94a3b8; font-size: 14px;
+  }
+  .verify-strip {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 9px 14px; border-radius: 10px;
+    background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.09);
+    font-family: var(--font-mono); font-size: 13px; color: #cbd5e1;
+  }
+  .finding-alert {
+    padding: 12px 15px; border-radius: 12px;
+    background: linear-gradient(135deg, rgba(244,63,94,0.15), rgba(245,158,11,0.1));
+    border: 1.5px solid rgba(251,113,133,0.48);
+    color: #ffe4e6; font-size: 14.5px; line-height: 1.5;
+  }
+  .finding-alert strong { color: #fda4af; }
+  .reply-done {
+    margin-top: auto;
+    padding: 10px 14px; border-radius: 11px;
+    background: rgba(16,185,129,0.14); border: 1px solid rgba(52,211,153,0.45);
+    color: #6ee7b7; font-size: 13.5px; font-weight: 700;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+
+  /* ==================== SCENE 4: 3 -> 1 FAN-IN BACK TO ORIGINAL WINDOW ==================== */
+  .fanin-stage {
+    position: absolute; left: 48px; right: 48px; top: 96px; bottom: 118px;
+    display: grid; grid-template-columns: 500px 140px 1fr; align-items: stretch;
+  }
+  .returns-col { display: flex; flex-direction: column; justify-content: space-between; gap: 16px; }
+  .ret-card {
+    flex: 1; padding: 16px 19px; border-radius: 16px;
+    background: var(--surface); border: 1px solid var(--border);
+    box-shadow: 0 18px 46px rgba(0,0,0,0.5);
+    display: flex; flex-direction: column; justify-content: space-between; gap: 8px;
+  }
+  .ret-card.gold { border-color: rgba(251,191,36,0.55); background: linear-gradient(145deg, rgba(44,32,18,0.9), rgba(15,21,36,0.94)); }
+  .ret-card.indigo { border-color: rgba(129,140,248,0.55); background: linear-gradient(145deg, rgba(28,32,64,0.9), rgba(15,21,36,0.94)); }
+  .ret-card.green { border-color: rgba(52,211,153,0.55); background: linear-gradient(145deg, rgba(16,42,38,0.9), rgba(15,21,36,0.94)); }
+  .ret-title { font-size: 17px; font-weight: 700; color: #fff; display: flex; align-items: center; justify-content: space-between; }
+  .ret-desc { font-size: 14.5px; color: var(--text-2); line-height: 1.5; }
+
+  .code-diff {
+    border-radius: 11px; background: #090c12; border: 1px solid rgba(255,255,255,0.11);
+    overflow: hidden; font-family: var(--font-mono); font-size: 13.5px;
+  }
+  .code-diff-hd {
+    padding: 7px 14px; background: #121723; border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex; justify-content: space-between; color: #94a3b8; font-size: 12.5px;
+  }
+  .diff-line {
+    padding: 5px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; line-height: 1.45;
+  }
+  .diff-line.del { background: rgba(244,63,94,0.14); color: #fda4af; }
+  .diff-line.add { background: rgba(16,185,129,0.14); color: #6ee7b7; }
+  .diff-line .note { font-family: var(--font-sans); font-size: 12px; white-space: nowrap; }
+
+  .summary-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .sum-pill {
+    padding: 10px 12px; border-radius: 10px;
+    background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.1);
+    font-size: 13px; line-height: 1.45; color: #e2e8f0;
+  }
+  .sum-pill.gold { border-top: 2.5px solid #fbbf24; }
+  .sum-pill.indigo { border-top: 2.5px solid #818cf8; }
+  .sum-pill.green { border-top: 2.5px solid #34d399; }
+
+  .stamp-win {
+    padding: 12px 18px; border-radius: 12px;
+    background: linear-gradient(135deg, rgba(16,185,129,0.2), rgba(56,189,248,0.14));
+    border: 1.5px solid rgba(52,211,153,0.58);
+    color: #d1fae5; font-size: 16px; font-weight: 700;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+
+  /* ==================== SCENE 5: OUTRO / COVER ==================== */
+  #scene-outro {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 0 120px;
+  }
+  .outro-badge {
+    padding: 11px 24px; border-radius: 999px;
+    background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.45);
+    color: #7dd3fc; font-size: 20px; font-weight: 700; letter-spacing: 0.06em; margin-bottom: 30px;
+  }
+  .outro-title { font-size: 66px; font-weight: 800; line-height: 1.24; color: #fff; margin-bottom: 34px; }
+  .outro-title .grad {
+    background: linear-gradient(135deg, #fbbf24 0%, #38bdf8 48%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .flow-pill {
+    display: inline-flex; align-items: center; gap: 20px;
+    padding: 18px 38px; border-radius: 999px;
+    background: rgba(15, 22, 38, 0.92); border: 1.5px solid rgba(148,163,184,0.28);
+    box-shadow: 0 24px 64px rgba(0,0,0,0.55); font-size: 24px; font-weight: 700; margin-bottom: 40px;
+  }
+  .outro-foot { font-size: 22px; color: var(--muted); }
+
+  /* ==================== SUBTITLE & PROGRESS ==================== */
+  .subtitle-wrap {
+    position: absolute; left: 0; right: 0; bottom: 44px;
+    display: flex; justify-content: center; z-index: 50; pointer-events: none;
+  }
+  #subtitle {
+    padding: 12px 30px; border-radius: 999px;
+    background: rgba(7, 10, 18, 0.88); border: 1px solid rgba(148,163,184,0.24);
+    backdrop-filter: blur(14px); box-shadow: 0 12px 36px rgba(0,0,0,0.62);
+    font-size: 23px; font-weight: 600; color: #f8fafc; max-width: 1620px; text-align: center;
+  }
+  #subtitle .hl { color: #7dd3fc; font-weight: 700; }
+  #subtitle .hl-gold { color: #fcd34d; font-weight: 700; }
+  #subtitle .hl-green { color: #6ee7b7; font-weight: 700; }
+
+  .chapter-bar {
+    position: absolute; left: 50px; right: 50px; bottom: 15px;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; z-index: 50;
+  }
+  .chap-seg { height: 4px; border-radius: 4px; background: rgba(148,163,184,0.16); overflow: hidden; }
+  .chap-fill { height: 100%; width: 0%; border-radius: 4px; background: linear-gradient(90deg, #fbbf24, #38bdf8, #34d399); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg-grid"></div>
+  <div class="aurora" id="aurora-a"></div>
+  <div class="aurora" id="aurora-b"></div>
+  <div class="aurora" id="aurora-c"></div>
+
+  <div class="top-hud" id="top-hud">
+    <div class="brand-pill">
+      <span class="brand-dot"></span>
+      <span>SHARED-CONTEXT · 团队级 AI 协作总线</span>
+    </div>
+    <div class="ep-tag">
+      <span>EP 02</span>
+      <span>·</span>
+      <strong id="hud-chapter">一键功能团队预测</strong>
+    </div>
+  </div>
+
+  <div id="camera">
+    <!-- ==================== SCENE 1: HOOK (0.0 - 5.2s) ==================== -->
+    <section class="scene" id="scene-hook">
+      <div class="hook-kicker" id="hk-kicker">✦ 场景 02 · 从“提测再返工”升级为“写完即全员联合预演”</div>
+      <h1 class="hook-title" id="hk-title">
+        写完代码，一键发起<span class="accent">功能团队预测</span>
+      </h1>
+      <p class="hook-sub" id="hk-sub">
+        单窗口自动拆出差异化协查任务 → 扇出策划 / 客户端 / 测试三台电脑 → 汇总回同一窗口无缝继续开发
+      </p>
+      <div class="compare-row">
+        <div class="compare-card old" id="hk-old">
+          <div class="compare-label">✕ 传统盲人摸象式提测</div>
+          <div class="compare-text">代码写完提测 3 天后才爆雷：策划新字段口径不符、另一端缺资源、测试按旧理解验收，反复打回</div>
+        </div>
+        <div class="compare-card new" id="hk-new">
+          <div class="compare-label">✦ 一键团队联合预测</div>
+          <div class="compare-text">代码刚落笔（无需提交），1 句话调动三端 AI 各自查验本地真实配表、环境与预期，2 分钟原窗口一次修完</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 2: 1 -> 3 FAN-OUT (5.2 - 16.0s) ==================== -->
+    <section class="scene" id="scene-fanout">
+      <div class="fanout-stage">
+        <!-- LEFT: Dev EMP-1001's real Codex Window -->
+        <div class="mac-win agent-app" id="fo-left">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">
+              <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+              <span>Codex · 战斗程序电脑（EMP-1001 陈工）</span>
+            </div>
+            <span class="chip chip-ok">● shared-context MCP</span>
+          </div>
+
+          <div class="codex-body">
+            <div class="codex-subbar">
+              <div>demo-game-client / <strong>护盾反伤功能开发（同一会话窗口）</strong></div>
+              <span style="color:#fbbf24">WIP · 2 文件未提交</span>
+            </div>
+
+            <div class="codex-stream">
+              <div class="wip-strip" id="fo-wip">
+                <span>本机刚写完未提交改动：<code>ShieldReflect.lua</code>、<code>BuffCalc.lua</code>（+68 / -14）</span>
+                <span class="chip chip-cyan">待联合预测</span>
+              </div>
+
+              <div class="real-user-msg" id="fo-u1">
+                <span class="at-tag">@shared-context</span><span id="fo-u1-text"></span><span class="cursor-blink" id="fo-u1-cur"></span>
+              </div>
+
+              <div class="dispatch-box" id="fo-dispatch">
+                <div style="font-size:15px;color:#e2e8f0;font-weight:600;">
+                  已按角色自动拆分 3 份定向预演任务，并打包本地变更包并行扇出：
+                </div>
+                <div class="tool-row gold" id="fo-t1">
+                  <span><span class="fn">handoff_work_intent</span> → 策划 EMP-2008（查本地 SkillShield.xlsx 新增字段口径）</span>
+                  <span class="chip chip-ln">含变更包</span>
+                </div>
+                <div class="tool-row indigo" id="fo-t2">
+                  <span><span class="fn">handoff_work_intent</span> → 客户端 EMP-1012（查合并冲突与预制体/音效环境）</span>
+                  <span class="chip chip-wf">含变更包</span>
+                </div>
+                <div class="tool-row green" id="fo-t3">
+                  <span><span class="fn">handoff_work_intent</span> → 测试 EMP-3005（对照设计演进核对验收预期）</span>
+                  <span class="chip chip-ok">AI 对账</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="agent-composer">
+              <div class="composer-placeholder">等待三端电脑自动查验回传，回传后将在当前窗口无缝继续开发…</div>
+              <div class="composer-footer">
+                <div class="composer-chips">
+                  <span class="c-chip">Codex</span>
+                  <span class="c-chip on">● 3 端并行预测中</span>
+                  <span class="c-chip">thread: th_shield_02</span>
+                </div>
+                <div class="send-btn">
+                  <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- CENTER: 1 -> 3 Glowing Fan-Out Hub -->
+        <div class="fan-bridge">
+          <svg class="fan-svg" viewBox="0 0 190 850">
+            <path d="M 0 425 C 70 425, 110 140, 190 140" fill="none" stroke="rgba(251,191,36,0.2)" stroke-width="3" />
+            <path d="M 0 425 L 190 425" fill="none" stroke="rgba(129,140,248,0.2)" stroke-width="3" />
+            <path d="M 0 425 C 70 425, 110 710, 190 710" fill="none" stroke="rgba(52,211,153,0.2)" stroke-width="3" />
+            <path id="fb-1" d="M 0 425 C 70 425, 110 140, 190 140" fill="none" stroke="#fbbf24" stroke-width="4.5" stroke-dasharray="360" stroke-dashoffset="360" />
+            <path id="fb-2" d="M 0 425 L 190 425" fill="none" stroke="#818cf8" stroke-width="4.5" stroke-dasharray="220" stroke-dashoffset="220" />
+            <path id="fb-3" d="M 0 425 C 70 425, 110 710, 190 710" fill="none" stroke="#34d399" stroke-width="4.5" stroke-dasharray="360" stroke-dashoffset="360" />
+          </svg>
+          <div class="hub-node" id="fo-hub">
+            <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+            <div class="b-name">定向扇出 1→3</div>
+            <div class="b-sub">Team Broker</div>
+          </div>
+        </div>
+
+        <!-- RIGHT: 3 Colleague Computers Receiving Tailored Notifications -->
+        <div class="peers-col">
+          <div class="notifier-card" id="fo-p1">
+            <div class="notifier-top-bar gold"></div>
+            <div class="notifier-body">
+              <div class="notif-hd">
+                <div class="notif-who">
+                  <div class="mini-av gold">苏策</div>
+                  <div><h4>策划电脑 · EMP-2008</h4><span>桌面右下角实时弹窗</span></div>
+                </div>
+                <span class="chip chip-ln">配置字段预测</span>
+              </div>
+              <div class="notif-task">
+                核对你本地未提交的 <code>SkillShield.xlsx</code>：新增字段 <code>ReflectCap</code> 是否满足本次出货代码口径？
+              </div>
+              <div class="notif-actions">
+                <span style="color:#94a3b8;font-family:var(--font-mono)">含变更包 · 自动回传</span>
+                <span class="notif-btn gold">⚡ 一键拉起本机 AI 查验</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="notifier-card" id="fo-p2">
+            <div class="notifier-top-bar indigo"></div>
+            <div class="notifier-body">
+              <div class="notif-hd">
+                <div class="notif-who">
+                  <div class="mini-av indigo">周工</div>
+                  <div><h4>客户端电脑 · EMP-1012</h4><span>桌面右下角实时弹窗</span></div>
+                </div>
+                <span class="chip chip-wf">环境与试合预测</span>
+              </div>
+              <div class="notif-task">
+                本机无污染试合变更包，并检查本地 Unity 环境与 <code>VFX_ShieldReflect.prefab</code> 资产依赖是否齐备。
+              </div>
+              <div class="notif-actions">
+                <span style="color:#94a3b8;font-family:var(--font-mono)">S2 试合 · 自动回传</span>
+                <span class="notif-btn">⚡ 一键拉起本机 AI 查验</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="notifier-card" id="fo-p3">
+            <div class="notifier-top-bar green"></div>
+            <div class="notifier-body">
+              <div class="notif-hd">
+                <div class="notif-who">
+                  <div class="mini-av green">林测</div>
+                  <div><h4>测试电脑 · EMP-3005</h4><span>桌面右下角实时弹窗</span></div>
+                </div>
+                <span class="chip chip-ok">验收预期对齐</span>
+              </div>
+              <div class="notif-task">
+                测试与本机 AI 对照「设计演进」与本次改动：确认实现行为是否符合程序与策划的共同预期？
+              </div>
+              <div class="notif-actions">
+                <span style="color:#94a3b8;font-family:var(--font-mono)">设计演进 · 自动回传</span>
+                <span class="notif-btn green">⚡ 进入 AI 对账核验</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 3: 3-END PARALLEL LOCAL EXECUTION (16.0 - 30.5s) ==================== -->
+    <section class="scene" id="scene-tri">
+      <div class="tri-stage">
+        <div class="tri-banner" id="tri-hd">
+          <div class="tb-left">
+            <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
+            <span>三台电脑各自在本地真实环境并行预演（不上传源码 · 仅查本机现场并回传结论）</span>
+          </div>
+          <span class="chip chip-cyan">⚡ 并行耗时 ~38 秒</span>
+        </div>
+
+        <div class="tri-grid">
+          <!-- COL 1: DESIGNER PC -->
+          <div class="mac-win agent-app glow-gold" id="tri-c1">
+            <div class="win-bar">
+              <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+              <div class="win-title">策划电脑 · EMP-2008</div>
+              <span class="chip chip-ln">Codex + 本地配表</span>
+            </div>
+            <div class="peer-win-body">
+              <div class="env-pill-row">
+                <span class="env-pill">本地仓：config-tables</span>
+                <span class="env-pill">已加载：ShieldReflect 变更包</span>
+              </div>
+
+              <div class="mini-trace">
+                <span class="fn gold">▸ local_excel_check</span>(SkillShield.xlsx) · 对比代码读取逻辑
+              </div>
+
+              <div class="mini-excel" id="tri-xl">
+                <div class="mini-excel-hd">
+                  <span>SkillShield.xlsx（策划本机未提交）</span>
+                  <span>单元格直读</span>
+                </div>
+                <table class="xl-grid">
+                  <thead><tr><th>SkillID</th><th>Name</th><th>ReflectCap（新字段）</th></tr></thead>
+                  <tbody>
+                    <tr><td>30101</td><td>寒冰护盾</td><td class="xl-hot">0.35（小数）</td></tr>
+                    <tr><td>30102</td><td>圣光壁垒</td><td class="xl-hot">0.50（小数）</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="finding-alert" id="tri-f1">
+                <strong>⚠ 揪出上线级数值事故：</strong><br/>
+                策划本机新增的 <code>ReflectCap</code> 填的是小数 <code>0.35</code>，但出货代码按万分比 <code>/ 10000</code> 解析——若直接提测，护盾反伤会直接缩水 10000 倍！
+              </div>
+
+              <div class="reply-done" id="tri-r1">
+                <span>✓ 已自动回传给 EMP-1001</span>
+                <span>建议统一万分比</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- COL 2: CLIENT DEV PC -->
+          <div class="mac-win agent-app glow-indigo" id="tri-c2">
+            <div class="win-bar">
+              <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+              <div class="win-title">客户端电脑 · EMP-1012</div>
+              <span class="chip chip-wf">工作台 S2 + Unity</span>
+            </div>
+            <div class="peer-win-body">
+              <div class="env-pill-row">
+                <span class="env-pill">本地仓：demo-game-client</span>
+                <span class="env-pill">环境：Unity Editor</span>
+              </div>
+
+              <div class="mini-trace">
+                <span class="fn">▸ bundle_probe</span>(git merge-file · 142ms) + Unity 预制体巡检
+              </div>
+
+              <div class="probe-card" id="tri-pr">
+                <div style="font-size:13.5px;font-weight:700;color:#c7d2fe;">本地无污染试合 & 资产依赖巡检</div>
+                <div class="probe-row">
+                  <code>Lua/Combat/ShieldReflect.lua</code>
+                  <span class="chip chip-ok">🟢 绿灯可合入</span>
+                </div>
+                <div class="probe-row">
+                  <code>Lua/Combat/BuffCalc.lua</code>
+                  <span class="chip chip-ok">🟢 绿灯可合入</span>
+                </div>
+                <div class="probe-row">
+                  <code>VFX_ShieldReflect.prefab</code>
+                  <span class="chip chip-bad">⚠ 缺受击音效 Key</span>
+                </div>
+              </div>
+
+              <div class="finding-alert" id="tri-f2">
+                <strong>⚠ 揪出本机环境缺口：</strong><br/>
+                代码补丁本身零冲突，但客户端本地预制体尚未绑定新音效 <code>SFX_ShieldReflect_Hit</code>，合入后会触发运行时空引用警告。
+              </div>
+
+              <div class="reply-done" id="tri-r2">
+                <span>✓ 已自动回传给 EMP-1001</span>
+                <span>附预制体补挂清单</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- COL 3: QA TESTER PC -->
+          <div class="mac-win agent-app glow-green" id="tri-c3">
+            <div class="win-bar">
+              <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+              <div class="win-title">测试电脑 · EMP-3005</div>
+              <span class="chip chip-ok">Antigravity + 设计演进</span>
+            </div>
+            <div class="peer-win-body">
+              <div class="env-pill-row">
+                <span class="env-pill">已加载：护盾设计演进脉络</span>
+                <span class="env-pill">已读取：本次代码 Diff</span>
+              </div>
+
+              <div class="mini-trace">
+                <span class="fn green">▸ consult_context</span>(domains=["designs"]) · 对照本次代码 Diff
+              </div>
+
+              <div class="qa-dialog" id="tri-qa">
+                <div class="qa-q">
+                  按策划和程序最新的想法，护盾被一刀打碎那一帧，还触发反伤吗？代码对得上吗？
+                </div>
+                <div class="qa-a">
+                  <strong>AI 对账结果：</strong>设计演进记录「破盾当帧仍结算一次反伤」，但当前 Diff 先扣盾归零再 return，<strong>会导致破盾瞬间漏反伤</strong>！
+                </div>
+              </div>
+
+              <div class="finding-alert" id="tri-f3">
+                <strong>⚠ 揪出需求理解偏差：</strong><br/>
+                成功在提测前拦截“破盾漏反伤”逻辑 Bug，测试同步确认 3 条核心验收边界并与程序/策划拉齐。
+              </div>
+
+              <div class="reply-done" id="tri-r3">
+                <span>✓ 已自动回传给 EMP-1001</span>
+                <span>附 3 条对齐用例</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 4: 3 -> 1 FAN-IN BACK TO SAME WINDOW (30.5 - 43.0s) ==================== -->
+    <section class="scene" id="scene-fanin">
+      <div class="fanin-stage">
+        <!-- LEFT: 3 Auto-Replies Streaming Back -->
+        <div class="returns-col">
+          <div class="ret-card gold" id="fi-r1">
+            <div class="ret-title">
+              <span>策划 EMP-2008 回传</span>
+              <span class="chip chip-ln">via Codex</span>
+            </div>
+            <div class="ret-desc"><code>ReflectCap</code> 单位冲突：表填 0.35 小数，代码按万分比除 10000，已协商统一为万分比整数。</div>
+          </div>
+
+          <div class="ret-card indigo" id="fi-r2">
+            <div class="ret-title">
+              <span>客户端 EMP-1012 回传</span>
+              <span class="chip chip-wf">S2 + Unity</span>
+            </div>
+            <div class="ret-desc">补丁全绿灯零冲突；已定位 <code>VFX_ShieldReflect.prefab</code> 缺失音效 Key，待同步补挂。</div>
+          </div>
+
+          <div class="ret-card green" id="fi-r3">
+            <div class="ret-title">
+              <span>测试 EMP-3005 回传</span>
+              <span class="chip chip-ok">via Antigravity</span>
+            </div>
+            <div class="ret-desc">对照设计演进发现「破盾当帧漏反伤」偏差，已拉齐 3 条验收用例作为最终回归基线。</div>
+          </div>
+        </div>
+
+        <!-- CENTER: 3 -> 1 Fan-In SVG -->
+        <div class="fan-bridge">
+          <svg class="fan-svg" viewBox="0 0 140 850">
+            <path d="M 0 140 C 55 140, 85 425, 140 425" fill="none" stroke="rgba(251,191,36,0.22)" stroke-width="3" />
+            <path d="M 0 425 L 140 425" fill="none" stroke="rgba(129,140,248,0.22)" stroke-width="3" />
+            <path d="M 0 710 C 55 710, 85 425, 140 425" fill="none" stroke="rgba(52,211,153,0.22)" stroke-width="3" />
+            <path id="fi-b1" d="M 0 140 C 55 140, 85 425, 140 425" fill="none" stroke="#fbbf24" stroke-width="4.5" stroke-dasharray="330" stroke-dashoffset="330" />
+            <path id="fi-b2" d="M 0 425 L 140 425" fill="none" stroke="#818cf8" stroke-width="4.5" stroke-dasharray="160" stroke-dashoffset="160" />
+            <path id="fi-b3" d="M 0 710 C 55 710, 85 425, 140 425" fill="none" stroke="#34d399" stroke-width="4.5" stroke-dasharray="330" stroke-dashoffset="330" />
+          </svg>
+          <div class="hub-node" style="width:110px;border-color:rgba(52,211,153,0.65);box-shadow:0 0 36px rgba(52,211,153,0.34);">
+            <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <div class="b-name">汇聚 3→1</div>
+            <div class="b-sub" style="color:#6ee7b7">续接原会话</div>
+          </div>
+        </div>
+
+        <!-- RIGHT: SAME ORIGINAL CODEX WINDOW CONTINUING SEAMLESSLY -->
+        <div class="mac-win agent-app glow-green" id="fi-right">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">
+              <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+              <span>Codex · 回到同一个原开发窗口（th_shield_02）</span>
+            </div>
+            <span class="chip chip-ok">✓ 3/3 团队预测已汇入</span>
+          </div>
+
+          <div class="codex-body">
+            <div class="codex-subbar">
+              <div>demo-game-client / <strong>护盾反伤功能开发（无缝续接原上下文）</strong></div>
+              <span style="color:#6ee7b7">continue_reply 已注入</span>
+            </div>
+
+            <div class="codex-stream">
+              <div class="prev-bubble">
+                上文 · @shared-context 护盾反伤逻辑刚写完，发起功能团队预测（策划 / 客户端 / 测试）…
+              </div>
+
+              <div class="tool-row green" id="fi-trace">
+                <span><span class="fn">continue_reply</span> · 已聚合策划 / 客户端 / 测试 3 份回传，识别 3 项提测前阻塞并自动修复</span>
+                <span class="chip chip-ok">0 切换上下文</span>
+              </div>
+
+              <div class="summary-grid" id="fi-sum">
+                <div class="sum-pill gold">
+                  <strong>1. 配表口径统一</strong><br/>代码增加万分比校验断言，同步通知策划改表 <code>3500</code>
+                </div>
+                <div class="sum-pill indigo">
+                  <strong>2. 音效缺失保护</strong><br/>增加缺省兜底判空并推给客户端补挂 <code>SFX_Hit</code>
+                </div>
+                <div class="sum-pill green">
+                  <strong>3. 破盾反伤修复</strong><br/>按测试与设计演进对齐的规则调整结算顺序
+                </div>
+              </div>
+
+              <div class="code-diff" id="fi-diff">
+                <div class="code-diff-hd">
+                  <span style="color:#e2e8f0;font-weight:700;">Lua/Combat/ShieldReflect.lua</span>
+                  <span style="color:#6ee7b7">同一窗口当场修完三端联合预测缺口</span>
+                </div>
+                <div class="diff-line del">
+                  <span>- if self.shieldHp &lt;= 0 then return end</span>
+                  <span class="note">⛔ 破盾当帧会漏掉反伤</span>
+                </div>
+                <div class="diff-line add">
+                  <span>+ local rate = AssertBasisPoints(cfg.ReflectCap)  -- 校验万分比</span>
+                  <span class="note">✓ 拦截策划小数口径错配</span>
+                </div>
+                <div class="diff-line add">
+                  <span>+ self:ApplyReflectDamage(attacker, dmg, rate)    -- 破盾当帧必触发</span>
+                  <span class="note">✓ 对齐设计与 QA 预期</span>
+                </div>
+              </div>
+
+              <div class="verify-strip" id="fi-verify">
+                <span>✓ <code style="color:#7dd3fc">luac -p ShieldReflect.lua</code> (0 errors) · 单测与 3 条 QA 验收用例全通过</span>
+                <span class="chip chip-cyan">已同步三端回执</span>
+              </div>
+
+              <div class="stamp-win" id="fi-stamp">
+                <span>✦ 3 类跨岗位隐蔽隐患全部在提测前清零 · 单测与 3 条 QA 回归红线全部通过</span>
+                <span class="chip chip-ok">提测零返工</span>
+              </div>
+            </div>
+
+            <div class="agent-composer">
+              <div class="composer-placeholder">三端预测缺口已全部闭环修复，可直接提交并同步给测试同学验收…</div>
+              <div class="composer-footer">
+                <div class="composer-chips">
+                  <span class="c-chip">Codex</span>
+                  <span class="c-chip on">● thread: th_shield_02 (续接完成)</span>
+                </div>
+                <div class="send-btn" style="background:#059669;">
+                  <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 5: OUTRO / COVER (43.0 - 48.0s) ==================== -->
+    <section class="scene" id="scene-outro">
+      <div class="outro-badge" id="ot-badge">SHARED-CONTEXT · TEAM AI MESH</div>
+      <h1 class="outro-title" id="ot-title">
+        写完代码，不再盲人摸象式提测<br/>
+        <span class="grad">一键调度全队 AI，提前把坑踩完</span>
+      </h1>
+      <div class="flow-pill" id="ot-pill">
+        <span style="color:#fcd34d">策划查本地配表</span>
+        <span style="color:#64748b">·</span>
+        <span style="color:#a5b4fc">程序查环境冲突</span>
+        <span style="color:#64748b">·</span>
+        <span style="color:#6ee7b7">测试对齐预期</span>
+        <span style="color:#38bdf8">→</span>
+        <span style="color:#ffffff">回原窗口一次修完</span>
+      </div>
+      <div class="outro-foot" id="ot-foot">
+        一旦共享，所有人的电脑就像一台电脑 · 场景 02 / 一键功能团队预测
+      </div>
+    </section>
+  </div>
+
+  <div class="subtitle-wrap">
+    <div id="subtitle"></div>
+  </div>
+
+  <div class="chapter-bar">
+    <div class="chap-seg"><div class="chap-fill" id="cf-0"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-1"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-2"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-3"></div></div>
+  </div>
+</div>
+
+<script>
+  const DURATION = 48.0;
+  window.SCENE_META = {
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    duration: DURATION,
+    keyframes: [
+      { name: "01-hook", t: 3.3 },
+      { name: "02-fanout-dispatch", t: 13.8 },
+      { name: "03-parallel-verify", t: 26.8 },
+      { name: "04-fanin-resume", t: 39.8 },
+      { name: "cover", t: 45.6 },
+    ],
+  };
+
+  const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+  const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+  const easeOutCubic = (x) => 1 - Math.pow(1 - clamp(x), 3);
+  const easeInOutCubic = (x) => {
+    x = clamp(x);
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  };
+  const easeOutBack = (x) => {
+    x = clamp(x);
+    const c1 = 1.45, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  };
+  const lerp = (a, b, p) => a + (b - a) * p;
+  const $ = (id) => document.getElementById(id);
+
+  function setReveal(el, p, dy = 20, scaleFrom = 0.985) {
+    const e = easeOutCubic(p);
+    el.style.opacity = e.toFixed(4);
+    el.style.transform = `translate3d(0, ${(1 - e) * dy}px, 0) scale(${lerp(scaleFrom, 1, e).toFixed(4)})`;
+  }
+
+  function setTypewriter(textEl, curEl, fullText, startT, endT, t) {
+    const rawP = (t - startT) / (endT - startT);
+    const count = Math.floor(clamp(rawP) * fullText.length);
+    textEl.textContent = fullText.slice(0, count);
+    const typing = rawP > 0 && rawP < 1.1;
+    curEl.style.display = typing ? "inline-block" : "none";
+    if (typing) curEl.style.opacity = Math.sin(t * 14) > -0.2 ? "1" : "0.15";
+  }
+
+  function sceneOpacity(t, start, end, fadeIn = 0.5, fadeOut = 0.5) {
+    if (t < start - 0.05 || t > end + 0.05) return 0;
+    return Math.min(easeOutCubic(invLerp(start, start + fadeIn, t)), easeOutCubic(1 - invLerp(end - fadeOut, end, t)));
+  }
+
+  const FANOUT_PROMPT = "护盾反伤逻辑刚写完，发起功能团队预测：分别发给策划、客户端和测试核对本地配表、环境与验收预期，附带未提交变更包";
+
+  const SUBTITLES = [
+    { a: 0.2, b: 5.0, html: '很多返工不是代码写错，而是<span class="hl">策划配表、客户端环境、测试预期彼此脱节</span>' },
+    { a: 5.3, b: 10.6, html: '程序写完代码无需提交，在当前 <span class="hl">Codex</span> 窗口一句话即可发起「功能团队预测」' },
+    { a: 10.6, b: 15.8, html: 'AI 自动拆分 <span class="hl-gold">3 份差异化检查单</span>，经 Team Broker 同时扇出到策划、客户端与测试电脑' },
+    { a: 16.0, b: 21.5, html: '<span class="hl-gold">策划端 AI</span> 直读本地未提交 Excel，当场拦截「填小数 0.35 vs 代码按万分比解析」的数值事故' },
+    { a: 21.5, b: 25.8, html: '<span class="hl">客户端</span> 自动完成 S2 无污染试合（绿灯）并查出预制体缺失受击音效 Key' },
+    { a: 25.8, b: 30.3, html: '<span class="hl-green">测试端</span> 与 AI 对照设计演进，提前抓出「破盾当帧漏反伤」的逻辑理解偏差' },
+    { a: 30.5, b: 36.2, html: '三端查验完毕自动回传，3 份结果精准汇入程序 <span class="hl-green">原来的同一个开发窗口</span>' },
+    { a: 36.2, b: 42.8, html: '无需切换上下文、无需开会扯皮，在原窗口一次性修完所有隐患，<span class="hl-green">提测即零返工</span>' },
+  ];
+
+  window.renderAt = function renderAt(t) {
+    // Auroras
+    $("aurora-a").style.transform = `translate3d(${Math.sin(t * 0.32) * 42}px, ${Math.cos(t * 0.24) * 24}px, 0)`;
+    $("aurora-b").style.transform = `translate3d(${Math.cos(t * 0.28) * 38}px, ${Math.sin(t * 0.26) * 26}px, 0)`;
+    const triGlow = Math.min(easeInOutCubic(invLerp(15.6, 16.8, t)), 1 - easeInOutCubic(invLerp(30.0, 31.2, t)));
+    $("aurora-c").style.opacity = (triGlow * 0.85).toFixed(4);
+
+    // HUD chapter + progress
+    let chap = "一键功能团队预测";
+    if (t >= 5.2 && t < 16.0) chap = "01 · 单窗口拆单扇出（1 → 3）";
+    else if (t >= 16.0 && t < 30.5) chap = "02 · 三端本机环境并行预演";
+    else if (t >= 30.5 && t < 43.0) chap = "03 · 自动汇总回原窗口修完（3 → 1）";
+    else if (t >= 43.0) chap = "提测即零返工";
+    $("hud-chapter").textContent = chap;
+
+    $("cf-0").style.width = `${invLerp(0, 5.2, t) * 100}%`;
+    $("cf-1").style.width = `${invLerp(5.2, 16.0, t) * 100}%`;
+    $("cf-2").style.width = `${invLerp(16.0, 30.5, t) * 100}%`;
+    $("cf-3").style.width = `${invLerp(30.5, 48.0, t) * 100}%`;
+
+    // Subtitle
+    const activeSub = SUBTITLES.find((s) => t >= s.a && t < s.b);
+    const subEl = $("subtitle");
+    if (activeSub) {
+      const subOp = Math.min(
+        easeOutCubic(invLerp(activeSub.a, activeSub.a + 0.28, t)),
+        easeOutCubic(1 - invLerp(activeSub.b - 0.26, activeSub.b, t))
+      );
+      subEl.innerHTML = activeSub.html;
+      subEl.style.opacity = subOp.toFixed(4);
+      subEl.style.transform = `translate3d(0, ${(1 - subOp) * 10}px, 0)`;
+    } else {
+      subEl.style.opacity = "0";
+    }
+
+    // Camera choreography: smooth push-in on Scene 4 climax (same original window fixing all 3!)
+    let camScale = 1.0, camX = 0, camY = 0, zoomFactor = 0;
+    if (t >= 35.4 && t < 42.9) {
+      const zIn = easeInOutCubic(invLerp(35.4, 36.7, t));
+      const zOut = easeInOutCubic(invLerp(41.8, 42.9, t));
+      zoomFactor = zIn * (1 - zOut);
+      camScale = lerp(1.0, 1.10, zoomFactor);
+      camX = lerp(0, -138, zoomFactor);
+      camY = lerp(0, -22, zoomFactor);
+    }
+    $("camera").style.transform = `translate3d(${camX.toFixed(2)}px, ${camY.toFixed(2)}px, 0) scale(${camScale.toFixed(4)})`;
+    $("top-hud").style.opacity = (1 - zoomFactor).toFixed(4);
+    $("top-hud").style.transform = `translate3d(0, ${(-zoomFactor * 16).toFixed(1)}px, 0)`;
+
+    // SCENE 1: HOOK (0 - 5.2s)
+    const s1 = sceneOpacity(t, 0.0, 5.2, 0.45, 0.5);
+    $("scene-hook").style.opacity = s1.toFixed(4);
+    if (s1 > 0) {
+      setReveal($("hk-kicker"), invLerp(0.15, 0.8, t), 16);
+      setReveal($("hk-title"), invLerp(0.4, 1.2, t), 26);
+      setReveal($("hk-sub"), invLerp(0.85, 1.6, t), 18);
+      setReveal($("hk-old"), invLerp(1.5, 2.2, t), 24);
+      setReveal($("hk-new"), invLerp(1.9, 2.65, t), 24);
+    }
+
+    // SCENE 2: 1 -> 3 FAN-OUT (5.2 - 16.0s)
+    const s2 = sceneOpacity(t, 5.2, 16.0, 0.5, 0.5);
+    $("scene-fanout").style.opacity = s2.toFixed(4);
+    if (s2 > 0) {
+      setReveal($("fo-left"), invLerp(5.2, 6.0, t), 20, 0.985);
+      setReveal($("fo-hub"), invLerp(5.6, 6.3, t), 10, 0.92);
+      setReveal($("fo-wip"), invLerp(5.5, 6.2, t), 10);
+      setReveal($("fo-u1"), invLerp(6.0, 6.4, t), 12);
+      setTypewriter($("fo-u1-text"), $("fo-u1-cur"), FANOUT_PROMPT, 6.2, 9.2, t);
+
+      setReveal($("fo-dispatch"), invLerp(9.3, 10.0, t), 14);
+      setReveal($("fo-t1"), invLerp(9.6, 10.3, t), 12);
+      setReveal($("fo-t2"), invLerp(10.0, 10.7, t), 12);
+      setReveal($("fo-t3"), invLerp(10.4, 11.1, t), 12);
+
+      // 3 simultaneous colored fan-out beams
+      $("fb-1").setAttribute("stroke-dashoffset", lerp(360, 0, easeInOutCubic(invLerp(10.2, 11.7, t))).toFixed(1));
+      $("fb-2").setAttribute("stroke-dashoffset", lerp(220, 0, easeInOutCubic(invLerp(10.5, 12.0, t))).toFixed(1));
+      $("fb-3").setAttribute("stroke-dashoffset", lerp(360, 0, easeInOutCubic(invLerp(10.8, 12.3, t))).toFixed(1));
+
+      $("fo-left").classList.toggle("glow-cyan", t >= 9.3);
+      setReveal($("fo-p1"), invLerp(11.3, 12.1, t), 18, 0.96);
+      setReveal($("fo-p2"), invLerp(11.7, 12.5, t), 18, 0.96);
+      setReveal($("fo-p3"), invLerp(12.1, 12.9, t), 18, 0.96);
+    }
+
+    // SCENE 3: 3-COLUMN PARALLEL VERIFICATION (16.0 - 30.5s)
+    const s3 = sceneOpacity(t, 16.0, 30.5, 0.5, 0.5);
+    $("scene-tri").style.opacity = s3.toFixed(4);
+    if (s3 > 0) {
+      setReveal($("tri-hd"), invLerp(16.0, 16.6, t), 14);
+      setReveal($("tri-c1"), invLerp(16.3, 17.1, t), 22, 0.975);
+      setReveal($("tri-c2"), invLerp(16.6, 17.4, t), 22, 0.975);
+      setReveal($("tri-c3"), invLerp(16.9, 17.7, t), 22, 0.975);
+
+      // Sequential spotlight: Designer -> Client -> QA
+      setReveal($("tri-xl"), invLerp(17.4, 18.2, t), 14);
+      setReveal($("tri-f1"), invLerp(18.8, 19.6, t), 16, 0.97);
+      setReveal($("tri-r1"), invLerp(20.2, 20.9, t), 12);
+
+      setReveal($("tri-pr"), invLerp(21.2, 22.0, t), 14);
+      setReveal($("tri-f2"), invLerp(22.6, 23.4, t), 16, 0.97);
+      setReveal($("tri-r2"), invLerp(24.0, 24.7, t), 12);
+
+      setReveal($("tri-qa"), invLerp(25.0, 25.8, t), 14);
+      setReveal($("tri-f3"), invLerp(26.4, 27.2, t), 16, 0.97);
+      setReveal($("tri-r3"), invLerp(27.8, 28.5, t), 12);
+    }
+
+    // SCENE 4: 3 -> 1 FAN-IN BACK TO ORIGINAL CODEX WINDOW (30.5 - 43.0s)
+    const s4 = sceneOpacity(t, 30.5, 43.0, 0.5, 0.5);
+    $("scene-fanin").style.opacity = s4.toFixed(4);
+    if (s4 > 0) {
+      setReveal($("fi-r1"), invLerp(30.6, 31.3, t), 18, 0.97);
+      setReveal($("fi-r2"), invLerp(30.9, 31.6, t), 18, 0.97);
+      setReveal($("fi-r3"), invLerp(31.2, 31.9, t), 18, 0.97);
+      setReveal($("fi-right"), invLerp(30.8, 31.6, t), 20, 0.985);
+
+      // 3 colored return beams converging into the original window
+      $("fi-b1").setAttribute("stroke-dashoffset", lerp(330, 0, easeInOutCubic(invLerp(31.8, 33.4, t))).toFixed(1));
+      $("fi-b2").setAttribute("stroke-dashoffset", lerp(160, 0, easeInOutCubic(invLerp(32.1, 33.6, t))).toFixed(1));
+      $("fi-b3").setAttribute("stroke-dashoffset", lerp(330, 0, easeInOutCubic(invLerp(32.4, 34.0, t))).toFixed(1));
+
+      setReveal($("fi-trace"), invLerp(33.4, 34.1, t), 12);
+      setReveal($("fi-sum"), invLerp(34.3, 35.1, t), 16, 0.98);
+      setReveal($("fi-diff"), invLerp(36.0, 36.9, t), 18, 0.975);
+      setReveal($("fi-verify"), invLerp(37.2, 37.9, t), 14, 0.98);
+
+      const stP = invLerp(38.1, 38.9, t);
+      const stE = easeOutBack(stP);
+      $("fi-stamp").style.opacity = clamp(stP * 1.4).toFixed(4);
+      $("fi-stamp").style.transform = `scale(${lerp(0.92, 1, stE).toFixed(4)})`;
+    }
+
+    // SCENE 5: OUTRO / COVER (43.0 - 48.0s)
+    const s5 = sceneOpacity(t, 43.0, 48.5, 0.55, 0.01);
+    $("scene-outro").style.opacity = s5.toFixed(4);
+    if (s5 > 0) {
+      setReveal($("ot-badge"), invLerp(43.1, 43.8, t), 18);
+      setReveal($("ot-title"), invLerp(43.4, 44.3, t), 28);
+      setReveal($("ot-pill"), invLerp(44.1, 44.9, t), 22, 0.95);
+      setReveal($("ot-foot"), invLerp(44.6, 45.3, t), 16);
+    }
+  };
+
+  window.renderAt(26.8);
+</script>
+</body>
+</html>

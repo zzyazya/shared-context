@@ -1,0 +1,1162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, initial-scale=1.0" />
+<title>EP07 — 还没 Commit，AI 就先帮我们把撞表与代码冲突谈妥了</title>
+<style>
+  :root {
+    --bg: #070a12;
+    --surface: rgba(15, 21, 36, 0.95);
+    --agent-bg: #0d1017;
+    --agent-bar: #111520;
+    --agent-bubble: #1d2332;
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #8b9bb4;
+    --indigo: #818cf8;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px; height: 1080px; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: var(--font-sans); -webkit-font-smoothing: antialiased;
+  }
+
+  #stage {
+    position: relative; width: 1920px; height: 1080px; overflow: hidden;
+    background: radial-gradient(ellipse 92% 70% at 50% 0%, #1d152c 0%, #070a12 68%);
+  }
+
+  .bg-grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(148,163,184,0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148,163,184,0.045) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 86% 80% at 50% 45%, black 35%, transparent 100%);
+  }
+
+  .aurora {
+    position: absolute; border-radius: 999px; filter: blur(120px);
+    pointer-events: none; will-change: transform, opacity;
+  }
+  #aurora-a {
+    width: 820px; height: 520px; left: -120px; top: -140px;
+    background: radial-gradient(circle, rgba(251,113,133,0.24), rgba(251,191,36,0.14) 60%, transparent);
+  }
+  #aurora-b {
+    width: 820px; height: 520px; right: -100px; bottom: -140px;
+    background: radial-gradient(circle, rgba(52,211,153,0.22), rgba(56,189,248,0.14) 60%, transparent);
+  }
+  #aurora-ind {
+    width: 920px; height: 560px; left: 500px; top: -140px;
+    background: radial-gradient(circle, rgba(99,102,241,0.28), rgba(56,189,248,0.14) 60%, transparent);
+    opacity: 0;
+  }
+
+  .svg-ic { width: 17px; height: 17px; display: inline-block; vertical-align: -3px; flex-shrink: 0; }
+  .svg-ic-sm { width: 14px; height: 14px; vertical-align: -2px; }
+
+  #camera { position: absolute; inset: 0; transform-origin: 50% 50%; will-change: transform; }
+  .scene { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+
+  /* Top HUD */
+  .top-hud {
+    position: absolute; top: 26px; left: 50px; right: 50px;
+    display: flex; align-items: center; justify-content: space-between;
+    z-index: 40; will-change: opacity, transform;
+  }
+  .brand-pill {
+    display: inline-flex; align-items: center; gap: 12px;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.82); border: 1px solid rgba(148, 163, 184, 0.2);
+    backdrop-filter: blur(12px); font-size: 16px; font-weight: 600;
+    letter-spacing: 0.04em; color: var(--text-2);
+  }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: linear-gradient(135deg, #fb7185, #34d399);
+    box-shadow: 0 0 12px rgba(251,113,133,0.85);
+  }
+  .ep-tag {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(15, 21, 36, 0.82); border: 1px solid rgba(148, 163, 184, 0.2);
+    font-size: 16px; color: var(--muted); font-family: var(--font-mono);
+  }
+  .ep-tag strong { color: #fda4af; font-weight: 700; }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 7px;
+    font-size: 12.5px; font-weight: 700; font-family: var(--font-mono); white-space: nowrap;
+  }
+  .chip-wf { background: rgba(99,102,241,0.2); color: #c7d2fe; border: 1px solid rgba(129,140,248,0.42); }
+  .chip-ln { background: rgba(251,191,36,0.18); color: #fde68a; border: 1px solid rgba(251,191,36,0.44); }
+  .chip-ok { background: rgba(52,211,153,0.16); color: #6ee7b7; border: 1px solid rgba(52,211,153,0.46); }
+  .chip-bad { background: rgba(251,113,133,0.18); color: #fda4af; border: 1px solid rgba(251,113,133,0.48); }
+  .chip-cyan { background: rgba(56,189,248,0.18); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.44); }
+
+  /* ==================== SCENE 1: HOOK ==================== */
+  #scene-hook {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 0 110px; text-align: center;
+  }
+  .hook-kicker {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 10px 22px; border-radius: 999px;
+    background: rgba(251, 113, 133, 0.14); border: 1px solid rgba(251, 113, 133, 0.44);
+    color: #fda4af; font-size: 20px; font-weight: 600; letter-spacing: 0.05em; margin-bottom: 28px;
+  }
+  .hook-title {
+    font-size: 72px; font-weight: 800; line-height: 1.18; letter-spacing: -0.02em;
+    background: linear-gradient(180deg, #ffffff 10%, #cbd5e1 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: 22px;
+  }
+  .hook-title .accent {
+    background: linear-gradient(135deg, #fb7185 0%, #fbbf24 48%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hook-sub {
+    font-size: 28px; color: var(--text-2); font-weight: 500; line-height: 1.5;
+    max-width: 1460px; margin-bottom: 48px;
+  }
+  .compare-row { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; width: 1480px; }
+  .compare-card {
+    text-align: left; padding: 28px 34px; border-radius: 22px;
+    border: 1px solid var(--border); background: var(--surface);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+  }
+  .compare-card.old { border-color: rgba(251,113,133,0.34); background: linear-gradient(145deg, rgba(46,20,30,0.86), rgba(15,21,36,0.9)); }
+  .compare-card.new { border-color: rgba(52,211,153,0.44); background: linear-gradient(145deg, rgba(16,38,40,0.88), rgba(17,24,46,0.92)); box-shadow: 0 24px 70px rgba(52,211,153,0.14); }
+  .compare-label { font-size: 18px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; gap: 10px; }
+  .compare-card.old .compare-label { color: var(--rose); }
+  .compare-card.new .compare-label { color: var(--emerald); }
+  .compare-text { font-size: 23px; line-height: 1.55; color: var(--text); font-weight: 500; }
+
+  /* ==================== DUAL SPLIT LAYOUT ==================== */
+  .dual-stage {
+    position: absolute; left: 48px; right: 48px; top: 96px; bottom: 118px;
+    display: grid; grid-template-columns: 1.02fr 26px 0.98fr; align-items: stretch;
+  }
+
+  .mac-win {
+    display: flex; flex-direction: column; border-radius: 20px; background: var(--agent-bg);
+    border: 1px solid rgba(148,163,184,0.22);
+    box-shadow: 0 28px 84px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.08);
+    overflow: hidden; position: relative;
+  }
+  .mac-win.glow-rose { border-color: rgba(251,113,133,0.52); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 36px rgba(251,113,133,0.18); }
+  .mac-win.glow-green { border-color: rgba(52,211,153,0.52); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 36px rgba(52,211,153,0.18); }
+  .mac-win.glow-indigo { border-color: rgba(129,140,248,0.54); box-shadow: 0 28px 84px rgba(0,0,0,0.65), 0 0 38px rgba(99,102,241,0.2); }
+
+  .win-bar {
+    height: 48px; padding: 0 18px; background: var(--agent-bar);
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+  }
+  .win-dots { display: flex; gap: 7px; align-items: center; }
+  .win-dot { width: 11px; height: 11px; border-radius: 50%; }
+  .win-dot.r { background: #ef4444; opacity: 0.8; }
+  .win-dot.y { background: #f59e0b; opacity: 0.8; }
+  .win-dot.g { background: #22c55e; opacity: 0.8; }
+  .win-title { display: flex; align-items: center; gap: 9px; font-size: 14.5px; font-weight: 700; color: #e2e8f0; }
+
+  .codex-subbar {
+    height: 36px; padding: 0 18px; background: rgba(17,21,32,0.72);
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; color: #94a3b8; font-family: var(--font-mono); flex-shrink: 0;
+  }
+  .codex-subbar strong { color: #e2e8f0; font-weight: 600; font-family: var(--font-sans); }
+
+  .pane-body {
+    flex: 1; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; overflow: hidden;
+  }
+  .stream {
+    flex: 1; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; overflow: hidden;
+  }
+
+  /* ==================== LEFT: 1:1 WORKBENCH CHANGES & CONFLICT RADAR ==================== */
+  .radar-stats {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+  }
+  .stat-tile {
+    padding: 10px 12px; border-radius: 12px;
+    background: rgba(15, 22, 38, 0.9); border: 1px solid rgba(148,163,184,0.16);
+  }
+  .stat-tile.danger { border-color: rgba(251,113,133,0.48); background: rgba(65,18,32,0.52); }
+  .stat-tile.accent { border-color: rgba(129,140,248,0.36); }
+  .stat-k { font-size: 11.5px; color: #94a3b8; }
+  .stat-v { font-family: var(--font-mono); font-size: 24px; font-weight: 800; margin: 2px 0; color: #fff; }
+  .stat-tile.danger .stat-v { color: #fda4af; }
+  .stat-sub { font-size: 11px; color: #64748b; }
+
+  .file-list {
+    border-radius: 13px; overflow: hidden;
+    background: rgba(12, 18, 32, 0.9); border: 1px solid rgba(148,163,184,0.16);
+  }
+  .file-row {
+    padding: 11px 14px; border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    position: relative;
+  }
+  .file-row:last-child { border-bottom: none; }
+  .file-row.active { background: rgba(251,113,133,0.1); }
+  .file-row.active::before {
+    content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3.5px;
+    border-radius: 0 3px 3px 0; background: #fb7185;
+  }
+  .file-row.active-ind { background: rgba(99,102,241,0.13); }
+  .file-row.active-ind::before {
+    content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3.5px;
+    border-radius: 0 3px 3px 0; background: #818cf8;
+  }
+  .file-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .file-name {
+    display: flex; align-items: center; gap: 7px;
+    font-family: var(--font-mono); font-size: 14px; font-weight: 700; color: #f8fafc;
+  }
+  .file-meta {
+    display: flex; align-items: center; gap: 8px; font-size: 12px; color: #94a3b8;
+  }
+  .repo-tag {
+    padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,0.06);
+    font-family: var(--font-mono); font-size: 11px; color: #cbd5e1;
+  }
+
+  /* Pending Conflict Review Card (1:1 b9 changes/index.tsx with remember_grant checkbox!) */
+  .review-req-card {
+    padding: 14px 16px; border-radius: 14px;
+    background: linear-gradient(145deg, rgba(46,18,30,0.72), rgba(15,21,36,0.95));
+    border: 1.5px solid rgba(251,113,133,0.48);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .review-req-card.ind {
+    background: linear-gradient(145deg, rgba(24,28,58,0.82), rgba(15,21,36,0.95));
+    border-color: rgba(129,140,248,0.52);
+  }
+  .req-hd {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13.5px; font-weight: 800; color: #fda4af;
+  }
+  .review-req-card.ind .req-hd { color: #c7d2fe; }
+  .req-box {
+    padding: 12px 14px; border-radius: 11px;
+    background: rgba(10,14,24,0.86); border: 1px solid rgba(255,255,255,0.09);
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .req-line { display: flex; justify-content: space-between; align-items: center; font-size: 13.5px; color: #f1f5f9; font-weight: 600; }
+  .req-path { font-family: var(--font-mono); font-size: 12.2px; color: #94a3b8; }
+
+  .dnd-check {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 7px 11px; border-radius: 8px;
+    background: rgba(52,211,153,0.1); border: 1px solid rgba(52,211,153,0.34);
+    font-size: 12.6px; color: #a7f3d0; font-weight: 600;
+  }
+  .check-box {
+    width: 16px; height: 16px; border-radius: 4px;
+    background: #10b981; border: 1px solid #34d399;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .req-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn-pill {
+    padding: 7px 13px; border-radius: 8px; font-size: 12.6px; font-weight: 700;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn-pill.pri { background: #059669; color: #fff; box-shadow: 0 0 18px rgba(16,185,129,0.42); }
+  .btn-pill.pri-ind { background: #4f46e5; color: #fff; box-shadow: 0 0 18px rgba(99,102,241,0.45); }
+  .btn-pill.sec { background: rgba(255,255,255,0.08); color: #cbd5e1; border: 1px solid rgba(255,255,255,0.12); }
+  .btn-pill.ghost { background: transparent; color: #94a3b8; border: 1px solid rgba(148,163,184,0.2); }
+
+  .privacy-foot {
+    margin-top: auto; padding: 9px 13px; border-radius: 10px;
+    background: rgba(15,23,42,0.85); border: 1px solid rgba(56,189,248,0.26);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.2px; color: #bae6fd;
+  }
+
+  /* ==================== RIGHT: AUTHENTIC CODEX / ANTIGRAVITY STREAM ==================== */
+  .real-user-msg {
+    align-self: flex-end; max-width: 94%;
+    padding: 11px 16px; border-radius: 15px 15px 4px 15px;
+    background: var(--agent-bubble); border: 1px solid rgba(255,255,255,0.12);
+    color: #f8fafc; font-size: 15px; line-height: 1.5; font-weight: 500;
+  }
+  .at-tag {
+    display: inline-block; padding: 1px 7px; margin-right: 6px; border-radius: 6px;
+    background: rgba(52,211,153,0.18); border: 1px solid rgba(52,211,153,0.45);
+    color: #6ee7b7; font-family: var(--font-mono); font-size: 13.5px; font-weight: 700;
+  }
+  .at-tag.ind { background: rgba(99,102,241,0.22); border-color: rgba(129,140,248,0.48); color: #c7d2fe; }
+  .cursor-blink { display: inline-block; width: 2.5px; height: 17px; background: #34d399; vertical-align: -3px; margin-left: 2px; }
+
+  .tool-trace {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 12px; border-radius: 9px;
+    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.09);
+    font-family: var(--font-mono); font-size: 12.2px; color: #cbd5e1;
+  }
+  .tool-trace .fn { color: #6ee7b7; font-weight: 700; }
+  .tool-trace .fn.ind { color: #a5b4fc; }
+
+  /* Excel Cell Diff Matrix Table */
+  .xl-card {
+    border-radius: 12px; overflow: hidden;
+    background: #0a0f1a; border: 1px solid rgba(52,211,153,0.38);
+  }
+  .xl-hd {
+    padding: 8px 13px; background: rgba(16,42,40,0.75);
+    border-bottom: 1px solid rgba(52,211,153,0.24);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.8px; font-weight: 700; color: #6ee7b7;
+  }
+  .xl-tbl { width: 100%; border-collapse: collapse; font-size: 12.6px; }
+  .xl-tbl th {
+    text-align: left; padding: 7px 11px; background: rgba(255,255,255,0.04);
+    color: #94a3b8; font-weight: 700; border-bottom: 1px solid rgba(255,255,255,0.08);
+    font-family: var(--font-mono); font-size: 11.8px;
+  }
+  .xl-tbl td {
+    padding: 8px 11px; border-bottom: 1px solid rgba(255,255,255,0.06);
+    color: #e2e8f0; vertical-align: middle;
+  }
+  .xl-tbl tr:last-child td { border-bottom: none; }
+  .xl-tbl tr.hit { background: rgba(244,63,94,0.14); }
+  .xl-tbl code { font-family: var(--font-mono); font-size: 12px; color: #7dd3fc; }
+  .xl-tbl .diff-old { color: #94a3b8; text-decoration: line-through; }
+  .xl-tbl .diff-a { color: #fde68a; font-weight: 700; }
+  .xl-tbl .diff-b { color: #fda4af; font-weight: 700; }
+
+  .verdict-card {
+    padding: 12px 15px; border-radius: 12px;
+    background: linear-gradient(135deg, rgba(244,63,94,0.14), rgba(245,158,11,0.1));
+    border: 1px solid rgba(251,113,133,0.46);
+    font-size: 13.8px; color: #ffe4e6; line-height: 1.54;
+  }
+  .verdict-card strong { color: #fda4af; }
+  .verdict-card code { font-family: var(--font-mono); font-size: 12.2px; color: #fde68a; background: rgba(9,13,22,0.85); padding: 1px 6px; border-radius: 5px; }
+
+  .dnd-replay-bar {
+    padding: 11px 14px; border-radius: 11px;
+    background: rgba(16, 42, 40, 0.85); border: 1px solid rgba(52,211,153,0.46);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 13.2px; color: #d1fae5; font-weight: 600;
+  }
+  .dnd-replay-bar .ms {
+    font-family: var(--font-mono); font-size: 12px; color: #6ee7b7;
+    padding: 2px 8px; border-radius: 6px; background: rgba(5,150,105,0.22); white-space: nowrap;
+  }
+
+  .sync-ack-bar {
+    padding: 10px 14px; border-radius: 11px;
+    background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(129,140,248,0.34);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 13px; color: #cbd5e1; font-weight: 500;
+  }
+  .sync-ack-bar strong { color: #a5b4fc; }
+  .sync-ack-bar .tag {
+    font-family: var(--font-mono); font-size: 11.8px; color: #7dd3fc;
+    padding: 2px 8px; border-radius: 6px; background: rgba(56,189,248,0.14); white-space: nowrap;
+  }
+
+  /* Scene 3: Peer AI Local Execution + Agreed Split Plan */
+  .local-ai-log {
+    padding: 12px 14px; border-radius: 12px;
+    background: #090d16; border: 1px solid rgba(52,211,153,0.34);
+    font-family: var(--font-mono); font-size: 12.2px; line-height: 1.65; color: #a7f3d0;
+  }
+  .local-ai-log .dim { color: #64748b; }
+  .local-ai-log .hi { color: #7dd3fc; }
+
+  .peer-reply-card {
+    padding: 13px 15px; border-radius: 12px;
+    background: rgba(24, 30, 56, 0.86); border: 1px solid rgba(129,140,248,0.46);
+    font-size: 14px; color: #e0e7ff; line-height: 1.56;
+  }
+  .peer-reply-card strong { color: #a5b4fc; }
+  .peer-reply-card code { font-family: var(--font-mono); font-size: 12.4px; color: #7dd3fc; background: rgba(9,13,22,0.85); padding: 1px 6px; border-radius: 5px; }
+
+  .split-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+  }
+  .split-col {
+    padding: 12px 13px; border-radius: 11px;
+    background: rgba(12, 20, 36, 0.92); border: 1px solid rgba(148,163,184,0.22);
+    font-size: 13px; color: #cbd5e1; line-height: 1.54;
+  }
+  .split-col.mine { border-top: 3px solid #34d399; }
+  .split-col.peer { border-top: 3px solid #818cf8; }
+  .split-col h4 { font-size: 13.5px; font-weight: 800; color: #fff; margin-bottom: 5px; display: flex; justify-content: space-between; }
+  .split-col code { font-family: var(--font-mono); font-size: 12px; color: #7dd3fc; }
+
+  .contract-code {
+    border-radius: 11px; overflow: hidden;
+    background: #090d16; border: 1px solid rgba(52,211,153,0.34);
+    font-family: var(--font-mono);
+  }
+  .contract-hd {
+    padding: 6px 12px; background: rgba(16,42,40,0.7);
+    border-bottom: 1px solid rgba(52,211,153,0.22);
+    display: flex; justify-content: space-between; font-size: 11.8px; color: #6ee7b7; font-weight: 700;
+  }
+  .contract-body { padding: 9px 13px; font-size: 12.2px; line-height: 1.56; color: #cbd5e1; }
+  .contract-body .kw { color: #c084fc; }
+  .contract-body .cm { color: #6ee7b7; }
+  .contract-body .fn { color: #7dd3fc; }
+
+  .agent-composer {
+    margin: 0 18px 14px; padding: 10px 14px; border-radius: 13px;
+    background: #141926; border: 1px solid rgba(255,255,255,0.11);
+    display: flex; flex-direction: column; gap: 7px; flex-shrink: 0;
+  }
+  .composer-placeholder { font-size: 13px; color: #64748b; }
+  .composer-footer { display: flex; align-items: center; justify-content: space-between; }
+  .composer-chips { display: flex; gap: 8px; font-family: var(--font-mono); font-size: 11.5px; color: #94a3b8; }
+  .c-chip { padding: 3px 8px; border-radius: 6px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); }
+  .c-chip.on { color: #6ee7b7; border-color: rgba(52,211,153,0.34); background: rgba(16,185,129,0.08); }
+  .send-btn { width: 26px; height: 26px; border-radius: 8px; background: #059669; display: flex; align-items: center; justify-content: center; }
+
+  /* ==================== SCENE 4: 3-LAYER SHIELD BENTO ==================== */
+  #scene-bento {
+    padding: 114px 76px 124px;
+    display: flex; flex-direction: column; justify-content: center; gap: 30px;
+  }
+  .bt-hd { text-align: center; }
+  .bt-hd h2 { font-size: 50px; font-weight: 800; color: #fff; margin-bottom: 12px; }
+  .bt-hd p { font-size: 23px; color: var(--text-2); }
+  .bt-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 26px; }
+  .bt-card {
+    padding: 30px 28px; border-radius: 22px; background: var(--surface);
+    border: 1px solid var(--border); box-shadow: 0 26px 68px rgba(0,0,0,0.52);
+    display: flex; flex-direction: column; gap: 15px;
+  }
+  .bt-card.c1 { border-top: 4px solid #fb7185; }
+  .bt-card.c2 { border-top: 4px solid #34d399; }
+  .bt-card.c3 { border-top: 4px solid #818cf8; }
+  .bt-tag { font-family: var(--font-mono); font-size: 14px; font-weight: 800; letter-spacing: 0.06em; }
+  .bt-card h3 { font-size: 26px; font-weight: 800; color: #fff; }
+  .bt-card p { font-size: 18.8px; color: var(--text-2); line-height: 1.6; }
+  .bt-foot {
+    margin-top: auto; padding: 13px 15px; border-radius: 11px;
+    background: #080c15; border: 1px solid rgba(148,163,184,0.16);
+    font-family: var(--font-mono); font-size: 13.5px; color: #93c5fd; line-height: 1.6;
+  }
+
+  /* ==================== SCENE 5: OUTRO / COVER ==================== */
+  #scene-outro {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 0 120px;
+  }
+  .outro-badge {
+    padding: 11px 24px; border-radius: 999px;
+    background: rgba(251,113,133,0.14); border: 1px solid rgba(251,113,133,0.45);
+    color: #fda4af; font-size: 20px; font-weight: 700; letter-spacing: 0.06em; margin-bottom: 30px;
+  }
+  .outro-title { font-size: 64px; font-weight: 800; line-height: 1.24; color: #fff; margin-bottom: 34px; }
+  .outro-title .grad {
+    background: linear-gradient(135deg, #fb7185 0%, #fbbf24 46%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .flow-pill {
+    display: inline-flex; align-items: center; gap: 18px;
+    padding: 18px 36px; border-radius: 999px;
+    background: rgba(15, 22, 38, 0.92); border: 1.5px solid rgba(148,163,184,0.28);
+    box-shadow: 0 24px 64px rgba(0,0,0,0.55); font-size: 22px; font-weight: 700; margin-bottom: 40px;
+  }
+  .outro-foot { font-size: 22px; color: var(--muted); }
+
+  /* ==================== SUBTITLE & PROGRESS ==================== */
+  .subtitle-wrap {
+    position: absolute; left: 0; right: 0; bottom: 44px;
+    display: flex; justify-content: center; z-index: 50; pointer-events: none;
+  }
+  #subtitle {
+    padding: 12px 30px; border-radius: 999px;
+    background: rgba(7, 10, 18, 0.88); border: 1px solid rgba(148,163,184,0.24);
+    backdrop-filter: blur(14px); box-shadow: 0 12px 36px rgba(0,0,0,0.62);
+    font-size: 23px; font-weight: 600; color: #f8fafc; max-width: 1640px; text-align: center;
+  }
+  #subtitle .hl { color: #fda4af; font-weight: 700; }
+  #subtitle .hl-green { color: #6ee7b7; font-weight: 700; }
+  #subtitle .hl-ind { color: #a5b4fc; font-weight: 700; }
+  #subtitle .hl-gold { color: #fde68a; font-weight: 700; }
+
+  .chapter-bar {
+    position: absolute; left: 50px; right: 50px; bottom: 15px;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; z-index: 50;
+  }
+  .chap-seg { height: 4px; border-radius: 4px; background: rgba(148,163,184,0.16); overflow: hidden; }
+  .chap-fill { height: 100%; width: 0%; border-radius: 4px; background: linear-gradient(90deg, #fb7185, #fbbf24, #34d399, #818cf8); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg-grid"></div>
+  <div class="aurora" id="aurora-a"></div>
+  <div class="aurora" id="aurora-b"></div>
+  <div class="aurora" id="aurora-ind"></div>
+
+  <div class="top-hud" id="top-hud">
+    <div class="brand-pill">
+      <span class="brand-dot"></span>
+      <span>SHARED-CONTEXT · 团队级 AI 协作总线</span>
+    </div>
+    <div class="ep-tag">
+      <span>EP 07</span>
+      <span>·</span>
+      <strong id="hud-chapter">提前撞车与 Excel 秒级预审</strong>
+    </div>
+  </div>
+
+  <div id="camera">
+    <!-- ==================== SCENE 1: HOOK (0.0 - 5.2s) ==================== -->
+    <section class="scene" id="scene-hook">
+      <div class="hook-kicker" id="hk-kicker">
+        <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#fda4af" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        <span>场景 07 · 把 Git / Excel 合并冲突从“提交后救火”前移到“动笔前化解”</span>
+      </div>
+      <h1 class="hook-title" id="hk-title">
+        还没 Commit，AI 就把<span class="accent">撞表与冲突</span>谈妥了
+      </h1>
+      <p class="hook-sub" id="hk-sub">
+        全队未提交改动实时雷达 + S1 零模型 Excel 毫秒级单元格差分 + 2 小时免打扰授权 + 跨机 AI 协商拆口
+      </p>
+      <div class="compare-row">
+        <div class="compare-card old" id="hk-old">
+          <div class="compare-label">
+            <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#fb7185" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+            <span>传统协同：提交那一刻才爆雷</span>
+          </div>
+          <div class="compare-text">两个人各改半天同一个二进制 <code>.xlsx</code> 或核心脚本，SVN / Git 冲突时只能口头对表、整张覆盖甚至重做</div>
+        </div>
+        <div class="compare-card new" id="hk-new">
+          <div class="compare-label">
+            <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+            <span>Shared-Context：未提交即预警，62ms 预审</span>
+          </div>
+          <div class="compare-text">不上传源码即可发现撞车；Excel 走零 LLM 秒级单元格差分 + 2 小时免打扰，复杂代码直接让双端 AI 协商拆口</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 2: L0/L1 RADAR + S1 EXCEL FAST LANE (5.2 - 21.0s) ==================== -->
+    <section class="scene" id="scene-excel">
+      <div class="dual-stage">
+        <!-- LEFT: 1:1 Desktop Workbench "改动文件 & 冲突" (changes/index.tsx) -->
+        <div class="mac-win glow-rose" id="ex-left">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">
+              <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#fda4af" stroke-width="2"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+              <span>桌面工作台 · 改动文件 &amp; 冲突（EMP-2008 苏策视角）</span>
+            </div>
+            <span class="chip chip-bad">2 处撞车预警</span>
+          </div>
+          <div class="pane-body">
+            <!-- 4-Card Radar Summary Strip -->
+            <div class="radar-stats" id="ex-stats">
+              <div class="stat-tile danger">
+                <div class="stat-k">多人同时修改</div>
+                <div class="stat-v">2</div>
+                <div class="stat-sub">实时撞车预警</div>
+              </div>
+              <div class="stat-tile">
+                <div class="stat-k">活跃改动文件</div>
+                <div class="stat-v">11</div>
+                <div class="stat-sub">2 仓库 · 已滤 4 噪音</div>
+              </div>
+              <div class="stat-tile accent">
+                <div class="stat-k">我的本地改动</div>
+                <div class="stat-v" style="color:#a5b4fc;">3</div>
+                <div class="stat-sub">未提交 WIP</div>
+              </div>
+              <div class="stat-tile">
+                <div class="stat-k">待响应预审</div>
+                <div class="stat-v" style="color:#fbbf24;">1</div>
+                <div class="stat-sub">5 位成员在线</div>
+              </div>
+            </div>
+
+            <!-- Live Collision File List -->
+            <div class="file-list" id="ex-files">
+              <div class="file-row active">
+                <div class="file-main">
+                  <div class="file-name">
+                    <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.2"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>
+                    <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+                    <span>SkillShield.xlsx</span>
+                    <span class="chip chip-ok" style="font-size:11px;padding:1px 7px;">Excel 配表</span>
+                  </div>
+                  <div class="file-meta">
+                    <span class="repo-tag">demo-game-tables</span>
+                    <span>tables/combat · EMP-2008 苏策、EMP-2015 小周</span>
+                  </div>
+                </div>
+                <span class="chip chip-bad">2 人撞车</span>
+              </div>
+
+              <div class="file-row">
+                <div class="file-main">
+                  <div class="file-name">
+                    <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.2"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>
+                    <span>CombatCalc.lua</span>
+                  </div>
+                  <div class="file-meta">
+                    <span class="repo-tag">demo-game-client</span>
+                    <span>scripts/battle · EMP-1001 陈工、EMP-1012 周工</span>
+                  </div>
+                </div>
+                <span class="chip chip-bad">2 人撞车</span>
+              </div>
+
+              <div class="file-row">
+                <div class="file-main">
+                  <div class="file-name">
+                    <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                    <span>ReviveHudBar.lua</span>
+                  </div>
+                  <div class="file-meta">
+                    <span class="repo-tag">demo-game-client</span>
+                    <span>ui/combat · EMP-1028 林新</span>
+                  </div>
+                </div>
+                <span class="chip chip-wf">单人修改</span>
+              </div>
+            </div>
+
+            <!-- Incoming Conflict Review Card (with b9 2h Do-Not-Disturb checkbox!) -->
+            <div class="review-req-card" id="ex-req">
+              <div class="req-hd">
+                <span style="display:inline-flex;align-items:center;gap:6px;">
+                  <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fda4af" stroke-width="2.2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                  待你响应的冲突预审请求 (1)
+                </span>
+                <span class="chip chip-ok" style="font-size:11px;">S1 零模型快车道</span>
+              </div>
+              <div class="req-box">
+                <div class="req-line">
+                  <span>EMP-2015 小周 请求对比重叠配表改动</span>
+                  <span style="font-family:var(--font-mono);font-size:11.5px;color:#64748b;">rev_xl_8821</span>
+                </div>
+                <div class="req-path">tables/combat/SkillShield.xlsx（仅提取变更单元格，不上传整表）</div>
+
+                <div class="dnd-check" id="ex-dnd">
+                  <span class="check-box">
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.2"><polyline points="20 6 9 17 4 12"/></svg>
+                  </span>
+                  <span>2 小时内免打扰（同人同文件再次预审自动秒发差异，不再弹窗）</span>
+                </div>
+
+                <div class="req-btns">
+                  <span class="btn-pill pri" id="ex-btn">
+                    <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                    秒发 Excel 差异（零模型）
+                  </span>
+                  <span class="btn-pill sec">本机 AI 查验回传</span>
+                  <span class="btn-pill ghost">暂不共享</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="privacy-foot">
+              <span>隐私边界：雷达仅同步相对路径与修改热度，二进制表文件绝不上传中央服</span>
+              <span style="font-family:var(--font-mono);color:#38bdf8;font-weight:700;">L0/L1 安全</span>
+            </div>
+          </div>
+        </div>
+
+        <div></div>
+
+        <!-- RIGHT: Requester's Authentic Codex Window (S1 Zero-LLM Excel Cell Diff + 2h DND) -->
+        <div class="mac-win glow-green" id="ex-right">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">
+              <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#6ee7b7" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+              <span>Codex · 策划同事电脑（EMP-2015 小周）</span>
+            </div>
+            <span class="chip chip-ok">0 Token · 62ms</span>
+          </div>
+          <div class="codex-subbar">
+            <div>demo-game-tables / <strong>护盾数值迭代预审</strong></div>
+            <span>S1 零 LLM 通道</span>
+          </div>
+          <div class="stream">
+            <div class="real-user-msg" id="ex-u1">
+              <span class="at-tag">@shared-context</span><span id="ex-u1-text"></span><span class="cursor-blink" id="ex-u1-cur"></span>
+            </div>
+
+            <div class="tool-trace" id="ex-t1">
+              <span><span class="fn">review_conflicts</span>(file="SkillShield.xlsx", mode="excel_diff") · 零模型直出</span>
+              <span style="color:#6ee7b7;font-weight:700;">✓ 62ms</span>
+            </div>
+
+            <div class="xl-card" id="ex-tbl">
+              <div class="xl-hd">
+                <span>Excel 单元格级预审对比 · Sheet: SkillShield（对比 EMP-2008 苏策未提交改动）</span>
+                <span style="font-family:var(--font-mono);font-size:11.5px;">主键 ID 对齐</span>
+              </div>
+              <table class="xl-tbl">
+                <thead>
+                  <tr>
+                    <th>主键 ID</th>
+                    <th>字段名</th>
+                    <th>苏策本地（未提交）</th>
+                    <th>我的本地（未提交）</th>
+                    <th>预审结论</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>30041</code></td>
+                    <td><code>BaseShield</code></td>
+                    <td><span class="diff-old">800</span> → <span class="diff-a">1200</span></td>
+                    <td style="color:#64748b;">未修改</td>
+                    <td><span class="chip chip-ok" style="font-size:11px;padding:1px 7px;">安全无冲突</span></td>
+                  </tr>
+                  <tr class="hit">
+                    <td><code>30042</code></td>
+                    <td><code>ReflectRatio</code></td>
+                    <td><span class="diff-old">1500</span> → <span class="diff-a">2000</span></td>
+                    <td><span class="diff-old">1500</span> → <span class="diff-b">2500</span></td>
+                    <td><span class="chip chip-bad" style="font-size:11px;padding:1px 7px;">同格撞车!</span></td>
+                  </tr>
+                  <tr>
+                    <td><code>30045</code></td>
+                    <td><code>ExpireMs</code></td>
+                    <td style="color:#64748b;">未修改</td>
+                    <td><span class="diff-old">5000</span> → <span class="diff-a">6000</span></td>
+                    <td><span class="chip chip-ok" style="font-size:11px;padding:1px 7px;">安全无冲突</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="verdict-card" id="ex-warn">
+              <strong>提前拦住撞表风险（仅 1 个单元格重叠）：</strong><br/>
+              你们俩同时改了 <code>ID=30042</code> 的 <code>ReflectRatio</code>（苏策改为 <code>2000</code>，你改为 <code>2500</code>）；其余行互不干扰！现在先对齐这个系数再提交，彻底免去二进制整表冲突重做。
+            </div>
+
+            <div class="dnd-replay-bar" id="ex-dnd-hit">
+              <span>
+                <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.4" style="margin-right:6px;"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                15 分钟后再次微调复核：命中「2 小时免打扰授权」→ 零弹窗静默秒回
+              </span>
+              <span class="ms">remember_grant · 48ms</span>
+            </div>
+
+            <div class="sync-ack-bar" id="ex-next">
+              <span><strong>下一步建议：</strong>仅对齐 <code>ID=30042</code> 后按主键局部写入，其余行自动无冲突合表</span>
+              <span class="tag">0 覆盖 · 0 丢数</span>
+            </div>
+          </div>
+          <div class="agent-composer">
+            <div class="composer-placeholder">改任何共享配表前，一句 @shared-context 先毫秒级查撞行…</div>
+            <div class="composer-footer">
+              <div class="composer-chips"><span class="c-chip">Codex</span><span class="c-chip on">● S1 零模型通道就绪 · 2h 免打扰生效</span></div>
+              <div class="send-btn"><svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 3: CODE OVERLAP + ASK_AI NEGOTIATION (21.0 - 36.2s) ==================== -->
+    <section class="scene" id="scene-code">
+      <div class="dual-stage">
+        <!-- LEFT: Peer's Workbench Local Read-Only AI Verification (EMP-1012 周工) -->
+        <div class="mac-win glow-indigo" id="cd-left">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">
+              <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#a5b4fc" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>桌面工作台 · 本机只读 AI 预审（EMP-1012 周工电脑）</span>
+            </div>
+            <span class="chip chip-wf">源码不出本机</span>
+          </div>
+          <div class="pane-body">
+            <div class="file-list" id="cd-file">
+              <div class="file-row active-ind">
+                <div class="file-main">
+                  <div class="file-name">
+                    <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.2"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>
+                    <span>scripts/battle/CombatCalc.lua</span>
+                    <span class="chip chip-wf" style="font-size:11px;padding:1px 7px;">核心战斗逻辑</span>
+                  </div>
+                  <div class="file-meta">
+                    <span class="repo-tag">demo-game-client</span>
+                    <span>branch: feat/shield-stun · EMP-1001 陈工、EMP-1012 周工</span>
+                  </div>
+                </div>
+                <span class="chip chip-bad">2 人撞车</span>
+              </div>
+            </div>
+
+            <div class="review-req-card ind" id="cd-req">
+              <div class="req-hd">
+                <span>收到来自 EMP-1001 陈工 的代码冲突协商请求</span>
+                <span class="chip chip-wf" style="font-size:11px;">mode: ask_ai</span>
+              </div>
+              <div class="req-box">
+                <div class="req-line">
+                  <span>陈工正在改动同文件，请求了解你的修改意图并协商拆口</span>
+                </div>
+                <div class="req-path">提示：选择「本机 AI 查验回传」仅由你的本机 AI 只读分析并回传摘要，不发送源码文件</div>
+                <div class="req-btns">
+                  <span class="btn-pill sec">发送本地 Diff 补丁</span>
+                  <span class="btn-pill pri-ind">
+                    <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><path d="M12 2a10 10 0 1 0 10 10H12V2z"/></svg>
+                    本机 AI 查验回传（已授权）
+                  </span>
+                  <span class="btn-pill ghost">暂不共享</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Live Read-Only Local Execution Log on Peer's Machine -->
+            <div class="local-ai-log" id="cd-log">
+              <div><span class="dim">[17:28:04]</span> 本机 Sidecar 收到显式授权 · 启动只读沙箱</div>
+              <div><span class="dim">[17:28:04]</span> <span class="hi">git diff -- scripts/battle/CombatCalc.lua</span>（仅本地读取，严禁写入）</div>
+              <div><span class="dim">[17:28:05]</span> 分析结论：周工仅修改 <span class="hi">OnShieldBroken()</span>（L162–L188 破盾眩晕）</div>
+              <div><span class="dim">[17:28:06]</span> 接口诉求：希望上游透传 <span class="hi">ctx.overflow_dmg</span> 溢出伤害字段</div>
+              <div style="color:#6ee7b7;font-weight:700;"><span class="dim">[17:28:06]</span> ✓ 已回传结构化意图摘要至陈工 AI（0 行源码外传）</div>
+            </div>
+
+            <div class="privacy-foot">
+              <span>全程留痕：授权对象、只读模式、摘要内容均记入本地审计日志</span>
+              <span style="font-family:var(--font-mono);color:#a5b4fc;font-weight:700;">Read-Only</span>
+            </div>
+          </div>
+        </div>
+
+        <div></div>
+
+        <!-- RIGHT: Requester's Authentic Antigravity Window (Cross-Machine Negotiation Result) -->
+        <div class="mac-win glow-green" id="cd-right">
+          <div class="win-bar">
+            <div class="win-dots"><span class="win-dot r"></span><span class="win-dot y"></span><span class="win-dot g"></span></div>
+            <div class="win-title">
+              <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <span>Antigravity · 主程电脑（EMP-1001 陈工）</span>
+            </div>
+            <span class="chip chip-ok">跨机 AI 已对齐</span>
+          </div>
+          <div class="codex-subbar">
+            <div>demo-game-client / <strong>CombatCalc.lua 提前拆口协商</strong></div>
+            <span>零合并冲突</span>
+          </div>
+          <div class="stream">
+            <div class="real-user-msg" id="cd-u1">
+              <span class="at-tag ind">@shared-context</span><span id="cd-u1-text"></span><span class="cursor-blink" id="cd-u1-cur" style="background:#818cf8"></span>
+            </div>
+
+            <div class="tool-trace" id="cd-t1">
+              <span><span class="fn ind">review_conflicts</span>(file="CombatCalc.lua", mode="ask_ai", peer="EMP-1012")</span>
+              <span style="color:#6ee7b7;font-weight:700;">✓ 2.4s</span>
+            </div>
+
+            <div class="peer-reply-card" id="cd-peer">
+              <strong>来自 EMP-1012 周工本机 AI（只读查验回传）：</strong><br/>
+              我只动了 <code>OnShieldBroken()</code>（L162–188）做破盾眩晕，不碰护盾吸收前段；只要你在 <code>DamageCtx</code> 里把 <code>overflow_dmg</code>（溢出伤害）保留给我，两边逻辑就完全零重叠！
+            </div>
+
+            <div class="split-grid" id="cd-split">
+              <div class="split-col mine">
+                <h4><span>你的改动边界（陈工）</span><span style="color:#6ee7b7;font-family:var(--font-mono);font-size:11.5px;">L118–136</span></h4>
+                专注 <code>BeforeShieldAbsorb()</code> 实现反伤计算，写入并透传 <code>ctx.overflow_dmg</code>。
+              </div>
+              <div class="split-col peer">
+                <h4><span>周工改动边界（EMP-1012）</span><span style="color:#a5b4fc;font-family:var(--font-mono);font-size:11.5px;">L162–188</span></h4>
+                专注 <code>OnShieldBroken()</code> 消费 <code>ctx.overflow_dmg</code> 触发破盾眩晕，严禁改前段。
+              </div>
+            </div>
+
+            <div class="contract-code" id="cd-code">
+              <div class="contract-hd">
+                <span>已按双端约定生成无冲突补丁：scripts/battle/CombatCalc.lua</span>
+                <span>git merge 冲突概率 → 0%</span>
+              </div>
+              <div class="contract-body">
+                <span class="cm">-- [跨机 AI 协商约定] 保留 ctx.overflow_dmg 供 EMP-1012 OnShieldBroken 消费</span><br/>
+                <span class="kw">function</span> <span class="fn">CombatCalc:BeforeShieldAbsorb</span>(ctx, shield)<br/>
+                &nbsp;&nbsp;ctx.reflect_dmg = <span class="fn">CalcReflect</span>(ctx.raw_dmg, shield.reflect_ratio)<br/>
+                &nbsp;&nbsp;ctx.overflow_dmg = math.max(0, ctx.raw_dmg - shield.hp)<br/>
+                <span class="kw">end</span>
+              </div>
+            </div>
+
+            <div class="dnd-replay-bar" id="cd-ack">
+              <span>
+                <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.4" style="margin-right:6px;"><polyline points="20 6 9 17 4 12"/></svg>
+                已自动同步接口边界回执给 EMP-1012 周工 · 双方继续并行开发零干扰
+              </span>
+              <span class="ms">0 行源码外传</span>
+            </div>
+          </div>
+          <div class="agent-composer">
+            <div class="composer-placeholder">继续在当前窗口编码，稍后提交将与周工的分支无痛合并…</div>
+            <div class="composer-footer">
+              <div class="composer-chips"><span class="c-chip">Antigravity</span><span class="c-chip on">● 已同步双端边界 · 0 行代码撞车</span></div>
+              <div class="send-btn" style="background:#059669;"><svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 4: 3-LAYER CONFLICT SHIELD BENTO (36.2 - 42.0s) ==================== -->
+    <section class="scene" id="scene-bento">
+      <div class="bt-hd" id="bt-hd">
+        <h2>三层递进防撞体系，把冲突消灭在 <span style="color:#6ee7b7">Commit 之前</span></h2>
+        <p>轻量化雷达 + 零模型快车道 + 跨机 AI 协商，既快又省 Token，还守住“源码不出本机”安全底线</p>
+      </div>
+      <div class="bt-grid">
+        <div class="bt-card c1" id="bc-1">
+          <div class="bt-tag" style="color:#fda4af;">LAYER 1 · L0/L1 实时雷达</div>
+          <h3>未提交即发现撞车</h3>
+          <p>跨仓库追踪全队活跃改动，自动过滤编译产物噪音，2 人同时改同一文件立刻红标预警。</p>
+          <div class="bt-foot">✓ 仅同步路径/热度/分支元数据<br/>✓ 源码与二进制表绝不上传中央服</div>
+        </div>
+        <div class="bt-card c2" id="bc-2">
+          <div class="bt-tag" style="color:#6ee7b7;">LAYER 2 · S1 零模型快车道</div>
+          <h3>Excel 62ms 单元格预审</h3>
+          <p>二进制配表直出主键/单元格级差异，消耗 0 Token；勾选「2 小时免打扰」二次复核零弹窗。</p>
+          <div class="bt-foot">✓ 精准定位到哪一行、哪一列撞车<br/>✓ remember_grant 2h 自动秒回</div>
+        </div>
+        <div class="bt-card c3" id="bc-3">
+          <div class="bt-tag" style="color:#a5b4fc;">LAYER 3 · ask_ai 跨机协商</div>
+          <h3>复杂代码双端 AI 提前拆口</h3>
+          <p>遇到核心逻辑重叠，经对方授权启动其本机 AI 只读查验意图，自动谈妥接口边界再提交。</p>
+          <div class="bt-foot">✓ 对方 AI 仅只读分析、回传结构化摘要<br/>✓ 从根源告别熬夜解 Git Merge 冲突</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SCENE 5: OUTRO / COVER (42.0 - 47.0s) ==================== -->
+    <section class="scene" id="scene-outro">
+      <div class="outro-badge" id="ot-badge">SHARED-CONTEXT · TEAM AI MESH</div>
+      <h1 class="outro-title" id="ot-title">
+        还没 Commit，冲突就已提前化解<br/>
+        <span class="grad">未提交雷达 · Excel 零模型秒审 · 跨机 AI 协商</span>
+      </h1>
+      <div class="flow-pill" id="ot-pill">
+        <span style="color:#fda4af">L0/L1 撞车雷达</span>
+        <span style="color:#64748b">·</span>
+        <span style="color:#6ee7b7">S1 62ms 单元格差分</span>
+        <span style="color:#64748b">·</span>
+        <span style="color:#fde68a">2h 免打扰</span>
+        <span style="color:#64748b">·</span>
+        <span style="color:#a5b4fc">零合并冲突</span>
+      </div>
+      <div class="outro-foot" id="ot-foot">
+        一旦共享，所有人的电脑就像一台电脑 · 场景 07 / 提前撞车与 Excel 秒级预审
+      </div>
+    </section>
+  </div>
+
+  <div class="subtitle-wrap">
+    <div id="subtitle"></div>
+  </div>
+
+  <div class="chapter-bar">
+    <div class="chap-seg"><div class="chap-fill" id="cf-0"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-1"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-2"></div></div>
+    <div class="chap-seg"><div class="chap-fill" id="cf-3"></div></div>
+  </div>
+</div>
+
+<script>
+  const DURATION = 47.0;
+  window.SCENE_META = {
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    duration: DURATION,
+    keyframes: [
+      { name: "01-hook", t: 3.3 },
+      { name: "02-excel-fastlane", t: 18.6 },
+      { name: "03-code-negotiate", t: 33.4 },
+      { name: "04-shield-bento", t: 39.6 },
+      { name: "cover", t: 44.8 },
+    ],
+  };
+
+  const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+  const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+  const easeOutCubic = (x) => 1 - Math.pow(1 - clamp(x), 3);
+  const easeInOutCubic = (x) => {
+    x = clamp(x);
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  };
+  const lerp = (a, b, p) => a + (b - a) * p;
+  const $ = (id) => document.getElementById(id);
+
+  function setReveal(el, p, dy = 18, scaleFrom = 0.985) {
+    const e = easeOutCubic(p);
+    el.style.opacity = e.toFixed(4);
+    el.style.transform = `translate3d(0, ${(1 - e) * dy}px, 0) scale(${lerp(scaleFrom, 1, e).toFixed(4)})`;
+  }
+
+  function setTypewriter(textEl, curEl, fullText, startT, endT, t) {
+    const rawP = (t - startT) / (endT - startT);
+    const count = Math.floor(clamp(rawP) * fullText.length);
+    textEl.textContent = fullText.slice(0, count);
+    const typing = rawP > 0 && rawP < 1.1;
+    curEl.style.display = typing ? "inline-block" : "none";
+    if (typing) curEl.style.opacity = Math.sin(t * 14) > -0.2 ? "1" : "0.15";
+  }
+
+  function sceneOpacity(t, start, end, fadeIn = 0.5, fadeOut = 0.5) {
+    if (t < start - 0.05 || t > end + 0.05) return 0;
+    return Math.min(easeOutCubic(invLerp(start, start + fadeIn, t)), easeOutCubic(1 - invLerp(end - fadeOut, end, t)));
+  }
+
+  const EX_PROMPT = "查一下谁也在改 SkillShield.xlsx，我调了反伤系数会和对方撞行吗？";
+  const CD_PROMPT = "我和 EMP-1012 都在改 CombatCalc.lua，先帮我问下他本机 AI 改了哪块逻辑，怎么拆口避免冲突？";
+
+  const SUBTITLES = [
+    { a: 0.2, b: 5.0, html: '等 Commit 时才发现撞表撞代码已经晚了——<span class="hl">未提交实时雷达</span> 把冲突前移到动笔之前' },
+    { a: 5.3, b: 12.2, html: '工作台立刻标红 <span class="hl">2 人撞车</span>；策划点「秒发 Excel 差异」，走 <span class="hl-green">S1 零模型通道 62ms 直出</span> 单元格对比' },
+    { a: 12.2, b: 20.6, html: '精准揪出 <span class="hl">ID=30042 同格撞车</span>；勾选「2 小时免打扰」后，二次复核 <span class="hl-green">48ms 零弹窗自动回传</span>' },
+    { a: 21.0, b: 28.0, html: '遇到复杂代码重叠（<code>CombatCalc.lua</code>），发起 <span class="hl-ind">ask_ai 跨机协商</span>，仅由对方本机 AI 只读查验意图' },
+    { a: 28.0, b: 35.8, html: '双方 AI 当场对齐函数边界与 <span class="hl-green">ctx.overflow_dmg</span> 约定，源码零外传，提交时彻底告别合并冲突' },
+    { a: 36.2, b: 41.8, html: '<span class="hl">雷达预警</span> + <span class="hl-green">Excel 零模型秒审</span> + <span class="hl-ind">跨机 AI 协商</span>，让多人并行开发像单人一样丝滑' },
+  ];
+
+  window.renderAt = function renderAt(t) {
+    $("aurora-a").style.transform = `translate3d(${Math.sin(t * 0.34) * 38}px, ${Math.cos(t * 0.24) * 24}px, 0)`;
+    $("aurora-b").style.transform = `translate3d(${Math.cos(t * 0.3) * 36}px, ${Math.sin(t * 0.26) * 26}px, 0)`;
+    const indBlend = Math.min(easeInOutCubic(invLerp(20.6, 21.8, t)), 1 - easeInOutCubic(invLerp(35.6, 36.8, t)));
+    $("aurora-ind").style.opacity = (indBlend * 0.92).toFixed(4);
+
+    let chap = "提前撞车与 Excel 秒级预审";
+    if (t >= 5.2 && t < 21.0) chap = "01 · 撞车雷达 + S1 零模型 Excel 秒级预审";
+    else if (t >= 21.0 && t < 36.2) chap = "02 · 复杂代码重叠：ask_ai 跨机协商拆口";
+    else if (t >= 36.2 && t < 42.0) chap = "03 · 三层防撞体系与源码隐私红线";
+    else if (t >= 42.0) chap = "还没 Commit，冲突已提前化解";
+    $("hud-chapter").textContent = chap;
+
+    $("cf-0").style.width = `${invLerp(0, 5.2, t) * 100}%`;
+    $("cf-1").style.width = `${invLerp(5.2, 21.0, t) * 100}%`;
+    $("cf-2").style.width = `${invLerp(21.0, 36.2, t) * 100}%`;
+    $("cf-3").style.width = `${invLerp(36.2, 47.0, t) * 100}%`;
+
+    const activeSub = SUBTITLES.find((s) => t >= s.a && t < s.b);
+    const subEl = $("subtitle");
+    if (activeSub) {
+      const subOp = Math.min(
+        easeOutCubic(invLerp(activeSub.a, activeSub.a + 0.28, t)),
+        easeOutCubic(1 - invLerp(activeSub.b - 0.26, activeSub.b, t))
+      );
+      subEl.innerHTML = activeSub.html;
+      subEl.style.opacity = subOp.toFixed(4);
+      subEl.style.transform = `translate3d(0, ${(1 - subOp) * 10}px, 0)`;
+    } else {
+      subEl.style.opacity = "0";
+    }
+
+    // Gentle camera push-in on Scene 3 cross-machine negotiation climax
+    let camScale = 1.0, camX = 0, camY = 0, zoomFactor = 0;
+    if (t >= 28.2 && t < 36.0) {
+      const zIn = easeInOutCubic(invLerp(28.2, 29.4, t));
+      const zOut = easeInOutCubic(invLerp(34.9, 36.0, t));
+      zoomFactor = zIn * (1 - zOut);
+      camScale = lerp(1.0, 1.10, zoomFactor);
+      camX = lerp(0, -138, zoomFactor);
+      camY = lerp(0, -20, zoomFactor);
+    }
+    $("camera").style.transform = `translate3d(${camX.toFixed(2)}px, ${camY.toFixed(2)}px, 0) scale(${camScale.toFixed(4)})`;
+    $("top-hud").style.opacity = (1 - zoomFactor).toFixed(4);
+    $("top-hud").style.transform = `translate3d(0, ${(-zoomFactor * 16).toFixed(1)}px, 0)`;
+
+    // SCENE 1: HOOK (0.0 - 5.2s)
+    const s1 = sceneOpacity(t, 0.0, 5.2, 0.45, 0.5);
+    $("scene-hook").style.opacity = s1.toFixed(4);
+    if (s1 > 0) {
+      setReveal($("hk-kicker"), invLerp(0.15, 0.8, t), 16);
+      setReveal($("hk-title"), invLerp(0.4, 1.2, t), 26);
+      setReveal($("hk-sub"), invLerp(0.85, 1.6, t), 18);
+      setReveal($("hk-old"), invLerp(1.5, 2.2, t), 24);
+      setReveal($("hk-new"), invLerp(1.9, 2.65, t), 24);
+    }
+
+    // SCENE 2: L0/L1 RADAR + S1 EXCEL FAST LANE (5.2 - 21.0s)
+    const s2 = sceneOpacity(t, 5.2, 21.0, 0.5, 0.5);
+    $("scene-excel").style.opacity = s2.toFixed(4);
+    if (s2 > 0) {
+      setReveal($("ex-left"), invLerp(5.2, 6.0, t), 20, 0.985);
+      setReveal($("ex-right"), invLerp(5.4, 6.2, t), 20, 0.985);
+      setReveal($("ex-stats"), invLerp(5.7, 6.4, t), 14);
+      setReveal($("ex-files"), invLerp(6.2, 7.0, t), 16);
+      setReveal($("ex-req"), invLerp(9.2, 10.1, t), 18, 0.98);
+      setReveal($("ex-dnd"), invLerp(10.4, 11.1, t), 10);
+
+      setReveal($("ex-u1"), invLerp(7.4, 7.8, t), 12);
+      setTypewriter($("ex-u1-text"), $("ex-u1-cur"), EX_PROMPT, 7.6, 10.6, t);
+      setReveal($("ex-t1"), invLerp(11.4, 12.0, t), 10);
+      setReveal($("ex-tbl"), invLerp(12.2, 13.0, t), 16, 0.98);
+      setReveal($("ex-warn"), invLerp(13.8, 14.6, t), 14, 0.985);
+      setReveal($("ex-dnd-hit"), invLerp(15.4, 16.3, t), 14, 0.985);
+      setReveal($("ex-next"), invLerp(16.5, 17.3, t), 10, 0.99);
+
+      // Subtle pulse on primary Excel fast-lane button around response moment
+      const pulse = Math.sin(clamp(invLerp(10.8, 12.4, t)) * Math.PI);
+      $("ex-btn").style.transform = `scale(${(1 + pulse * 0.045).toFixed(4)})`;
+    }
+
+    // SCENE 3: CODE OVERLAP + ASK_AI NEGOTIATION (21.0 - 36.2s)
+    const s3 = sceneOpacity(t, 21.0, 36.2, 0.5, 0.5);
+    $("scene-code").style.opacity = s3.toFixed(4);
+    if (s3 > 0) {
+      setReveal($("cd-left"), invLerp(21.0, 21.8, t), 20, 0.985);
+      setReveal($("cd-right"), invLerp(21.2, 22.0, t), 20, 0.985);
+      setReveal($("cd-file"), invLerp(21.5, 22.2, t), 14);
+      setReveal($("cd-req"), invLerp(24.6, 25.4, t), 16, 0.985);
+      setReveal($("cd-log"), invLerp(26.0, 27.0, t), 16, 0.985);
+
+      setReveal($("cd-u1"), invLerp(22.4, 22.8, t), 12);
+      setTypewriter($("cd-u1-text"), $("cd-u1-cur"), CD_PROMPT, 22.6, 25.8, t);
+      setReveal($("cd-t1"), invLerp(27.1, 27.7, t), 10);
+      setReveal($("cd-peer"), invLerp(28.0, 28.8, t), 16, 0.98);
+      setReveal($("cd-split"), invLerp(29.5, 30.3, t), 16, 0.985);
+      setReveal($("cd-code"), invLerp(30.8, 31.6, t), 14, 0.985);
+      setReveal($("cd-ack"), invLerp(31.8, 32.5, t), 10, 0.99);
+    }
+
+    // SCENE 4: 3-LAYER SHIELD BENTO (36.2 - 42.0s)
+    const s4 = sceneOpacity(t, 36.2, 42.0, 0.5, 0.5);
+    $("scene-bento").style.opacity = s4.toFixed(4);
+    if (s4 > 0) {
+      setReveal($("bt-hd"), invLerp(36.3, 37.0, t), 20);
+      setReveal($("bc-1"), invLerp(36.8, 37.6, t), 24, 0.97);
+      setReveal($("bc-2"), invLerp(37.2, 38.0, t), 24, 0.97);
+      setReveal($("bc-3"), invLerp(37.6, 38.4, t), 24, 0.97);
+    }
+
+    // SCENE 5: OUTRO / COVER (42.0 - 47.0s)
+    const s5 = sceneOpacity(t, 42.0, 47.5, 0.55, 0.01);
+    $("scene-outro").style.opacity = s5.toFixed(4);
+    if (s5 > 0) {
+      setReveal($("ot-badge"), invLerp(42.1, 42.8, t), 18);
+      setReveal($("ot-title"), invLerp(42.4, 43.3, t), 26);
+      setReveal($("ot-pill"), invLerp(43.1, 43.9, t), 20, 0.95);
+      setReveal($("ot-foot"), invLerp(43.6, 44.3, t), 14);
+    }
+  };
+
+  window.renderAt(18.6);
+</script>
+</body>
+</html>

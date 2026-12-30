@@ -138,6 +138,7 @@ function ChangesView() {
   const [newRepoKey, setNewRepoKey] = useState("");
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [mutating, setMutating] = useState(false);
+  const [rememberGrantByKey, setRememberGrantByKey] = useState<Record<string, boolean>>({});
 
   const myUserId = bootstrap?.identity.user_id || "";
 
@@ -352,7 +353,14 @@ function ChangesView() {
     }
   };
 
-  const handleConflictRespond = async (eventKey: string, notif: Record<string, unknown>, responseMode: string) => {
+  const handleConflictRespond = async (
+    eventKey: string,
+    notif: Record<string, unknown>,
+    responseMode: string,
+  ) => {
+    const rememberGrant =
+      (responseMode === "excel_diff" || responseMode === "patch") &&
+      Boolean(rememberGrantByKey[eventKey]);
     setMutating(true);
     try {
       const res = await api.notificationAction({
@@ -360,14 +368,18 @@ function ChangesView() {
         event_key: eventKey,
         review_id: notif.review_id,
         response_mode: responseMode,
+        ...(rememberGrant ? { remember_grant: true } : {}),
       });
       if (res.status === "ok") {
+        const grantSuffix = rememberGrant ? "（2 小时内同人同文件自动放行）" : "";
         notify(
           responseMode === "excel_diff"
-            ? "已零模型秒发 Excel 结构化差异"
-            : responseMode === "ai_summary"
-              ? "已拉起本机 AI 查验并回传摘要"
-              : "已响应冲突预审请求",
+            ? `已零模型秒发 Excel 结构化差异${grantSuffix}`
+            : responseMode === "patch"
+              ? `已发送本地 Diff 补丁${grantSuffix}`
+              : responseMode === "ai_summary"
+                ? "已拉起本机 AI 查验并回传摘要"
+                : "已响应冲突预审请求",
           "success",
         );
         await refreshNotifications();
@@ -698,6 +710,19 @@ function ChangesView() {
                   {overlap.length > 0 && (
                     <div className="font-mono text-xs text-[var(--text-muted)]">{overlap.join("、")}</div>
                   )}
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(rememberGrantByKey[item.event_key])}
+                      onChange={(e) =>
+                        setRememberGrantByKey((prev) => ({
+                          ...prev,
+                          [item.event_key]: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>2 小时内免打扰（同人同文件再次预审自动秒发差异，不再弹窗）</span>
+                  </label>
                   <div className="flex flex-wrap gap-2 pt-1">
                     {Boolean(n.has_excel) || String(n.recommended_mode || "") === "excel_diff" ? (
                       <Button

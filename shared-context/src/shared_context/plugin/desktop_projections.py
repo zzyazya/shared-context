@@ -657,46 +657,83 @@ def parse_design_outline(content: str) -> list[dict[str, Any]]:
         line = raw.strip()
         if not line:
             continue
+        if re.match(r"^##\s+", line):
+            # Stop at the next level-2 section so trailing notes never invalidate the outline.
+            break
         if line.startswith("### "):
             topic = line[4:].strip()
             continue
         if not topic or not line.startswith("- "):
-            return []
-        fields = [field.strip() for field in re.split(r"[|｜]", line[2:])]
+            continue
+        fields = [field.strip() for field in re.split(r"[|｜]", line[2:], maxsplit=2)]
         if len(fields) != 3 or not all(fields):
-            return []
+            continue
         entry = {"title": fields[0], "change": fields[1], "reason": fields[2], "paragraphs": []}
         rows = groups.setdefault(topic, [])
         if entry not in rows:
             rows.append(entry)
-    return [{"title": name, "changes": changes} for name, changes in groups.items()]
+    return [{"title": name, "changes": changes} for name, changes in groups.items() if changes]
 
 
 def build_module_brief(data: dict[str, Any], topic: str = "") -> dict[str, Any]:
     query = str(topic or "").strip().lower()
+    tokens = [tok for tok in re.split(r"[\s,，、/|]+", query) if tok]
     items = data.get("items") or []
 
-    def matches(item: dict[str, Any]) -> bool:
-        if not query:
-            return True
-        hay = " ".join(
-            [
-                str(item.get("title") or ""),
-                str(item.get("text") or ""),
-                str(item.get("context") or ""),
-                str(item.get("blocker") or ""),
-                str(item.get("advice") or ""),
-            ]
-        ).lower()
-        return query in hay
+    def _searchable_text(item: dict[str, Any]) -> tuple[str, str]:
+        title = str(item.get("title") or "").lower()
+        parts: list[str] = [
+            title,
+            str(item.get("text") or ""),
+            str(item.get("context") or ""),
+            str(item.get("resource_type") or ""),
+            str(item.get("owner_name") or ""),
+            str(item.get("owner_user_id") or ""),
+            str(item.get("advice") or ""),
+            str(item.get("body") or "")[:2000],
+        ]
+        for list_field in (
+            "triggers",
+            "tools_used",
+            "skills_used",
+            "touched_patterns",
+            "error_signatures",
+        ):
+            vals = item.get(list_field)
+            if isinstance(vals, list) and vals:
+                parts.extend(str(v) for v in vals if v)
+        return title, " ".join(parts).lower()
 
-    def non_archived(item: dict[str, Any]) -> bool:
-        fb = item.get("feedback") or {}
-        return not fb.get("archived")
+    def _match_score(item: dict[str, Any]) -> int:
+        if not tokens:
+            return 1
+        title, hay = _searchable_text(item)
+        hits = sum(1 for tok in tokens if tok in hay)
+        if hits == 0:
+            return 0
+        score = hits * 10
+        if query and query in hay:
+            score += 5
+        score += sum(2 for tok in tokens if tok in title)
+        return score
 
-    rules = [item for item in items if item.get("kind") == "docs" and non_archived(item) and matches(item)][:6]
-    designs = [item for item in items if item.get("kind") == "designs" and non_archived(item) and matches(item)][:6]
-    methods = [item for item in items if item.get("kind") == "methods" and matches(item)][:6]
+    def select_top(kind: str, *, filter_archived: bool) -> list[dict[str, Any]]:
+        scored: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, item in enumerate(items):
+            if item.get("kind") != kind:
+                continue
+            if filter_archived and (item.get("feedback") or {}).get("archived"):
+                continue
+            score = _match_score(item)
+            if score > 0:
+                scored.append((score, -idx, item))
+        if tokens:
+            scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        return [row[2] for row in scored[:6]]
+
+    rules = select_top("docs", filter_archived=True)
+    designs = select_top("designs", filter_archived=True)
+    methods = select_top("methods", filter_archived=False)
 
     heading = f"# 模块接手简报：{data['name']}" + (f" · {topic.strip()}" if query else "")
     lines = [heading, "", "## 1. 核心规则与项目知识"]

@@ -947,20 +947,27 @@ fn swap_and_relaunch_workbench(
     }
 
     let active_path = mcp_root.join("shared-context-workbench-active.json");
-    let _ = write_json_atomic(
-        &active_path,
-        &json!({
-            "schema": "qz_shared_context_workbench_active.v1",
-            "executable": target_exe.display().to_string(),
-            "feed_build_number": build_number,
-            "release_id": release_id,
-        }),
-    );
+    let mut active_obj = read_json_file(&active_path)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    active_obj.insert("schema".into(), json!("qz_shared_context_workbench_active.v1"));
+    active_obj.insert("executable".into(), json!(target_exe.display().to_string()));
+    active_obj.insert("feed_build_number".into(), json!(build_number));
+    active_obj.insert("release_id".into(), json!(release_id));
+    active_obj.insert("updated_at_epoch".into(), json!(now_unix_secs()));
+    let _ = write_json_atomic(&active_path, &Value::Object(active_obj));
 
     // Spawn the newly activated workbench binary directly; it waits for current_pid
     // before initializing Tauri single-instance and deletes shared-context-workbench.old.exe.
     let mut cmd = Command::new(target_exe);
     cmd.arg("--wait-pid").arg(current_pid.to_string());
+    if let Ok(guard) = crate::initial_unity_project_slot().lock() {
+        if let Some(ref project_path) = *guard {
+            if !project_path.trim().is_empty() {
+                cmd.arg("--unity-project").arg(project_path);
+            }
+        }
+    }
     if start_hidden {
         cmd.arg("--start-hidden");
     }

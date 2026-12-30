@@ -697,3 +697,184 @@ def test_s4_anchor_health_false_positive_guards_and_needs_review_separation(tmp_
     listed_after = svc.list_playbooks(p1, project_id="proj_m")["playbooks"][0]
     assert listed_after["stale_anchors"] == []
 
+
+def test_s4_user_global_skill_exempt_across_maintainers_and_probe_paths_filtered(tmp_path: Path) -> None:
+    """Regression test:
+    1. User-global skill (~/.agents/skills/popo-doc/SKILL.md) tagged with ~/ by trace_extractor,
+       and legacy unprefixed .agents/skills/popo-doc/SKILL.md reported via global_anchors is
+       NEVER flagged stale even if a project maintainer without that personal skill reports missing.
+    2. Speculative probes (code/AGENTS.md, docs/AGENTS.md, docs/战斗框架md/AGENTS.md) in a real
+       populated workspace are NOT captured as skills_and_rules_read and NEVER truncated to md/AGENTS.md.
+    3. Desktop team_methods_check_anchors scopes checks strictly to matching project_id workspaces.
+    """
+    from shared_context.plugin.desktop_api import DesktopControlApi
+    from shared_context.plugin.playbooks.engine import check_playbook_local_availability
+
+    bare_a = tmp_path / "origin_a.git"
+    bare_a.mkdir()
+    _git(bare_a, "init", "--bare")
+    ws_a = _init_git_repo(
+        tmp_path / "qz_luaworkspace",
+        origin_url=str(bare_a),
+        files={
+            "AGENTS.md": "# root rules\n",
+            ".agents/rules/lua-ui-low-gc.mdc": "# lua ui rule\n",
+            "docs/战斗框架md/README.md": "# combat framework\n",
+        },
+    )
+    _git(ws_a, "push", "-u", "origin", "main")
+
+    bare_b = tmp_path / "origin_b.git"
+    bare_b.mkdir()
+    _git(bare_b, "init", "--bare")
+    ws_b = _init_git_repo(
+        tmp_path / "unrelated_repo",
+        origin_url=str(bare_b),
+        files={"README.md": "# other project\n"},
+    )
+    _git(ws_b, "push", "-u", "origin", "main")
+
+    author_home = tmp_path / "author_home"
+    popo_skill = author_home / ".agents" / "skills" / "popo-doc" / "SKILL.md"
+    popo_skill.parent.mkdir(parents=True, exist_ok=True)
+    popo_skill.write_text("# popo-doc\n", encoding="utf-8")
+
+    maintainer_home = tmp_path / "maintainer_home"
+    maintainer_home.mkdir()
+
+    # 1. trace_extractor keeps real repo rule + tags user-global skill with ~/,
+    #    and drops speculative probes (code/AGENTS.md, docs/AGENTS.md, docs/战斗框架md/AGENTS.md)
+    jsonl = tmp_path / "session.jsonl"
+    records = [
+        {"type": "message", "role": "user", "content": "对齐局内功能方案，不要跳过规则检查"},
+        {
+            "type": "tool_use",
+            "name": "read_file",
+            "input": {"path": str(popo_skill)},
+        },
+        {
+            "type": "tool_use",
+            "name": "read_file",
+            "input": {"path": str(ws_a / ".agents/rules/lua-ui-low-gc.mdc")},
+        },
+        {
+            "type": "tool_use",
+            "name": "run_command",
+            "input": {
+                "command": (
+                    "Test-Path code/AGENTS.md; Test-Path docs/AGENTS.md; "
+                    "Get-Content docs/战斗框架md/AGENTS.md"
+                )
+            },
+        },
+    ]
+    jsonl.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records), encoding="utf-8")
+    trace = extract_trace_from_jsonl(
+        jsonl,
+        agent_name="codex",
+        workspace_id="qz_luaworkspace",
+        project_id="qz_luaworkspace",
+        workspace_root=ws_a,
+        user_home=author_home,
+    )
+    assert trace is not None
+    assert "~/.agents/skills/popo-doc/SKILL.md" in trace.skills_and_rules_read
+    assert ".agents/rules/lua-ui-low-gc.mdc" in trace.skills_and_rules_read
+    assert "code/AGENTS.md" not in trace.skills_and_rules_read
+    assert "docs/AGENTS.md" not in trace.skills_and_rules_read
+    assert "md/AGENTS.md" not in trace.skills_and_rules_read
+    assert "docs/战斗框架md/AGENTS.md" not in trace.skills_and_rules_read
+
+    # Local availability helper recognizes ~/ user-global refs cleanly
+    avail = check_playbook_local_availability(
+        {"skills_used": ["~/.agents/skills/popo-doc/SKILL.md", ".agents/rules/lua-ui-low-gc.mdc"]},
+        workspace_root=ws_a,
+        user_home=author_home,
+    )
+    assert avail["all_available_locally"] is True
+    assert {"ref": "~/.agents/skills/popo-doc/SKILL.md", "location": "user_global"} in avail["available_locally"]
+
+    # 2. Legacy unprefixed .agents/skills/popo-doc/SKILL.md: author reports global_anchors,
+    #    maintainer without popo-doc reports missing -> central MUST NOT mark stale!
+    legacy_pb = {
+        "id": "pb_legacy_global",
+        "project_id": "qz_luaworkspace",
+        "kind": "workflow",
+        "title": "局内功能开发流",
+        "summary": "含个人全局 Skill",
+        "skills_used": [
+            ".agents/rules/lua-ui-low-gc.mdc",
+            ".agents/skills/popo-doc/SKILL.md",
+            "~/.agents/skills/popo-doc/SKILL.md",
+        ],
+        "body": "## 步骤\n1. 查文档。\n",
+    }
+    ev_author = evaluate_playbooks_anchor_health(ws_a, [legacy_pb], user_home=author_home)
+    ev_maint = evaluate_playbooks_anchor_health(ws_a, [legacy_pb], user_home=maintainer_home)
+    assert ev_author["reports"][0]["global_anchors"] == [".agents/skills/popo-doc/SKILL.md"]
+    assert ev_author["reports"][0]["missing_anchors"] == []
+    assert ev_maint["reports"][0]["missing_anchors"] == [".agents/skills/popo-doc/SKILL.md"]
+
+    scopes = _MemScopes({"gz0001": {"qz_luaworkspace"}, "gz0003": {"qz_luaworkspace"}})
+    svc = CentralPlaybooksService(tmp_path / "central_global_exempt", scope_directory=scopes)
+    author_p = AuthenticatedPrincipal(team_id="team-1", user_id="gz0001", endpoint_id="ep1", roles=("member",))
+    maint_p = AuthenticatedPrincipal(team_id="team-1", user_id="gz0003", endpoint_id="ep3", roles=("member",))
+    svc.route_permissions.set_enabled(author_p, True)
+    up = svc.upsert(author_p, legacy_pb)
+    pb_id = up["playbook_id"]
+
+    # Maintainer reports missing first, author reports global_anchors -> stale_anchors MUST be []!
+    svc.report_anchor_health(
+        maint_p,
+        [{**ev_maint["reports"][0], "playbook_id": pb_id}],
+        maintainer_project_ids={"qz_luaworkspace"},
+    )
+    svc.report_anchor_health(
+        author_p,
+        [{**ev_author["reports"][0], "playbook_id": pb_id}],
+        maintainer_project_ids=set(),
+    )
+    assert svc.read(author_p, pb_id)["playbook"]["stale_anchors"] == []
+
+    # 3. DesktopControlApi.team_methods_check_anchors must NOT scan unrelated project workspace ws_b!
+    from shared_context.contracts.models import WorkspaceRecord
+
+    sc = LocalSidecar(tmp_path / "sc_home", tmp_path / "sc_team")
+    sc.state.register_identity("gz0001", display_name="张永安")
+    sc.state.upsert_workspace(
+        WorkspaceRecord(
+            workspace_id="qz_luaworkspace",
+            root_path=str(ws_a),
+            display_name="qz_luaworkspace",
+            enabled=True,
+        )
+    )
+    sc.state.upsert_workspace(
+        WorkspaceRecord(
+            workspace_id="unrelated_repo",
+            root_path=str(ws_b),
+            display_name="unrelated_repo",
+            enabled=True,
+        )
+    )
+    api = DesktopControlApi(sc)
+    submitted_payloads: list[dict[str, Any]] = []
+
+    def fake_broker_call(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if path == "/playbooks/list":
+            return {"status": "ok", "playbooks": [{**legacy_pb, "id": pb_id}]}
+        if path == "/playbooks/anchor-health":
+            submitted_payloads.append(payload)
+            return {"status": "ok", "confirmed_stale_playbooks": 0}
+        return {"status": "ok"}
+
+    api._broker_caller = lambda: fake_broker_call  # type: ignore[method-assign]
+    res = api.team_methods_check_anchors({"project_id": "qz_luaworkspace"})
+    assert res["status"] == "ok"
+    assert [w["workspace_id"] for w in res["scanned_workspaces"]] == ["qz_luaworkspace"]
+    assert len(submitted_payloads) == 1
+    rep0 = submitted_payloads[0]["reports"][0]
+    assert ".agents/rules/lua-ui-low-gc.mdc" in rep0["present_anchors"]
+    assert ".agents/rules/lua-ui-low-gc.mdc" not in rep0["missing_anchors"]
+
+

@@ -37,6 +37,7 @@ _GLOBAL_AGENT_DIR_PREFIXES = (
     ".cursor/",
     ".claude/",
     ".gemini/",
+    ".codemaker/",
 )
 _ALLOWED_EXPORT_PREFIXES = (
     ".agents/skills/",
@@ -244,12 +245,14 @@ def evaluate_playbooks_anchor_health(
             continue
         missing: list[str] = []
         present: list[str] = []
+        global_anchors: list[str] = []
         for anchor in anchors:
             anchor_lower = anchor.casefold()
             if _path_in_tree(anchor_lower, tree_paths):
                 present.append(anchor)
                 present_total += 1
             elif _is_user_global_skill_anchor(anchor, resolved_home):
+                global_anchors.append(anchor)
                 skipped_total += 1
             elif local_ahead_of_origin and _path_in_tree(anchor_lower, head_paths):
                 skipped_total += 1
@@ -264,6 +267,7 @@ def evaluate_playbooks_anchor_health(
                 "ref_name": ref_name,
                 "missing_anchors": missing,
                 "present_anchors": present,
+                "global_anchors": global_anchors,
             }
         )
 

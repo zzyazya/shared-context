@@ -72,6 +72,7 @@ export function NotifierApp() {
   const [acking, setAcking] = useState(false);
   const [cliAgents, setCliAgents] = useState<QuickAgentOption[]>(DEFAULT_CLI_AGENTS);
   const [permMode, setPermMode] = useState<"full_access" | "default">("full_access");
+  const [autoReply, setAutoReply] = useState<boolean>(false);
   const [preferredAgent, setPreferredAgent] = useState<string>(() => {
     try {
       return localStorage.getItem(LAST_AGENT_KEY) || "codex";
@@ -160,7 +161,9 @@ export function NotifierApp() {
   useEffect(() => {
     setLaunchNotice(null);
     setLaunchingAgent("");
-  }, [card?.event_key]);
+    const mode = card?.collaboration_mode || "";
+    setAutoReply(mode === "quick_query" || mode === "collaborate");
+  }, [card?.event_key, card?.collaboration_mode]);
 
   // Auto-resize floating window height cleanly to exact card height (zero clipping or dead space)
   useEffect(() => {
@@ -227,6 +230,8 @@ export function NotifierApp() {
     }
   };
 
+  const isReplyCard = card.event_type === "work_intent_reply";
+
   const quickLaunchCli = async (e: React.MouseEvent, agent: QuickAgentOption) => {
     e.stopPropagation();
     setPreferredAgent(agent.id);
@@ -238,35 +243,65 @@ export function NotifierApp() {
     if (card.is_preview || !card.selected_id) {
       setLaunchNotice({
         ok: true,
-        text: `测试预览：真实交接点击即直接拉起 ${agent.label} CLI（${permMode === "full_access" ? "全权限" : "默认权限"}）`,
+        text: isReplyCard
+          ? `测试预览：真实回传点击即用 ${agent.label} CLI 续接原会话`
+          : `测试预览：真实交接点击即直接拉起 ${agent.label} CLI（${permMode === "full_access" ? "全权限" : "默认权限"}${autoReply ? " · 完成后自动回传" : ""}）`,
       });
       return;
     }
     setLaunchingAgent(agent.id);
     setLaunchNotice(null);
     try {
-      const res = await invoke<{
-        status?: string;
-        hint?: string;
-        error?: string;
-        reason?: string;
-      }>("sidecar_request", {
-        method: "POST",
-        path: "/desktop/team/inbox/launch-cli",
-        body: {
-          handoff_id: card.selected_id,
-          agent: agent.id,
-          auto_reply: false,
-          permission_mode: permMode,
-        },
-      });
+      const res = isReplyCard
+        ? await invoke<{
+            status?: string;
+            hint?: string;
+            error?: string;
+            reason?: string;
+          }>("sidecar_request", {
+            method: "POST",
+            path: "/desktop/notifications/action",
+            body: {
+              action: "continue_reply",
+              event_key: card.event_key,
+              handoff_id: card.selected_id,
+              agent: agent.id,
+              force_launch: true,
+              permission_mode: permMode,
+            },
+          })
+        : await invoke<{
+            status?: string;
+            hint?: string;
+            error?: string;
+            reason?: string;
+          }>("sidecar_request", {
+            method: "POST",
+            path: "/desktop/team/inbox/launch-cli",
+            body: {
+              handoff_id: card.selected_id,
+              agent: agent.id,
+              auto_reply: autoReply,
+              permission_mode: permMode,
+            },
+          });
       if (res?.status === "ok") {
-        setLaunchNotice({ ok: true, text: `已直接拉起 ${agent.label} CLI 接手处理` });
+        setLaunchNotice({
+          ok: true,
+          text: isReplyCard
+            ? `已拉起 ${agent.label} CLI 续接原会话`
+            : `已直接拉起 ${agent.label} CLI 接手处理${autoReply ? "（完成后自动回传）" : ""}`,
+        });
         window.setTimeout(() => {
           void invoke("notifier_dismiss", { eventKey: card.event_key });
         }, 1200);
       } else if (res?.status === "fallback_clipboard") {
-        setLaunchNotice({ ok: true, text: "已复制完整任务提示词到剪贴板，请直接粘贴到 Agent" });
+        setLaunchNotice({
+          ok: true,
+          text: isReplyCard
+            ? "已将续接提示词复制到剪贴板，请直接粘贴到原 Agent 对话"
+            : "已复制完整任务提示词到剪贴板，请直接粘贴到 Agent",
+        });
         window.setTimeout(() => {
           void invoke("notifier_dismiss", { eventKey: card.event_key });
         }, 1800);
@@ -421,7 +456,7 @@ export function NotifierApp() {
           <div className="mx-4 mt-1.5 mb-1 px-2.5 py-2 rounded-lg bg-[var(--bg)]/85 border border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] shrink-0">
               <Terminal className="w-3.5 h-3.5 text-[var(--accent)]" />
-              <span>快捷拉起 CLI</span>
+              <span>{isReplyCard ? "续接原会话" : "快捷拉起 CLI"}</span>
               <button
                 type="button"
                 onClick={(e) => {
@@ -437,6 +472,23 @@ export function NotifierApp() {
               >
                 {permMode === "full_access" ? "全权限" : "默认权限"}
               </button>
+              {!isReplyCard && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setAutoReply((v) => !v);
+                  }}
+                  title="点击切换执行完成后是否自动将结论回传给发送人"
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] border cursor-pointer transition-colors ${
+                    autoReply
+                      ? "border-[var(--success)]/45 bg-[var(--success-soft)] text-[var(--success)] font-medium"
+                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)]"
+                  }`}
+                >
+                  {autoReply ? "自动回传" : "不回传"}
+                </button>
+              )}
             </div>
             <div className="flex items-center gap-1.5 flex-wrap">
               {orderedCliAgents.map((ag, idx) => {
