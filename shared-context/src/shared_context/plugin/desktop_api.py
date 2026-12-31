@@ -2700,18 +2700,47 @@ class DesktopControlApi:
         enabled = [
             ws
             for ws in self.sidecar.state.list_workspaces()
-            if getattr(ws, "enabled", False) and str(getattr(ws, "workspace_path", "") or "").strip()
+            if getattr(ws, "enabled", False)
+            and str(getattr(ws, "root_path", "") or getattr(ws, "workspace_path", "") or "").strip()
         ]
+
+        def _ws_dir(ws: Any) -> Path | None:
+            raw = str(getattr(ws, "root_path", "") or getattr(ws, "workspace_path", "") or "").strip()
+            if not raw:
+                return None
+            cand = Path(raw).expanduser().resolve()
+            return cand if cand.is_dir() else None
+
         if project_id:
             clean_pid = str(project_id).strip()
+            candidate_ws_ids: set[str] = {clean_pid}
+            try:
+                projects = self._get_authorized_projects(self._broker_caller())
+                proj_rec = projects.get(clean_pid)
+                if isinstance(proj_rec, dict):
+                    if proj_rec.get("project_id"):
+                        candidate_ws_ids.add(str(proj_rec["project_id"]).strip())
+                    for wid in proj_rec.get("workspace_ids") or []:
+                        if str(wid).strip():
+                            candidate_ws_ids.add(str(wid).strip())
+            except Exception:
+                pass
+            candidate_cf = {cid.casefold() for cid in candidate_ws_ids if cid}
             for ws in enabled:
-                if str(getattr(ws, "project_id", "") or "") == clean_pid:
-                    cand = Path(ws.workspace_path).expanduser().resolve()
-                    if cand.is_dir():
-                        return cand
+                wid = str(getattr(ws, "workspace_id", "") or "").strip().casefold()
+                dname = str(getattr(ws, "display_name", "") or "").strip().casefold()
+                cand = _ws_dir(ws)
+                if cand is None:
+                    continue
+                if (
+                    wid in candidate_cf
+                    or dname in candidate_cf
+                    or cand.name.casefold() in candidate_cf
+                ):
+                    return cand
         for ws in enabled:
-            cand = Path(ws.workspace_path).expanduser().resolve()
-            if cand.is_dir():
+            cand = _ws_dir(ws)
+            if cand is not None:
                 return cand
         return None
 

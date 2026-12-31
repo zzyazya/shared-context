@@ -433,5 +433,23 @@ def test_central_cross_member_reuse_impact_and_desktop_quick_launch(tmp_path: Pa
 
         val2 = dapi.handle_get("/desktop/value-summary?days=7")
         assert val2["local"]["totals"]["quick_launches"] == 1
+
+        # Workspace resolution uses WorkspaceRecord.root_path (matches project_id & workspace_id!)
+        resolved_ws = dapi._resolve_quick_launch_workspace(project_id="proj_shared")
+        assert resolved_ws == proj_a.resolve()
+        ql_cli = dapi.handle_post(
+            "/desktop/quick-launch",
+            {
+                "scenario": "custom",
+                "agent": "codex",
+                "project_id": "proj_shared",
+                "prompt": "帮我检查当前项目配置",
+                "dry_run": True,
+            },
+        )
+        # Either launches Codex CLI (status=ok) or falls back only if codex binary isn't installed on CI — NEVER no_enabled_workspace_found!
+        assert ql_cli.get("reason") != "no_enabled_workspace_found"
+        assert ql_cli.get("workspace_path") == str(proj_a.resolve())
+        assert ql_cli["prompt_text"].startswith(QUICK_LAUNCH_PROMPT_PREFIX)
     finally:
         stop_server(server)
