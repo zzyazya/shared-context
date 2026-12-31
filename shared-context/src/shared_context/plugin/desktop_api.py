@@ -7,7 +7,8 @@ and host-only Broker controls run via the registered ``broker-host.json`` runtim
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http import HTTPStatus
 import json
@@ -25,7 +26,10 @@ from ..contracts.change_bundle import is_change_bundle_media
 from ..contracts.config import broker_url
 from ..contracts.llm_transport import codex_cli_status, codemaker_hub_status
 from ..contracts.llm_usage import usage_summary
+from ..contracts.playbooks import WEB_IMPACT_SUMMARY_PATH
 from ..contracts.utils import now_iso, to_plain
+from ..contracts.work_intent import QUICK_LAUNCH_PROMPT_PREFIX
+from .agent_launcher import VisibleAgentLauncher, copy_text_to_clipboard
 from ..installer import (
     CODEMAKER_HOOK_FILENAME,
     CODEMAKER_HOOK_MARKER,
@@ -81,13 +85,19 @@ from .playbooks.anchor_health import (
 from .desktop_projections import (
     MEDIA_MIME_TYPES,
     ProjectionUnavailable,
+    _call_project_web_resources,
     build_module_brief,
     fetch_source_content,
     list_authorized_projects,
     parse_design_outline,
     parse_excel_diff_markdown,
+    project_designs_page,
+    project_docs_page,
     project_handoff_content,
     project_inbox,
+    project_member_items_page,
+    project_methods_page,
+    project_overview_data,
     project_workspace_data,
 )
 
@@ -285,8 +295,49 @@ class DesktopControlApi:
         self.paths = sidecar.paths
         self.events = DesktopEventHub()
         self._ref_lock = threading.Lock()
-        self._references: dict[tuple[str, str], tuple[str, Any, Any]] = {}
+        self._references: OrderedDict[tuple[str, str], tuple[str, Any, Any]] = OrderedDict()
         self._bundle_probe_cache: dict[str, dict[str, Any]] = {}
+        self._cache_lock = threading.Lock()
+        self._projects_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
+        self._env_probe_cache: tuple[float, str, dict[str, Any]] | None = None
+
+    def _invalidate_projects_cache(self) -> None:
+        with self._cache_lock:
+            self._projects_cache = None
+
+    def _invalidate_env_probe_cache(self) -> None:
+        with self._cache_lock:
+            self._env_probe_cache = None
+
+    def _remember_references(self, project_id: str, refs: dict[str, tuple[str, Any, Any]]) -> None:
+        if not refs:
+            return
+        with self._ref_lock:
+            for identifier, ref in refs.items():
+                key = (project_id, identifier)
+                if key in self._references:
+                    self._references.move_to_end(key)
+                self._references[key] = ref
+            while len(self._references) > 8000:
+                self._references.popitem(last=False)
+
+    def _get_authorized_projects(
+        self,
+        call: Any,
+        *,
+        force_refresh: bool = False,
+        ttl_seconds: float = 15.0,
+    ) -> dict[str, dict[str, Any]]:
+        now = time.monotonic()
+        if not force_refresh:
+            with self._cache_lock:
+                cached = self._projects_cache
+                if cached is not None and (now - cached[0]) < ttl_seconds:
+                    return cached[1]
+        projects = list_authorized_projects(call)
+        with self._cache_lock:
+            self._projects_cache = (time.monotonic(), projects)
+        return projects
 
     # ------------------------------------------------------------------
     # Route Dispatch
@@ -301,7 +352,8 @@ class DesktopControlApi:
             return str(values[0]) if values else default
 
         if path == "/desktop/bootstrap":
-            return self.bootstrap()
+            force = q("force", "0") in {"1", "true", "yes"}
+            return self.bootstrap(force=force)
         if path == "/desktop/agents":
             return {"status": "ok", "agents": self.inspect_agents()}
         if path == "/desktop/policies":
@@ -324,13 +376,109 @@ class DesktopControlApi:
             include_endpoints = q("endpoints", "0") in {"1", "true", "yes"}
             return self.host_status(include_endpoints=include_endpoints)
         if path == "/desktop/team/projects":
-            return self.team_projects()
+            return self.team_projects(force_refresh=q("refresh", "0") in {"1", "true", "yes"})
+        if path == "/desktop/team/overview":
+            return self.team_overview(
+                project_id=q("project"),
+                force_refresh=q("refresh", "0") in {"1", "true", "yes"},
+            )
+        if path == "/desktop/team/docs":
+            try:
+                offset = int(q("offset", "0") or 0)
+            except ValueError:
+                offset = 0
+            try:
+                limit = int(q("limit", "30") or 30)
+            except ValueError:
+                limit = 30
+            return self.team_docs(
+                project_id=q("project"),
+                query=q("q")[:160],
+                resource_type=q("type")[:64],
+                owner_user_id=q("owner")[:64],
+                include_archived=q("include_archived", "0") in {"1", "true", "yes"},
+                offset=offset,
+                limit=limit,
+            )
+        if path == "/desktop/team/designs":
+            try:
+                offset = int(q("offset", "0") or 0)
+            except ValueError:
+                offset = 0
+            try:
+                limit = int(q("limit", "30") or 30)
+            except ValueError:
+                limit = 30
+            return self.team_designs(
+                project_id=q("project"),
+                query=q("q")[:160],
+                context_filter=q("context")[:64],
+                owner_user_id=q("owner")[:64],
+                include_archived=q("include_archived", "0") in {"1", "true", "yes"},
+                offset=offset,
+                limit=limit,
+            )
+        if path == "/desktop/team/methods":
+            try:
+                offset = int(q("offset", "0") or 0)
+            except ValueError:
+                offset = 0
+            try:
+                limit = int(q("limit", "30") or 30)
+            except ValueError:
+                limit = 30
+            return self.team_methods(
+                project_id=q("project"),
+                query=q("q")[:160],
+                kind=q("kind")[:64],
+                mine_only=q("mine_only", "0") in {"1", "true", "yes"},
+                owner_user_id=q("owner")[:64],
+                offset=offset,
+                limit=limit,
+            )
+        if path == "/desktop/team/members":
+            try:
+                offset = int(q("offset", "0") or 0)
+            except ValueError:
+                offset = 0
+            try:
+                limit = int(q("limit", "20") or 20)
+            except ValueError:
+                limit = 20
+            return self.team_members(
+                project_id=q("project"),
+                member_user_id=q("user")[:64],
+                kind=q("kind", "all")[:32],
+                query=q("q")[:160],
+                offset=offset,
+                limit=limit,
+            )
         if path == "/desktop/team/workspace":
             return self.team_workspace(project_id=q("project"), query=q("q")[:160])
         if path == "/desktop/team/source":
-            return self.team_source(project_id=q("project"), item_id=q("id"))
+            return self.team_source(
+                project_id=q("project"),
+                item_id=q("id"),
+                playbook_id=q("playbook_id")[:128],
+            )
         if path == "/desktop/team/inbox":
-            return self.team_inbox()
+            try:
+                offset = int(q("offset", "0") or 0)
+            except ValueError:
+                offset = 0
+            try:
+                limit = int(q("limit", "50") or 50)
+            except ValueError:
+                limit = 50
+            return self.team_inbox(
+                status_filter=q("status")[:32],
+                query=q("q")[:160],
+                offset=offset,
+                limit=limit,
+                summary_only=q("summary_only", "0") in {"1", "true", "yes"},
+                direction=q("direction", "received")[:16],
+                has_replies=q("has_replies", "0") in {"1", "true", "yes"},
+            )
         if path == "/desktop/team/handoff/detail":
             return self.team_handoff_detail(handoff_id=q("handoff_id"))
         if path == "/desktop/team/handoff/bundle-preview":
@@ -344,6 +492,7 @@ class DesktopControlApi:
                 user_filter=q("user")[:32],
                 repo_filter=q("repo")[:128],
                 include_stale=q("include_stale", "1") not in {"0", "false", "no"},
+                summary_only=q("summary_only", "0") in {"1", "true", "yes"},
             )
         if path == "/desktop/team/brief":
             return self.team_brief(project_id=q("project"), module=q("module")[:120])
@@ -356,6 +505,12 @@ class DesktopControlApi:
                 project_id=q("project"),
                 limit=int(q("limit", "10") or 10),
             )
+        if path == "/desktop/value-summary":
+            try:
+                days = int(q("days", "7") or 7)
+            except ValueError:
+                days = 7
+            return self.value_summary(days=days)
         return {"status": "not_found", "path": path}
 
     def handle_post(self, raw_path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -378,6 +533,8 @@ class DesktopControlApi:
             return self.notification_action(body)
         if path == "/desktop/cleanup":
             return self.local_cleanup(body)
+        if path == "/desktop/quick-launch":
+            return self.quick_launch(body)
         if path == "/desktop/host/action":
             return self.host_action(body)
         if path == "/desktop/team/inbox/status":
@@ -597,7 +754,7 @@ class DesktopControlApi:
             "reason": str(health.get("reason") or ""),
         }
 
-    def bootstrap(self) -> dict[str, Any]:
+    def bootstrap(self, *, force: bool = False) -> dict[str, Any]:
         identity = self.sidecar.state.get_identity()
         device = self.sidecar.state.get_device()
         policies = self.sidecar.state.get_policies()
@@ -605,11 +762,44 @@ class DesktopControlApi:
         pending = self.sidecar.collaboration.store.list_notifications(pending_only=True)
         workspaces = [to_plain(w) for w in self.sidecar.state.list_workspaces()]
         llm_settings = member_settings_status(self.paths.root)
+        api_protocol = str(llm_settings.get("api_protocol") or "")
         hub_ep = (
             llm_settings.get("endpoint")
-            if llm_settings.get("api_protocol") == "codemaker_hub" and llm_settings.get("endpoint")
+            if api_protocol == "codemaker_hub" and llm_settings.get("endpoint")
             else None
         )
+        probe_key = f"{api_protocol}|{hub_ep or ''}|{len(workspaces)}"
+        now = time.monotonic()
+        probes: dict[str, Any] | None = None
+        if not force:
+            with self._cache_lock:
+                cached = self._env_probe_cache
+                if cached is not None and cached[1] == probe_key and (now - cached[0]) < 30.0:
+                    probes = cached[2]
+        if probes is None:
+            def _probe_hub() -> dict[str, Any]:
+                if api_protocol != "codemaker_hub" and not hub_ep:
+                    return {"status": "unchecked", "reason": "lazy_probe_skipped"}
+                return (
+                    codemaker_hub_status(hub_ep, timeout=0.6)
+                    if hub_ep
+                    else codemaker_hub_status(timeout=0.6)
+                )
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f_central = pool.submit(self._central_health_summary)
+                f_agents = pool.submit(self.inspect_agents)
+                f_cli = pool.submit(codex_cli_status)
+                f_hub = pool.submit(_probe_hub)
+                probes = {
+                    "central": f_central.result(),
+                    "agents": f_agents.result(),
+                    "codex_cli": f_cli.result(),
+                    "codemaker_hub": f_hub.result(),
+                }
+            with self._cache_lock:
+                self._env_probe_cache = (time.monotonic(), probe_key, probes)
+
         return {
             "status": "ok",
             "version": __version__,
@@ -629,7 +819,7 @@ class DesktopControlApi:
                 else {"exists": False, "user_id": "", "display_name": "", "job_title": "", "team_id": "", "local_device_id": ""}
             ),
             "device": to_plain(device) if device is not None else None,
-            "central": self._central_health_summary(),
+            "central": probes["central"],
             "is_broker_host": host_reg is not None,
             "broker_host": (
                 {
@@ -645,13 +835,9 @@ class DesktopControlApi:
             ),
             "policies": to_plain(policies),
             "llm_settings": llm_settings,
-            "codex_cli": codex_cli_status(),
-            "codemaker_hub": (
-                codemaker_hub_status(hub_ep, timeout=1.0)
-                if hub_ep
-                else codemaker_hub_status(timeout=1.0)
-            ),
-            "agents": self.inspect_agents(),
+            "codex_cli": probes["codex_cli"],
+            "codemaker_hub": probes["codemaker_hub"],
+            "agents": probes["agents"],
             "workspaces": workspaces,
             "unread_notifications": len(pending),
             "local_llm_usage": usage_summary(self.paths.root, include_plugin=True, days=1),
@@ -716,13 +902,15 @@ class DesktopControlApi:
                 opened_by_agent="desktop_workbench",
             )
 
+        self._invalidate_projects_cache()
+        self._invalidate_env_probe_cache()
         self.events.publish("state_changed", {"scope": "onboarding"})
         return {
             "status": "ok",
             "identity_result": identity_result,
             "agent_results": agent_results,
             "workspace_result": workspace_result,
-            "bootstrap": self.bootstrap(),
+            "bootstrap": self.bootstrap(force=True),
         }
 
     def update_profile(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -986,6 +1174,7 @@ class DesktopControlApi:
                     results.append(uninstall_cursor_hooks(agent_home=home))
 
         all_ok = all(r.get("status") == "ok" for r in results)
+        self._invalidate_env_probe_cache()
         self.events.publish("state_changed", {"scope": "agents", "target": target, "action": action})
         return {
             "status": "ok" if all_ok else "partial",
@@ -1065,11 +1254,13 @@ class DesktopControlApi:
             return probe_http_inference(self.paths.root, settings)
         if action == "clear_key":
             res = save_member_settings(self.paths.root, {"clear_api_key": True})
+            self._invalidate_env_probe_cache()
             self.events.publish("state_changed", {"scope": "llm_settings"})
             return res
         if action == "set":
             res = save_member_settings(self.paths.root, settings)
             if res.get("status") == "ok":
+                self._invalidate_env_probe_cache()
                 self.events.publish("state_changed", {"scope": "llm_settings"})
             return res
         return {"status": "invalid_request", "reason": "llm_settings_action_invalid"}
@@ -1099,6 +1290,8 @@ class DesktopControlApi:
                 confirmed_by_user=True,
                 force=bool(body.get("force", False)),
             )
+            self._invalidate_projects_cache()
+            self._invalidate_env_probe_cache()
             self.events.publish("state_changed", {"scope": "workspaces"})
             return {**res, "workspaces": [to_plain(w) for w in self.sidecar.state.list_workspaces()]}
         if action == "disable":
@@ -1362,10 +1555,10 @@ class DesktopControlApi:
             or ""
         )
 
-    def team_projects(self) -> dict[str, Any]:
+    def team_projects(self, *, force_refresh: bool = False) -> dict[str, Any]:
         try:
             call = self._broker_caller()
-            projects = list_authorized_projects(call)
+            projects = self._get_authorized_projects(call, force_refresh=force_refresh)
         except ProjectionUnavailable as exc:
             return {"status": "unavailable", "error": str(exc), "projects": []}
         return {
@@ -1383,10 +1576,241 @@ class DesktopControlApi:
             ],
         }
 
+    def team_overview(self, *, project_id: str = "", force_refresh: bool = False) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            projects = self._get_authorized_projects(call, force_refresh=force_refresh)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc), "projects": [], "current": None}
+        project_list = [
+            {
+                "id": pid,
+                "project_id": str(rec.get("project_id") or ""),
+                "name": str(rec.get("display_name") or ""),
+                "governance": str(rec.get("governance_state") or "private"),
+            }
+            for pid, rec in projects.items()
+        ]
+        if not projects:
+            return {
+                "status": "ok",
+                "viewer": self._viewer_user_id(),
+                "projects": [],
+                "current": None,
+            }
+        selected_pid = project_id if project_id in projects else next(iter(projects))
+        record = projects[selected_pid]
+        viewer = self._viewer_user_id()
+        warnings: list[str] = []
+
+        def _fetch_res_summary() -> tuple[dict[str, Any], dict[str, str]]:
+            local_warn: list[str] = []
+            res, hint = _call_project_web_resources(
+                call,
+                record,
+                {"section": "summary", "limit": 8, "rerank": "off"},
+                local_warn,
+                "项目概览",
+            )
+            warnings.extend(local_warn)
+            return res, hint
+
+        def _fetch_pb_summary() -> dict[str, Any]:
+            try:
+                return call(
+                    "/playbooks/list",
+                    {
+                        "project_id": record["project_id"],
+                        "include_body": False,
+                        "include_archived": False,
+                        "summary_only": True,
+                        "limit": 6,
+                    },
+                )
+            except Exception:
+                return {}
+
+        def _fetch_inbox_summary() -> dict[str, Any]:
+            try:
+                return project_inbox(call, projects, direction="all", limit=6, summary_only=True)
+            except Exception:
+                return {"items": [], "pending_count": 0, "received_pending_count": 0, "total_all": 0}
+
+        def _fetch_conflict_summary() -> dict[str, Any]:
+            try:
+                return call(
+                    "/web/conflicts/files",
+                    {
+                        "project_id": str(record.get("project_id") or ""),
+                        "include_stale": True,
+                        "summary_only": True,
+                    },
+                )
+            except Exception:
+                return {}
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_res = pool.submit(_fetch_res_summary)
+            f_pb = pool.submit(_fetch_pb_summary)
+            f_inbox = pool.submit(_fetch_inbox_summary)
+            f_conf = pool.submit(_fetch_conflict_summary)
+            res_summary, res_hint = f_res.result()
+            pb_summary = f_pb.result()
+            inbox_summary = f_inbox.result()
+            conflict_summary = f_conf.result()
+
+        overview, refs = project_overview_data(
+            record,
+            viewer,
+            resources_summary=res_summary,
+            resources_hint=res_hint,
+            playbooks_summary=pb_summary,
+            inbox_summary=inbox_summary,
+            conflict_summary=conflict_summary,
+            warnings=warnings,
+        )
+        self._remember_references(selected_pid, refs)
+        return {
+            "status": "ok",
+            "viewer": viewer,
+            "projects": project_list,
+            "current": overview,
+        }
+
+    def team_docs(
+        self,
+        *,
+        project_id: str = "",
+        query: str = "",
+        resource_type: str = "",
+        owner_user_id: str = "",
+        include_archived: bool = False,
+        offset: int = 0,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            projects = self._get_authorized_projects(call)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc), "items": [], "total": 0, "has_more": False}
+        if not projects:
+            return {"status": "ok", "project_id": "", "items": [], "total": 0, "total_all": 0, "has_more": False, "type_counts": {}}
+        selected_pid = project_id if project_id in projects else next(iter(projects))
+        page, refs = project_docs_page(
+            call,
+            projects[selected_pid],
+            self._viewer_user_id(),
+            query=query,
+            resource_type=resource_type,
+            owner_user_id=owner_user_id,
+            include_archived=include_archived,
+            offset=offset,
+            limit=limit,
+        )
+        self._remember_references(selected_pid, refs)
+        return {"status": "ok", "viewer": self._viewer_user_id(), **page}
+
+    def team_designs(
+        self,
+        *,
+        project_id: str = "",
+        query: str = "",
+        context_filter: str = "",
+        owner_user_id: str = "",
+        include_archived: bool = False,
+        offset: int = 0,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            projects = self._get_authorized_projects(call)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc), "items": [], "total": 0, "has_more": False}
+        if not projects:
+            return {"status": "ok", "project_id": "", "items": [], "total": 0, "total_all": 0, "has_more": False, "context_counts": {}}
+        selected_pid = project_id if project_id in projects else next(iter(projects))
+        page, refs = project_designs_page(
+            call,
+            projects[selected_pid],
+            self._viewer_user_id(),
+            query=query,
+            context_filter=context_filter,
+            owner_user_id=owner_user_id,
+            include_archived=include_archived,
+            offset=offset,
+            limit=limit,
+        )
+        self._remember_references(selected_pid, refs)
+        return {"status": "ok", "viewer": self._viewer_user_id(), **page}
+
+    def team_methods(
+        self,
+        *,
+        project_id: str = "",
+        query: str = "",
+        kind: str = "",
+        mine_only: bool = False,
+        owner_user_id: str = "",
+        offset: int = 0,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            projects = self._get_authorized_projects(call)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc), "items": [], "total": 0, "has_more": False}
+        if not projects:
+            return {"status": "ok", "project_id": "", "items": [], "total": 0, "total_all": 0, "confirmed_count": 0, "has_more": False, "kind_counts": {}}
+        selected_pid = project_id if project_id in projects else next(iter(projects))
+        page, refs = project_methods_page(
+            call,
+            projects[selected_pid],
+            self._viewer_user_id(),
+            query=query,
+            kind=kind,
+            mine_only=mine_only,
+            owner_user_id=owner_user_id,
+            offset=offset,
+            limit=limit,
+        )
+        self._remember_references(selected_pid, refs)
+        return {"status": "ok", "viewer": self._viewer_user_id(), **page}
+
+    def team_members(
+        self,
+        *,
+        project_id: str = "",
+        member_user_id: str = "",
+        kind: str = "all",
+        query: str = "",
+        offset: int = 0,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            projects = self._get_authorized_projects(call)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc), "members": [], "items": [], "total": 0, "has_more": False}
+        if not projects:
+            return {"status": "ok", "project_id": "", "members": [], "selected_user": "", "items": [], "total": 0, "kind_counts": {}, "has_more": False}
+        selected_pid = project_id if project_id in projects else next(iter(projects))
+        page, refs = project_member_items_page(
+            call,
+            projects[selected_pid],
+            self._viewer_user_id(),
+            member_user_id=member_user_id,
+            kind=kind,
+            query=query,
+            offset=offset,
+            limit=limit,
+        )
+        self._remember_references(selected_pid, refs)
+        return {"status": "ok", "viewer": self._viewer_user_id(), **page}
+
     def team_workspace(self, *, project_id: str = "", query: str = "") -> dict[str, Any]:
         try:
             call = self._broker_caller()
-            projects = list_authorized_projects(call)
+            projects = self._get_authorized_projects(call)
         except ProjectionUnavailable as exc:
             return {"status": "unavailable", "error": str(exc), "projects": []}
         project_list = [
@@ -1402,11 +1826,7 @@ class DesktopControlApi:
             return {"status": "ok", "viewer": self._viewer_user_id(), "projects": [], "current": None}
         selected_pid = project_id if project_id in projects else next(iter(projects))
         data, refs = project_workspace_data(call, projects[selected_pid], self._viewer_user_id(), query)
-        with self._ref_lock:
-            if len(self._references) + len(refs) > 4000:
-                self._references.clear()
-            for identifier, ref in refs.items():
-                self._references[(selected_pid, identifier)] = ref
+        self._remember_references(selected_pid, refs)
         return {
             "status": "ok",
             "viewer": self._viewer_user_id(),
@@ -1414,10 +1834,19 @@ class DesktopControlApi:
             "current": data,
         }
 
-    def team_source(self, *, project_id: str, item_id: str) -> dict[str, Any]:
+    def team_source(self, *, project_id: str, item_id: str, playbook_id: str = "") -> dict[str, Any]:
         if not project_id or not item_id:
+            if playbook_id:
+                try:
+                    call = self._broker_caller()
+                    content = fetch_source_content(call, ("playbook", {"playbook_id": playbook_id}, None))
+                    return {"status": "ok", "format": "text", "content": content}
+                except ProjectionUnavailable as exc:
+                    return {"status": "unavailable", "error": str(exc)}
             return {"status": "invalid_request", "error": "project_and_id_required"}
         ref = self._resolve_cached_reference(project_id, item_id)
+        if not ref and playbook_id:
+            ref = ("playbook", {"playbook_id": playbook_id}, None)
         if not ref:
             return {"status": "stale", "error": "资料版本已变化，请刷新列表后重试"}
         try:
@@ -1430,11 +1859,31 @@ class DesktopControlApi:
             response["outline"] = parse_design_outline(content)
         return response
 
-    def team_inbox(self) -> dict[str, Any]:
+    def team_inbox(
+        self,
+        *,
+        status_filter: str = "",
+        query: str = "",
+        offset: int = 0,
+        limit: int = 50,
+        summary_only: bool = False,
+        direction: str = "received",
+        has_replies: bool = False,
+    ) -> dict[str, Any]:
         try:
             call = self._broker_caller()
-            projects = list_authorized_projects(call)
-            projected = project_inbox(call, projects)
+            projects = self._get_authorized_projects(call)
+            projected = project_inbox(
+                call,
+                projects,
+                status_filter=status_filter,
+                query=query,
+                offset=offset,
+                limit=limit,
+                summary_only=summary_only,
+                direction=direction,
+                has_replies=has_replies,
+            )
         except ProjectionUnavailable as exc:
             return {"status": "unavailable", "error": str(exc), "items": [], "by_project": {}}
         return {
@@ -1455,6 +1904,7 @@ class DesktopControlApi:
         if entry.get("status") != "ok" or not isinstance(entry.get("intent"), dict):
             return {"status": "not_found", "error": "交接记录不可用"}
         intent = entry["intent"]
+        viewer = self._viewer_user_id()
         content = project_handoff_content(
             intent,
             lambda item: (
@@ -1464,22 +1914,132 @@ class DesktopControlApi:
         )
         thread_id = str(intent.get("thread_id") or clean_id)
         thread_messages: list[dict[str, Any]] = []
+        thread_handoffs: list[dict[str, Any]] = []
         try:
             thread_res = call("/work-intents/thread", {"thread_id": thread_id})
             if thread_res.get("status") == "ok":
-                thread_messages = list(thread_res.get("replies") or [])
+                thread_messages = [
+                    {
+                        **r,
+                        "handoff_id": str(r.get("handoff_id") or clean_id),
+                        "thread_id": str(r.get("thread_id") or thread_id),
+                    }
+                    for r in (thread_res.get("replies") or [])
+                    if isinstance(r, dict)
+                ]
+                for h in thread_res.get("handoffs") or []:
+                    if not isinstance(h, dict):
+                        continue
+                    h_intent = h.get("intent") if isinstance(h.get("intent"), dict) else {}
+                    h_id = str(h.get("handoff_id") or "")
+                    h_sender = str(h.get("sender_user_id") or "")
+                    h_recs = (
+                        [r for r in h.get("recipient_statuses") if isinstance(r, dict)]
+                        if isinstance(h.get("recipient_statuses"), list)
+                        else []
+                    )
+                    h_is_sender = bool(h.get("is_sender", h_sender == viewer))
+                    h_is_recipient = bool(
+                        h.get("is_recipient", any(r.get("user_id") == viewer for r in h_recs))
+                    )
+                    h_direction = str(
+                        h.get("direction")
+                        or (
+                            "both"
+                            if (h_is_sender and h_is_recipient)
+                            else ("sent" if h_is_sender else "received")
+                        )
+                    )
+                    thread_handoffs.append(
+                        {
+                            "handoff_id": h_id,
+                            "thread_id": str(h.get("thread_id") or thread_id),
+                            "title": str(h_intent.get("title") or ""),
+                            "next_action": str(h_intent.get("next_action") or ""),
+                            "sender_user_id": h_sender,
+                            "sender_display_name": str(h.get("sender_display_name") or ""),
+                            "direction": h_direction,
+                            "is_sender": h_is_sender,
+                            "is_recipient": h_is_recipient,
+                            "collaboration_mode": str(
+                                h.get("collaboration_mode")
+                                or h_intent.get("collaboration_mode")
+                                or "handoff"
+                            ),
+                            "has_change_bundle": bool(
+                                h.get("has_change_bundle") or h_intent.get("change_bundle")
+                            ),
+                            "recipient_status": str(h.get("effective_status") or "pending"),
+                            "recipients": h_recs,
+                            "recipient_summary": (
+                                h.get("recipient_summary")
+                                if isinstance(h.get("recipient_summary"), dict)
+                                else {"total": len(h_recs), "pending": 0, "acknowledged": 0, "resolved": 0}
+                            ),
+                            "created_at": str(h.get("created_at") or ""),
+                            "is_current": h_id == clean_id,
+                        }
+                    )
         except ProjectionUnavailable:
             pass
+
+        raw_rec_statuses = entry.get("recipient_statuses")
+        if isinstance(raw_rec_statuses, list):
+            recipients_list = [r for r in raw_rec_statuses if isinstance(r, dict)]
+        else:
+            recipients_list = [
+                {
+                    "user_id": str(r.get("ref") or ""),
+                    "display_name": "",
+                    "status": "pending",
+                    "note": "",
+                    "updated_at": "",
+                }
+                for r in (entry.get("recipients") or [])
+                if isinstance(r, dict) and r.get("ref")
+            ]
+        sender_uid = str(entry.get("sender_user_id") or "")
+        is_sender = bool(entry.get("is_sender", sender_uid == viewer))
+        is_recipient = bool(
+            entry.get(
+                "is_recipient",
+                any(r.get("user_id") == viewer for r in recipients_list) or not is_sender,
+            )
+        )
+        direction = str(
+            entry.get("direction")
+            or (
+                "both"
+                if (is_sender and is_recipient)
+                else ("sent" if is_sender else "received")
+            )
+        )
+        recipient_summary = (
+            entry.get("recipient_summary")
+            if isinstance(entry.get("recipient_summary"), dict)
+            else {
+                "total": len(recipients_list),
+                "pending": sum(1 for r in recipients_list if r.get("status") == "pending"),
+                "acknowledged": sum(1 for r in recipients_list if r.get("status") == "acknowledged"),
+                "resolved": sum(1 for r in recipients_list if r.get("status") == "resolved"),
+            }
+        )
         return {
             "status": "ok",
             "handoff_id": clean_id,
             "workspace_id": str(entry.get("workspace_id") or ""),
-            "sender_user_id": str(entry.get("sender_user_id") or ""),
+            "sender_user_id": sender_uid,
             "sender_display_name": str(entry.get("sender_display_name") or ""),
+            "is_sender": is_sender,
+            "is_recipient": is_recipient,
+            "direction": direction,
+            "recipients": recipients_list,
+            "recipient_summary": recipient_summary,
             "recipient_status": str(entry.get("recipient_status") or "pending"),
             "recipient_note": str(entry.get("recipient_note") or ""),
             "created_at": str(entry.get("created_at") or ""),
             "thread_id": thread_id,
+            "thread_handoffs": thread_handoffs,
             "thread_replies": thread_messages,
             **content,
         }
@@ -1716,13 +2276,14 @@ class DesktopControlApi:
         user_filter: str = "",
         repo_filter: str = "",
         include_stale: bool = True,
+        summary_only: bool = False,
     ) -> dict[str, Any]:
         try:
             call = self._broker_caller()
-            projects = list_authorized_projects(call)
+            projects = self._get_authorized_projects(call)
             selected_pid = project_id if project_id in projects else next(iter(projects), "")
             if not all_repos and (not projects or selected_pid not in projects):
-                return {"status": "ok", "files": [], "repos": [], "collisions": []}
+                return {"status": "ok", "files": [], "repos": [], "collisions": [], "summary": {"overlap_files": 0}}
             real_project_id = "" if all_repos else str(projects[selected_pid]["project_id"])
             return call(
                 "/web/conflicts/files",
@@ -1731,6 +2292,7 @@ class DesktopControlApi:
                     "user_id": user_filter,
                     "repo_key": repo_filter,
                     "include_stale": include_stale,
+                    "summary_only": summary_only,
                 },
             )
         except ProjectionUnavailable as exc:
@@ -2057,6 +2619,7 @@ class DesktopControlApi:
                 {"plane": plane, "project_id": project_id, "confirmed": confirmed},
             )
             if res.get("status") == "ok":
+                self._invalidate_projects_cache()
                 self.events.publish("state_changed", {"scope": "planes", "plane": plane})
             return res
         except ProjectionUnavailable as exc:
@@ -2079,3 +2642,211 @@ class DesktopControlApi:
                 "error": str(exc),
                 "local_llm_usage": local_usage,
             }
+
+    def value_summary(self, *, days: int = 7) -> dict[str, Any]:
+        window = max(1, min(30, int(days or 7)))
+        ledger = getattr(self.sidecar, "value_ledger", None)
+        local_summary = (
+            ledger.summary(days=window)
+            if ledger is not None
+            else {
+                "window_days": window,
+                "totals": {},
+                "totals_30d": {},
+                "recent_events": [],
+                "updated_at": "",
+            }
+        )
+        team_impact: dict[str, Any] = {
+            "window_days": window,
+            "unique_teammates_helped": 0,
+            "total_reuses": 0,
+            "top_resources": [],
+            "reachable": False,
+        }
+        try:
+            remote = self._broker_caller()(
+                WEB_IMPACT_SUMMARY_PATH,
+                {"days": window, "limit": 6},
+            )
+            if isinstance(remote, dict) and remote.get("status") == "ok":
+                team_impact = {
+                    "window_days": int(remote.get("window_days") or window),
+                    "unique_teammates_helped": int(remote.get("unique_teammates_helped") or 0),
+                    "total_reuses": int(remote.get("total_reuses") or 0),
+                    "top_resources": list(remote.get("top_resources") or []),
+                    "reachable": True,
+                }
+        except Exception:
+            pass
+        return {
+            "status": "ok",
+            "window_days": window,
+            "local": local_summary,
+            "team_impact": team_impact,
+        }
+
+    def _resolve_quick_launch_workspace(
+        self,
+        *,
+        workspace_path: str = "",
+        project_id: str = "",
+    ) -> Path | None:
+        raw_ws = str(workspace_path or "").strip()
+        if raw_ws:
+            cand = Path(raw_ws).expanduser().resolve()
+            if cand.is_dir():
+                return cand
+        enabled = [
+            ws
+            for ws in self.sidecar.state.list_workspaces()
+            if getattr(ws, "enabled", False) and str(getattr(ws, "workspace_path", "") or "").strip()
+        ]
+        if project_id:
+            clean_pid = str(project_id).strip()
+            for ws in enabled:
+                if str(getattr(ws, "project_id", "") or "") == clean_pid:
+                    cand = Path(ws.workspace_path).expanduser().resolve()
+                    if cand.is_dir():
+                        return cand
+        for ws in enabled:
+            cand = Path(ws.workspace_path).expanduser().resolve()
+            if cand.is_dir():
+                return cand
+        return None
+
+    @staticmethod
+    def _build_quick_launch_prompt(body: dict[str, Any]) -> tuple[str, str]:
+        scenario = str(body.get("scenario") or "help").strip().casefold()
+        target_name = str(body.get("target_name") or "").strip()
+        target_id = str(body.get("target_id") or "").strip()
+        topic = str(body.get("topic") or "").strip()
+        custom_prompt = str(body.get("prompt") or "").strip()
+
+        if scenario == "roleplay":
+            who = target_name or target_id or "指定同事"
+            uid_hint = f"（工号 {target_id}）" if target_id and target_id != who else ""
+            focus_clause = f"重点针对「{topic}」" if topic else "先了解我当前要评审的方案或改动"
+            return (
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 请同事分身审方案（{who}）\n"
+                f"请先通过 shared-context（consult_context / manage_my_methods）检索同事 {who}{uid_hint} "
+                f"已分享的评审标尺、判断框架与工作流，精读后以 TA 的专业视角为我评审与提建议（{focus_clause}）。",
+                f"请 {who} 分身审方案",
+            )
+        if scenario == "workflow":
+            title = target_name or topic or "团队实战工作流"
+            if target_id.startswith("pb_"):
+                return (
+                    f"{QUICK_LAUNCH_PROMPT_PREFIX} 按团队工作流执行（{title}）\n"
+                    f"请先调用 read_context(resource_id='{target_id}', operation='full_text') "
+                    f"读取团队实战工作流《{title}》的完整步骤、工具链与避坑要求"
+                    + (f"，然后围绕「{topic}」带我逐步执行。" if topic else "，然后核对当前任务并带我按步骤执行。"),
+                    f"执行工作流：{title}",
+                )
+            return (
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 查找并执行团队工作流\n"
+                f"请调用 consult_context(goal='{topic or title}', domains=['team_methods', 'project_rules']) "
+                "帮我找到当前项目最匹配的团队实战工作流（Playbooks），列出工具与步骤并带我执行。",
+                f"团队工作流：{title}",
+            )
+        if scenario == "brief":
+            mod = topic or target_name or "当前核心模块"
+            return (
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 生成模块接手简报（{mod}）\n"
+                f"请调用 get_module_brief(module_or_topic='{mod}', include_methods=True)，"
+                f"为我输出一页清晰可上手的《{mod}》接手简报（聚合项目规则、设计演进与同事工作流）。",
+                f"模块简报：{mod}",
+            )
+        if scenario == "conflict":
+            return (
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 提前撞车与 Excel 预审\n"
+                "请调用 review_conflicts(action='check', include_related_repos=True)，"
+                "检查我当前未提交的代码和 Excel 配置表改动是否与同事撞车；若有重叠请按规则发起预审并给出合并建议。",
+                "提前冲突预审",
+            )
+        if scenario == "handoff":
+            who = target_name or target_id
+            who_clause = f"给同事 {who}" if who else "给相关同事"
+            topic_clause = f"（说明：{topic}）" if topic else ""
+            return (
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 打包本地改动交接\n"
+                f"请帮我整理当前本地未提交代码/配置表改动并交接{who_clause}{topic_clause}，"
+                "确认收件人与期望动作后调用 handoff_work_intent(action='handoff', include_local_changes='auto') 投递变更包。",
+                "打包变更交接",
+            )
+        if scenario == "custom" and custom_prompt:
+            prompt_text = (
+                custom_prompt
+                if custom_prompt.lstrip().startswith(QUICK_LAUNCH_PROMPT_PREFIX)
+                else f"{QUICK_LAUNCH_PROMPT_PREFIX}\n{custom_prompt}"
+            )
+            return prompt_text, topic or "自定义快启"
+        return (
+            f"{QUICK_LAUNCH_PROMPT_PREFIX} 能力导航与状态自检\n"
+            "请调用 shared_context_help(action='overview')，告诉我当前账号与项目共享状态，以及最适合我马上试用的核心能力。",
+            "能力导航",
+        )
+
+    def quick_launch(self, body: dict[str, Any]) -> dict[str, Any]:
+        identity = self.sidecar.state.get_identity()
+        actor_uid = str(identity.user_id) if identity is not None else "local_user"
+        agent = str(body.get("agent") or "codex").strip().lower()
+        dry_run = bool(body.get("dry_run", False))
+        prompt_text, window_label = self._build_quick_launch_prompt(body)
+        ledger = getattr(self.sidecar, "value_ledger", None)
+
+        if agent == "clipboard":
+            copied = copy_text_to_clipboard(prompt_text) if not dry_run else True
+            if ledger is not None:
+                try:
+                    ledger.record_metric("quick_launches", 1)
+                except Exception:
+                    pass
+            return {
+                "status": "clipboard_copied",
+                "agent": "clipboard",
+                "clipboard_copied": copied,
+                "prompt_text": prompt_text,
+                "label": window_label,
+            }
+
+        ws_dir = self._resolve_quick_launch_workspace(
+            workspace_path=str(body.get("workspace_path") or ""),
+            project_id=str(body.get("project_id") or ""),
+        )
+        if ws_dir is None:
+            copied = copy_text_to_clipboard(prompt_text) if not dry_run else True
+            return {
+                "status": "fallback_clipboard",
+                "reason": "no_enabled_workspace_found",
+                "agent": agent,
+                "clipboard_copied": copied,
+                "prompt_text": prompt_text,
+                "label": window_label,
+            }
+
+        policies = self.sidecar.state.get_policies()
+        perm_mode = str(
+            body.get("permission_mode")
+            or getattr(policies, "collaboration_cli_permission_mode", "default")
+            or "default"
+        ).strip().lower()
+        launcher = VisibleAgentLauncher(self.paths)
+        launch_id = f"ql-{int(time.time())}"
+        result = launcher.launch(
+            actor_user_id=actor_uid,
+            agent=agent,
+            workspace_path=ws_dir,
+            prompt_text=prompt_text,
+            handoff_id=launch_id,
+            mode="interactive",
+            window_title=f"shared-context | {window_label}",
+            permission_mode=perm_mode,
+            dry_run=dry_run,
+        )
+        if ledger is not None and result.get("status") in {"ok", "fallback_clipboard"}:
+            try:
+                ledger.record_metric("quick_launches", 1)
+            except Exception:
+                pass
+        return {**result, "prompt_text": prompt_text, "label": window_label}

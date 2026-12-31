@@ -514,8 +514,8 @@ def test_broker_http_playbooks_designs_planes_and_mcp_v2(tmp_path: Path) -> None
         # Enable Alice's playbook distillation & sharing
         alice_sc.set_personal_permissions(distill_enabled=True, confirmed_by_user=True)
 
-        # Verify MCP v2 exposes EXACTLY 9 lean tools (no query_project_progress / update_project_progress)
-        assert len(V2_TOOL_NAMES) == 9
+        # Verify MCP v2 exposes EXACTLY 10 lean tools (no query_project_progress / update_project_progress)
+        assert len(V2_TOOL_NAMES) == 10
         assert "query_project_progress" not in V2_TOOL_NAMES
         assert "update_project_progress" not in V2_TOOL_NAMES
 

@@ -2,12 +2,19 @@ import React, { useEffect, useState } from "react";
 import { BellRing, FolderOpen, Monitor, Moon, Save, Settings, Sun } from "lucide-react";
 import { Badge, Button, Input, Switch } from "@/components/ui/primitives";
 import { SettingPage, SettingRow, SettingSection } from "@/components/workbench/SettingSection";
-import { api, createDesktopShortcut, openLocalPath, previewDesktopPopup, setCloseToTray } from "@/core/api";
+import {
+  api,
+  createDesktopShortcut,
+  openLocalPath,
+  previewDesktopPopup,
+  setCloseToTray,
+  setLaunchOnLogin,
+} from "@/core/api";
 import type { WorkbenchModule } from "@/core/module-types";
 import { useWorkbench } from "@/core/workbench-context";
 
 function GeneralSettingsView() {
-  const { bootstrap, services, inboxItems, theme, setTheme, refreshBootstrap, refreshServices, notify } = useWorkbench();
+  const { bootstrap, services, recentInboxItems, theme, setTheme, refreshBootstrap, refreshServices, notify } = useWorkbench();
   const [displayName, setDisplayName] = useState(bootstrap?.identity.display_name || "");
   const [jobTitle, setJobTitle] = useState(bootstrap?.identity.job_title || "");
   const [saving, setSaving] = useState(false);
@@ -137,6 +144,32 @@ function GeneralSettingsView() {
           }
         />
         <SettingRow
+          label="开机自动启动"
+          description="默认开启：随 Windows 登录静默启动到系统托盘，自动拉起本机插件服（Sidecar），确保右下角跨端通知与冲突预审弹窗随时就绪。"
+          control={
+            <Switch
+              checked={services?.launch_on_login ?? true}
+              onChange={async (next) => {
+                try {
+                  await setLaunchOnLogin(next);
+                  await refreshServices();
+                  notify(
+                    next
+                      ? "已开启开机自动启动（登录 Windows 后静默驻留托盘并拉起插件服）"
+                      : "已关闭开机自动启动",
+                    "success",
+                  );
+                } catch (err) {
+                  notify(
+                    `设置开机自启失败：${err instanceof Error ? err.message : String(err)}`,
+                    "danger",
+                  );
+                }
+              }}
+            />
+          }
+        />
+        <SettingRow
           label="关闭窗口时最小化到系统托盘"
           description="开启后点击右上角 × 会驻留在托盘继续接收跨端通知；可从托盘菜单彻底退出。"
           control={
@@ -158,7 +191,7 @@ function GeneralSettingsView() {
               size="sm"
               variant="secondary"
               onClick={async () => {
-                const sample = inboxItems[0];
+                const sample = recentInboxItems[0];
                 await previewDesktopPopup(
                   sample
                     ? {

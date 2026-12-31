@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -58,6 +59,25 @@ class CentralFeedbackStore:
                 )""",
             ),
         )
+        # Non-breaking additive table for de-identified cross-member reuse impact.
+        with runtime_sqlite_transaction(self.db_path) as db:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS resource_reuse_actors(
+                    resource_id TEXT NOT NULL,
+                    team_id TEXT NOT NULL,
+                    owner_user_id TEXT NOT NULL,
+                    consumer_user_id TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    resource_kind TEXT NOT NULL DEFAULT 'playbook',
+                    reuse_count INTEGER NOT NULL DEFAULT 1,
+                    last_used_at TEXT NOT NULL,
+                    PRIMARY KEY(resource_id, team_id, consumer_user_id)
+                )"""
+            )
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS resource_reuse_owner_lookup
+                   ON resource_reuse_actors(team_id, owner_user_id, last_used_at)"""
+            )
 
     def record_vote(
         self,
@@ -164,6 +184,149 @@ class CentralFeedbackStore:
                            last_used_at=excluded.last_used_at""",
                     (rid, tid, stamp),
                 )
+
+    def record_cross_member_reuse(
+        self,
+        *,
+        team_id: str,
+        resource_id: str,
+        owner_user_id: str,
+        consumer_user_id: str,
+        title: str = "",
+        resource_kind: str = "playbook",
+        debounce_seconds: int = 600,
+    ) -> bool:
+        """Record bounded de-identified reuse when a teammate reads an owner's asset."""
+
+        tid = str(team_id or "").strip()
+        rid = str(resource_id or "").strip()
+        owner = str(owner_user_id or "").strip()
+        consumer = str(consumer_user_id or "").strip()
+        if not (tid and rid and owner and consumer) or owner == consumer:
+            return False
+        clean_title = " ".join(str(title or "").split()).strip()[:160]
+        clean_kind = str(resource_kind or "playbook").strip()[:32] or "playbook"
+        now_dt = datetime.now(timezone.utc)
+        stamp = now_iso()
+        with runtime_sqlite_transaction(self.db_path) as db:
+            existing = db.execute(
+                """SELECT reuse_count, last_used_at
+                   FROM resource_reuse_actors
+                   WHERE resource_id=? AND team_id=? AND consumer_user_id=?""",
+                (rid, tid, consumer),
+            ).fetchone()
+            if existing is not None and debounce_seconds > 0:
+                raw_last = str(existing["last_used_at"] or "").strip()
+                if raw_last:
+                    try:
+                        prev_dt = datetime.fromisoformat(raw_last.replace("Z", "+00:00"))
+                        if prev_dt.tzinfo is None:
+                            prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+                        if (now_dt - prev_dt).total_seconds() < float(debounce_seconds):
+                            return False
+                    except ValueError:
+                        pass
+            db.execute(
+                """INSERT INTO resource_reuse_actors(
+                       resource_id, team_id, owner_user_id, consumer_user_id,
+                       title, resource_kind, reuse_count, last_used_at
+                   ) VALUES(?,?,?,?,?,?,1,?)
+                   ON CONFLICT(resource_id, team_id, consumer_user_id) DO UPDATE SET
+                       owner_user_id=excluded.owner_user_id,
+                       title=CASE WHEN excluded.title != '' THEN excluded.title ELSE resource_reuse_actors.title END,
+                       resource_kind=excluded.resource_kind,
+                       reuse_count=resource_reuse_actors.reuse_count + 1,
+                       last_used_at=excluded.last_used_at""",
+                (rid, tid, owner, consumer, clean_title, clean_kind, stamp),
+            )
+            db.execute(
+                """INSERT INTO resource_usage(resource_id, team_id, hit_count, last_used_at)
+                   VALUES(?,?,1,?)
+                   ON CONFLICT(resource_id, team_id) DO UPDATE SET
+                       hit_count=resource_usage.hit_count + 1,
+                       last_used_at=excluded.last_used_at""",
+                (rid, tid, stamp),
+            )
+        return True
+
+    def owner_impact_summary(
+        self,
+        *,
+        team_id: str,
+        owner_user_id: str,
+        days: int = 7,
+        limit: int = 6,
+    ) -> dict[str, Any]:
+        """Return aggregated, de-identified team reuse impact for an author."""
+
+        tid = str(team_id or "").strip()
+        owner = str(owner_user_id or "").strip()
+        window = max(1, min(90, int(days or 7)))
+        max_items = max(1, min(20, int(limit or 6)))
+        if not tid or not owner:
+            return {
+                "window_days": window,
+                "unique_teammates_helped": 0,
+                "total_reuses": 0,
+                "top_resources": [],
+            }
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=window)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with closing(open_runtime_sqlite(self.db_path)) as db:
+            rows = db.execute(
+                """SELECT resource_id, title, resource_kind, consumer_user_id, reuse_count, last_used_at
+                   FROM resource_reuse_actors
+                   WHERE team_id=? AND owner_user_id=? AND last_used_at >= ?""",
+                (tid, owner, cutoff),
+            ).fetchall()
+        teammates: set[str] = set()
+        total_reuses = 0
+        by_res: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            cid = str(row["consumer_user_id"] or "")
+            rid = str(row["resource_id"] or "")
+            cnt = int(row["reuse_count"] or 0)
+            if cid:
+                teammates.add(cid)
+            total_reuses += cnt
+            entry = by_res.setdefault(
+                rid,
+                {
+                    "resource_id": rid,
+                    "title": str(row["title"] or rid),
+                    "resource_kind": str(row["resource_kind"] or "playbook"),
+                    "_consumers": set(),
+                    "reuse_count": 0,
+                    "last_used_at": "",
+                },
+            )
+            if row["title"]:
+                entry["title"] = str(row["title"])
+            if cid:
+                entry["_consumers"].add(cid)
+            entry["reuse_count"] += cnt
+            ts = str(row["last_used_at"] or "")
+            if ts > entry["last_used_at"]:
+                entry["last_used_at"] = ts
+        top = sorted(
+            (
+                {
+                    "resource_id": e["resource_id"],
+                    "title": e["title"],
+                    "resource_kind": e["resource_kind"],
+                    "teammates_count": len(e["_consumers"]),
+                    "reuse_count": e["reuse_count"],
+                    "last_used_at": e["last_used_at"],
+                }
+                for e in by_res.values()
+            ),
+            key=lambda x: (-int(x["reuse_count"]), -int(x["teammates_count"]), str(x["title"])),
+        )[:max_items]
+        return {
+            "window_days": window,
+            "unique_teammates_helped": len(teammates),
+            "total_reuses": total_reuses,
+            "top_resources": top,
+        }
 
     @staticmethod
     def _empty_signal() -> dict[str, Any]:

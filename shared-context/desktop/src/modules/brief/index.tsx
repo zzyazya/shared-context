@@ -18,7 +18,7 @@ const QUICK_TOPICS = [
 ];
 
 function BriefView() {
-  const { activeProjectId, workspaceData, notify } = useWorkbench();
+  const { activeProjectId, activeProject, projectOverview, notify } = useWorkbench();
   const [topic, setTopic] = useState("");
   const [loading, setLoading] = useState(false);
   const [markdown, setMarkdown] = useState("");
@@ -44,7 +44,7 @@ function BriefView() {
   return (
     <SettingPage
       title="模块接手简报"
-      description={`基于当前项目（${workspaceData?.name || "未选择"}）已授权的核心规则、设计演进与团队实战流程，一键生成可直接贴给新人、测试或 Agent 的结构化简报。`}
+      description={`基于当前项目（${projectOverview?.name || activeProject?.name || "未选择"}）已授权的核心规则、设计演进与团队实战流程，一键生成可直接贴给新人、测试或 Agent 的结构化简报。`}
     >
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center gap-2.5">

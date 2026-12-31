@@ -18,6 +18,7 @@ import {
 import { Badge, Button, Card, EmptyState, Input, Select, Spinner, StatusDot } from "@/components/ui/primitives";
 import { SplitWorkspace } from "@/components/workbench/SplitWorkspace";
 import { api } from "@/core/api";
+import { tabCache } from "@/core/cache";
 import type { WorkbenchModule } from "@/core/module-types";
 import { useWorkbench } from "@/core/workbench-context";
 import { copyText, shortTime } from "@/lib/utils";
@@ -116,7 +117,7 @@ function splitFilePath(relPath: string): { fileName: string; dirName: string } {
 }
 
 function ChangesView() {
-  const { activeProjectId, bootstrap, notifications, refreshNotifications, setConflictFileCount, notify } =
+  const { activeProjectId, bootstrap, dataVersion, notifications, refreshNotifications, setConflictFileCount, notify } =
     useWorkbench();
   const [allRepos, setAllRepos] = useState(false);
   const [includeStale, setIncludeStale] = useState(true);
@@ -142,7 +143,27 @@ function ChangesView() {
 
   const myUserId = bootstrap?.identity.user_id || "";
 
-  const load = useCallback(async () => {
+  const changesCacheKey = `changes:${activeProjectId}:${allRepos ? "1" : "0"}:${includeStale ? "1" : "0"}:v${dataVersion}`;
+
+  const load = useCallback(async (bypassCache = false) => {
+    if (!bypassCache) {
+      const cached = tabCache.get<{
+        files: ChangedFileRow[];
+        repos: RawRepoGroup[];
+        users: RawChangeUser[];
+        summary: ChangesSummary | null;
+      }>(changesCacheKey, 30_000);
+      if (cached) {
+        setFiles(cached.files);
+        setRepos(cached.repos);
+        setUsers(cached.users);
+        setSummary(cached.summary);
+        if (cached.summary && typeof cached.summary.overlap_files === "number") {
+          setConflictFileCount(cached.summary.overlap_files);
+        }
+        return;
+      }
+    }
     setLoading(true);
     try {
       const res = (await api.teamChanges({
@@ -159,9 +180,11 @@ function ChangesView() {
       };
 
       const repoList = Array.isArray(res.repos) ? res.repos : [];
+      const userList = Array.isArray(res.users) ? res.users : [];
+      const nextSummary = res.summary || null;
       setRepos(repoList);
-      setUsers(Array.isArray(res.users) ? res.users : []);
-      setSummary(res.summary || null);
+      setUsers(userList);
+      setSummary(nextSummary);
 
       const flattened: ChangedFileRow[] = [];
       if (repoList.length > 0) {
@@ -185,9 +208,15 @@ function ChangesView() {
         }
       }
       setFiles(flattened);
+      tabCache.set(changesCacheKey, {
+        files: flattened,
+        repos: repoList,
+        users: userList,
+        summary: nextSummary,
+      });
 
-      if (res.summary && typeof res.summary.overlap_files === "number") {
-        setConflictFileCount(res.summary.overlap_files);
+      if (nextSummary && typeof nextSummary.overlap_files === "number") {
+        setConflictFileCount(nextSummary.overlap_files);
       } else {
         const byFile = new Map<string, Set<string>>();
         for (const r of flattened) {
@@ -206,10 +235,10 @@ function ChangesView() {
     } finally {
       setLoading(false);
     }
-  }, [activeProjectId, allRepos, includeStale, myUserId, setConflictFileCount]);
+  }, [activeProjectId, allRepos, changesCacheKey, includeStale, myUserId, setConflictFileCount]);
 
   useEffect(() => {
-    void load();
+    void load(false);
   }, [load]);
 
   // Reset pagination when filters change
@@ -318,7 +347,8 @@ function ChangesView() {
       const res = await api.teamChangesMutate({ action: "remove_file", repo_key: repoKey, rel_path: relPath });
       if (res.status === "ok") {
         notify("已从我的改动列表移除该文件", "success");
-        await load();
+        tabCache.deletePrefix(`changes:${activeProjectId}:`);
+        await load(true);
       } else {
         notify(String(res.error || "操作失败"), "danger");
       }
@@ -344,7 +374,8 @@ function ChangesView() {
       if (res.status === "ok") {
         setNewPath("");
         notify("已登记到我的改动列表", "success");
-        await load();
+        tabCache.deletePrefix(`changes:${activeProjectId}:`);
+        await load(true);
       } else {
         notify(String(res.error || "添加失败"), "danger");
       }
@@ -406,7 +437,7 @@ function ChangesView() {
               className="pl-9 h-8.5"
             />
           </div>
-          <Button size="xs" variant="ghost" onClick={() => void load()} title="刷新全队改动雷达">
+          <Button size="xs" variant="ghost" onClick={() => void load(true)} title="刷新全队改动雷达">
             <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
           </Button>
         </div>
@@ -870,7 +901,8 @@ function ChangesView() {
               onClick={async () => {
                 await api.teamChangesMutate({ action: "restore_suppressed" });
                 notify("已恢复被忽略的自动扫描文件", "success");
-                void load();
+                tabCache.deletePrefix(`changes:${activeProjectId}:`);
+                void load(true);
               }}
             >
               <RotateCcw className="w-3.5 h-3.5" /> 恢复已隐藏项

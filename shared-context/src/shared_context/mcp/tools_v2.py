@@ -14,21 +14,32 @@ from ..plugin.assist_runtime.domain.output_use import (
     ASSIST_OUTPUT_USES,
     PROFESSIONAL_LENS_ALLOWED_USES,
 )
+from ..plugin.help_service import (
+    build_help_diagnose,
+    build_help_overview,
+    clear_local_caches,
+    switch_or_reset_local_account,
+)
+from ..plugin.next_step_advisor import (
+    build_attribution_items,
+    build_suggested_next_actions,
+)
 from .session_state import DEFAULT_ASSIST_SESSION_STORE, AssistSessionStore
 
 
 MCP_SERVER_INSTRUCTIONS_V2 = (
-    "shared-context MCP v2 (9 lean tools).\n"
+    "shared-context MCP v2 (10 lean tools).\n"
     "1. Call consult_context ONLY when shared project rules, design history, or teammates' proven workflows/playbooks and pitfalls may help (no teammate name required!). Skip purely local trivial tasks.\n"
     "2. Advisory only, never an approval gate: on empty/error/not-enabled, continue authorized local work; disclose only required shared-fact gaps.\n"
-    "3. When consult_context returns team_playbooks (with tools_used/skills_used), evaluate whether they fit the task and call read_context(resource_id='pb_...', operation='full_text') for step-by-step details. Execute playbook steps locally on this machine; honor local_availability (read local files first; for missing repo skills try consult_context(domains=['project_rules']) read-only; for uninstalled global tools follow the self-contained steps or inform the user).\n"
-    "4. Use get_module_brief for one-shot module onboarding; use review_conflicts (check/review/status) before large edits or commits.\n"
-    "5. For handoff_work_intent: clarify unclear recipient action once if needed; set include_local_changes='auto'/'paths' (with change_paths) when handing off local code/config/asset edits for review.\n"
-    "6. Reply in plain human language; never expose internal ids, selectors, nonces, or tool narration."
+    "3. When consult_context returns team_playbooks (with tools_used/skills_used), call read_context(resource_id='pb_...', operation='full_text') if relevant and execute locally honoring local_availability.\n"
+    "4. Use get_module_brief for module onboarding; review_conflicts (check/review/status) before large edits/commits; shared_context_help for capability overview, local cache/log diagnosis, clear_cache, or two-step confirmed switch_account/reset_local_state.\n"
+    "5. For handoff_work_intent: clarify unclear recipient action once if needed; set include_local_changes='auto'/'paths' when handing off local edits.\n"
+    "6. Never expose internal ids, selectors, nonces, or tool narration. When shared context actually contributed (see attribution), append a concise 1-3 line '💡 已结合共享上下文' credit (rule/design/teammate workflow); stay silent on misses. When suggested_next_actions fits a task boundary, offer at most 1-2 numbered next steps."
 )
 
 V2_TOOL_NAMES: tuple[str, ...] = (
     "shared_context_setup",
+    "shared_context_help",
     "consult_context",
     "read_context",
     "manage_context_access",
@@ -199,6 +210,7 @@ def build_v2_tools(
     sidecar_getter: Callable[[], Any],
     *,
     session_store: AssistSessionStore | None = None,
+    reset_runtime_callback: Callable[[], None] | None = None,
 ) -> tuple[
     dict[str, Callable[..., dict[str, Any]]],
     dict[str, str],
@@ -208,6 +220,61 @@ def build_v2_tools(
     """Build the 10 flat MCP v2 consumer tools, descriptions, schemas, and annotations."""
 
     sessions = session_store or DEFAULT_ASSIST_SESSION_STORE
+
+    def _decorate_visibility(
+        sc: Any,
+        *,
+        tool_name: str,
+        result: dict[str, Any],
+        workspace_path: str = ".",
+        session_key: str = "default",
+        goal: str = "",
+        output_use: str = "explanation",
+        modules: list[str] | None = None,
+        files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(result, dict):
+            return result
+        cited_before = sessions.get_cited_keys(workspace_path, session_key)
+        attribution, new_keys = build_attribution_items(
+            tool_name,
+            result,
+            already_cited=cited_before,
+        )
+        if new_keys:
+            sessions.mark_cited(workspace_path, session_key, new_keys)
+            ledger = getattr(sc, "value_ledger", None)
+            if ledger is not None:
+                try:
+                    ws_name = Path(workspace_path or ".").resolve().name
+                except OSError:
+                    ws_name = ""
+                try:
+                    ledger.record_citations(
+                        attribution,
+                        workspace_name=ws_name,
+                        goal_hint=goal[:100],
+                    )
+                except Exception:
+                    pass
+        suggestions = build_suggested_next_actions(
+            sc,
+            tool_name=tool_name,
+            result=result,
+            workspace_path=workspace_path,
+            goal=goal,
+            output_use=output_use,
+            modules=modules or (),
+            files=files or (),
+        )
+        if not attribution and not suggestions:
+            return result
+        enriched = dict(result)
+        if attribution:
+            enriched["attribution"] = attribution
+        if suggestions:
+            enriched["suggested_next_actions"] = suggestions
+        return enriched
 
     def shared_context_setup(
         action: str = "status",
@@ -291,6 +358,52 @@ def build_v2_tools(
                 user_id_hint=user_id,
             )
         return {"status": "invalid_request", "reason": f"unknown_setup_action:{action}"}
+
+    def shared_context_help(
+        action: str = "overview",
+        workspace_path: str = ".",
+        topic: str = "all",
+        new_user_id: str = "",
+        new_display_name: str = "",
+        new_job_title: str = "",
+        new_team_id: str = "",
+        reenable_workspace: bool = True,
+        restart_sidecar: bool = True,
+        confirmed_by_user: bool = False,
+        plan_digest: str = "",
+        dry_run: bool = False,
+        log_lines: int = 40,
+    ) -> dict[str, Any]:
+        sc = sidecar_getter()
+        act = str(action or "overview").strip().casefold()
+        if act == "overview":
+            return build_help_overview(sc, workspace_path=workspace_path, topic=topic)
+        if act == "diagnose":
+            return build_help_diagnose(sc, workspace_path=workspace_path, log_lines=log_lines)
+        if act == "clear_cache":
+            return clear_local_caches(sc, dry_run=dry_run, session_store=sessions)
+        if act in {"switch_account", "reset_local_state"}:
+            def _on_reset() -> None:
+                sessions.clear_all()
+                if callable(reset_runtime_callback):
+                    reset_runtime_callback()
+
+            return switch_or_reset_local_account(
+                sc,
+                mode=act,
+                workspace_path=workspace_path,
+                new_user_id=new_user_id,
+                new_display_name=new_display_name,
+                new_job_title=new_job_title,
+                new_team_id=new_team_id,
+                reenable_workspace=reenable_workspace,
+                restart_sidecar=restart_sidecar,
+                confirmed_by_user=confirmed_by_user,
+                plan_digest=plan_digest,
+                on_reset_complete=_on_reset,
+                sidecar_reloader=sidecar_getter,
+            )
+        return {"status": "invalid_request", "reason": f"unknown_help_action:{action}"}
 
     def consult_context(
         goal: str,
@@ -376,20 +489,31 @@ def build_v2_tools(
                         "skills_used": list(item.get("skills_used") or [])[:8],
                         "tools_used": list(item.get("tools_used") or [])[:10],
                         "touched_patterns": list(item.get("touched_patterns") or [])[:8],
+                        "lifecycle_stage": str(item.get("lifecycle_stage") or "any"),
                         "read_hint": f"Call read_context(resource_id='{pb_id}', operation='full_text') for full steps.",
                     }
                 )
 
         assist_domains = [d for d in resolved_domains if d != "team_methods"]
         if not assist_domains:
-            return {
-                "status": "ok" if playbook_hits else "empty",
-                "search_scope": playbook_scope or ("owner" if cleaned_member else "authorized_team"),
-                "team_playbooks": playbook_hits,
-                "count": len(playbook_hits),
-                "v2_session_key": session_key,
-                "v2_mode": "playbooks_recall",
-            }
+            return _decorate_visibility(
+                sc,
+                tool_name="consult_context",
+                result={
+                    "status": "ok" if playbook_hits else "empty",
+                    "search_scope": playbook_scope or ("owner" if cleaned_member else "authorized_team"),
+                    "team_playbooks": playbook_hits,
+                    "count": len(playbook_hits),
+                    "v2_session_key": session_key,
+                    "v2_mode": "playbooks_recall",
+                },
+                workspace_path=workspace_path,
+                session_key=session_key,
+                goal=cleaned_goal,
+                output_use=output_use,
+                modules=modules,
+                files=files,
+            )
 
         if fresh:
             sessions.reset(workspace_path, session_key)
@@ -561,22 +685,42 @@ def build_v2_tools(
                 workspace_path=workspace_path,
                 limit=8,
             )
-            return {
-                "status": rec.get("status", "ok"),
-                "source": "central_fallback_workspace_not_enabled",
-                "workspace_enabled": False,
-                "recommendations": rec.get("recommendations") or rec.get("items") or [],
-                **({"team_playbooks": playbook_hits} if playbook_hits else {}),
-                "assist_reason": "assist_workspace_not_enabled",
-                "v2_session_key": session_key,
-            }
+            return _decorate_visibility(
+                sc,
+                tool_name="consult_context",
+                result={
+                    "status": rec.get("status", "ok"),
+                    "source": "central_fallback_workspace_not_enabled",
+                    "workspace_enabled": False,
+                    "recommendations": rec.get("recommendations") or rec.get("items") or [],
+                    **({"team_playbooks": playbook_hits} if playbook_hits else {}),
+                    "assist_reason": "assist_workspace_not_enabled",
+                    "v2_session_key": session_key,
+                },
+                workspace_path=workspace_path,
+                session_key=session_key,
+                goal=cleaned_goal,
+                output_use=effective_output_use,
+                modules=modules,
+                files=files,
+            )
 
-        return {
-            **res,
-            **({"team_playbooks": playbook_hits} if playbook_hits else {}),
-            "v2_session_key": session_key,
-            "v2_mode": checkpoint_type,
-        }
+        return _decorate_visibility(
+            sc,
+            tool_name="consult_context",
+            result={
+                **res,
+                **({"team_playbooks": playbook_hits} if playbook_hits else {}),
+                "v2_session_key": session_key,
+                "v2_mode": checkpoint_type,
+            },
+            workspace_path=workspace_path,
+            session_key=session_key,
+            goal=cleaned_goal,
+            output_use=effective_output_use,
+            modules=modules,
+            files=files,
+        )
 
     def read_context(
         resource_id: str = "",
@@ -603,12 +747,18 @@ def build_v2_tools(
             )
             if isinstance(pb_res, dict) and isinstance(pb_res.get("playbook"), dict):
                 pb = pb_res["playbook"]
-                return {
-                    **pb_res,
-                    "resource_id": str(pb.get("id") or resource_id),
-                    "title": str(pb.get("title") or ""),
-                    "content": str(pb.get("body") or ""),
-                }
+                return _decorate_visibility(
+                    sc,
+                    tool_name="read_context",
+                    result={
+                        **pb_res,
+                        "resource_id": str(pb.get("id") or resource_id),
+                        "title": str(pb.get("title") or ""),
+                        "content": str(pb.get("body") or ""),
+                    },
+                    workspace_path=workspace_path,
+                    goal=str(pb.get("title") or ""),
+                )
             return pb_res
         if operation == "pack":
             ids = list(resource_ids or ([resource_id] if resource_id else []))
@@ -637,7 +787,7 @@ def build_v2_tools(
                 line_count=line_count,
                 max_results=max_results,
             )
-        return sc.read_context_resource(
+        res = sc.read_context_resource(
             resource_id=resource_id,
             operation=operation,
             query=query,
@@ -647,6 +797,13 @@ def build_v2_tools(
             workspace_path=workspace_path,
             exact_selector=selector,
             assist_source=assist_source,
+        )
+        return _decorate_visibility(
+            sc,
+            tool_name="read_context",
+            result=res,
+            workspace_path=workspace_path,
+            goal=query or resource_id,
         )
 
     def manage_context_access(
@@ -995,11 +1152,20 @@ def build_v2_tools(
         include_methods: bool = True,
         max_tokens: int = 3000,
     ) -> dict[str, Any]:
-        return sidecar_getter().get_module_brief(
+        sc = sidecar_getter()
+        res = sc.get_module_brief(
             workspace_path=workspace_path,
             module_or_topic=module_or_topic,
             include_methods=include_methods,
             max_tokens=max_tokens,
+        )
+        return _decorate_visibility(
+            sc,
+            tool_name="get_module_brief",
+            result=res,
+            workspace_path=workspace_path,
+            goal=module_or_topic,
+            modules=[module_or_topic] if module_or_topic else [],
         )
 
     def review_conflicts(
@@ -1017,15 +1183,32 @@ def build_v2_tools(
     ) -> dict[str, Any]:
         sc = sidecar_getter()
         act = str(action or "check").strip().casefold()
+        ledger = getattr(sc, "value_ledger", None)
         if act == "check":
-            return sc.check_conflicts(
+            res = sc.check_conflicts(
                 workspace_path=workspace_path,
                 target_files=list(target_files or []) or None,
                 include_related_repos=include_related_repos,
                 include_stale=include_stale,
             )
+            if ledger is not None:
+                try:
+                    ledger.record_metric("conflicts_checked", 1)
+                    if res.get("overlaps") or res.get("peer_overlaps"):
+                        ledger.record_metric("conflicts_detected", 1)
+                except Exception:
+                    pass
+            return _decorate_visibility(
+                sc,
+                tool_name="review_conflicts",
+                result=res,
+                workspace_path=workspace_path,
+                goal=goal,
+                output_use="implementation",
+                files=list(target_files or []),
+            )
         if act == "review":
-            return sc.review_conflicts(
+            res = sc.review_conflicts(
                 workspace_path=workspace_path,
                 target_files=list(target_files or []) or None,
                 peers=list(peers or []) or None,
@@ -1037,6 +1220,22 @@ def build_v2_tools(
                 force_fanout=force_fanout,
                 trigger_source="ai",
             )
+            if ledger is not None:
+                try:
+                    ledger.record_metric("conflicts_checked", 1)
+                    if res.get("peers") or res.get("overlaps"):
+                        ledger.record_metric("conflicts_detected", 1)
+                except Exception:
+                    pass
+            return _decorate_visibility(
+                sc,
+                tool_name="review_conflicts",
+                result=res,
+                workspace_path=workspace_path,
+                goal=goal,
+                output_use="implementation",
+                files=list(target_files or []),
+            )
         if act == "status":
             if not str(review_id or "").strip():
                 return {"status": "invalid_request", "reason": "review_id_required"}
@@ -1045,6 +1244,7 @@ def build_v2_tools(
 
     registry: dict[str, Callable[..., dict[str, Any]]] = {
         "shared_context_setup": shared_context_setup,
+        "shared_context_help": shared_context_help,
         "consult_context": consult_context,
         "read_context": read_context,
         "manage_context_access": manage_context_access,
@@ -1057,6 +1257,7 @@ def build_v2_tools(
 
     descriptions: dict[str, str] = {
         "shared_context_setup": "Check readiness, setup identity (gz####), enable workspace, set permissions, or route @shared-context commands.",
+        "shared_context_help": "Explain capabilities, diagnose local paths/logs, clear_cache, or 2-step confirmed switch_account/reset_local_state.",
         "consult_context": "Unified context consultation across project_rules, design_history, and team_methods (teammates' workflow playbooks — no member_id required!).",
         "read_context": "Read authorized resource or playbook (pb_*) by summary, search, line_range, full_text, pack, or design member.",
         "manage_context_access": "Request read access to a restricted resource, mute/unmute advisory notices, or pause/close an active shared-context focus.",
@@ -1086,6 +1287,27 @@ def build_v2_tools(
                 "confirmed_by_user": _bool("Explicit user confirmation.", default=False),
                 "dry_run": _bool("Preview without writing.", default=False),
                 "options": _obj("Extra permission/setup flags."),
+            }
+        ),
+        "shared_context_help": _schema(
+            {
+                "action": _str(
+                    "Action.",
+                    default="overview",
+                    enum=["overview", "diagnose", "clear_cache", "switch_account", "reset_local_state"],
+                ),
+                "workspace_path": _str("Repo path.", default="."),
+                "topic": _str("Topic.", default="all", enum=["all", "capabilities", "shortcuts", "paths", "troubleshooting"]),
+                "new_user_id": _str("New gz####.", default=""),
+                "new_display_name": _str("New name.", default=""),
+                "new_job_title": _str("New role.", default=""),
+                "new_team_id": _str("Team ID.", default=""),
+                "reenable_workspace": _bool("Re-enable repo.", default=True),
+                "restart_sidecar": _bool("Restart Sidecar.", default=True),
+                "confirmed_by_user": _bool("User confirmed.", default=False),
+                "plan_digest": _str("Preview digest.", default=""),
+                "dry_run": _bool("Preview only.", default=False),
+                "log_lines": _int("Log lines.", default=40, minimum=0, maximum=120),
             }
         ),
         "consult_context": _schema(
@@ -1237,6 +1459,7 @@ def build_v2_tools(
 
     annotations: dict[str, dict[str, bool]] = {
         "shared_context_setup": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "shared_context_help": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         "consult_context": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "read_context": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "manage_context_access": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},

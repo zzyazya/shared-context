@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Command, Search, SunMoon, RefreshCw } from "lucide-react";
+import { api } from "@/core/api";
+import { useDebouncedValue } from "@/core/cache";
 import { moduleRegistry } from "@/core/module-registry";
+import type { WorkspaceItem } from "@/core/types";
 import { useWorkbench } from "@/core/workbench-context";
 
 interface PaletteItem {
@@ -17,23 +20,58 @@ export function CommandPalette() {
     commandPaletteOpen,
     setCommandPaletteOpen,
     capabilities,
-    workspaceData,
+    activeProjectId,
+    activeProject,
+    projectOverview,
     openTab,
     toggleTheme,
     refreshAll,
     actionContext,
   } = useWorkbench();
   const [query, setQuery] = useState("");
+  const debouncedQuery = useDebouncedValue(query.trim(), 220);
+  const [remoteResults, setRemoteResults] = useState<WorkspaceItem[]>([]);
+  const [searchingRemote, setSearchingRemote] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const remoteSeqRef = useRef(0);
 
   useEffect(() => {
     if (commandPaletteOpen) {
       setQuery("");
+      setRemoteResults([]);
       setSelectedIdx(0);
       setTimeout(() => inputRef.current?.focus(), 10);
     }
   }, [commandPaletteOpen]);
+
+  // On-demand lightweight server search when user types >= 2 chars in Ctrl+K
+  useEffect(() => {
+    if (!commandPaletteOpen || !activeProjectId || debouncedQuery.length < 2) {
+      setRemoteResults([]);
+      setSearchingRemote(false);
+      return;
+    }
+    const seq = ++remoteSeqRef.current;
+    setSearchingRemote(true);
+    void Promise.all([
+      api.teamDocs({ project: activeProjectId, q: debouncedQuery, limit: 6 }).catch(() => null),
+      api.teamDesigns({ project: activeProjectId, q: debouncedQuery, limit: 6 }).catch(() => null),
+      api.teamMethods({ project: activeProjectId, q: debouncedQuery, limit: 6 }).catch(() => null),
+    ])
+      .then(([docsRes, designsRes, methodsRes]) => {
+        if (seq !== remoteSeqRef.current) return;
+        const merged: WorkspaceItem[] = [
+          ...(docsRes?.status === "ok" ? docsRes.items : []),
+          ...(designsRes?.status === "ok" ? designsRes.items : []),
+          ...(methodsRes?.status === "ok" ? methodsRes.items : []),
+        ];
+        setRemoteResults(merged);
+      })
+      .finally(() => {
+        if (seq === remoteSeqRef.current) setSearchingRemote(false);
+      });
+  }, [commandPaletteOpen, activeProjectId, debouncedQuery]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [];
@@ -75,40 +113,46 @@ export function CommandPalette() {
       id: "global:refresh",
       group: "快捷命令",
       title: "立即刷新全部工作台数据",
-      subtitle: "重新拉取服务状态、收件箱与当前项目资料",
+      subtitle: "重新拉取服务状态、概览与当前页签数据",
       keywords: "refresh reload 刷新 同步",
-      run: () => void refreshAll(),
+      run: () => void refreshAll(true),
     });
 
-    // 4. Current workspace items (top 30)
-    if (workspaceData?.items) {
-      const kindToModule: Record<string, string> = {
-        work: "work",
-        designs: "designs",
-        docs: "docs",
-        methods: "methods",
-      };
-      for (const item of workspaceData.items.slice(0, 60)) {
-        const modId = kindToModule[item.kind];
-        if (!modId) continue;
-        list.push({
-          id: `item:${item.id}`,
-          group: `当前项目 · ${workspaceData.name}`,
-          title: item.title,
-          subtitle: item.text.slice(0, 80),
-          keywords: `${item.title} ${item.text} ${item.context || ""}`.toLowerCase(),
-          run: () => openTab(modId, { selected: item.id }),
-        });
-      }
+    // 4. Server search hits (when querying) or recent overview items
+    const projName = projectOverview?.name || activeProject?.name || "当前项目";
+    const kindToModule: Record<string, string> = {
+      designs: "designs",
+      docs: "docs",
+      methods: "methods",
+    };
+    const projectItems = remoteResults.length > 0 ? remoteResults : projectOverview?.recent_items || [];
+    const seen = new Set<string>();
+    for (const item of projectItems) {
+      const modId = kindToModule[item.kind];
+      if (!modId || seen.has(item.id)) continue;
+      seen.add(item.id);
+      list.push({
+        id: `item:${item.id}`,
+        group: `${projName} · ${item.kind === "designs" ? "设计" : item.kind === "methods" ? "实战流" : "知识"}`,
+        title: item.title,
+        subtitle: item.text.slice(0, 80),
+        keywords: `${item.title} ${item.text} ${item.context || ""}`.toLowerCase(),
+        run: () => openTab(modId, { selected: item.id }),
+      });
     }
     return list;
-  }, [capabilities, workspaceData, openTab, toggleTheme, refreshAll, actionContext]);
+  }, [capabilities, projectOverview, activeProject, remoteResults, openTab, toggleTheme, refreshAll, actionContext]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return items.slice(0, 18);
-    return items.filter((item) => item.keywords.includes(q) || item.title.toLowerCase().includes(q)).slice(0, 24);
-  }, [items, query]);
+    return items
+      .filter((item) => {
+        if (item.id.startsWith("item:") && remoteResults.length > 0) return true;
+        return item.keywords.includes(q) || item.title.toLowerCase().includes(q);
+      })
+      .slice(0, 24);
+  }, [items, query, remoteResults.length]);
 
   if (!commandPaletteOpen) return null;
 
@@ -149,9 +193,12 @@ export function CommandPalette() {
                 execute(filtered[selectedIdx]);
               }
             }}
-            placeholder="搜索模块、项目知识、设计演进、工作项或快捷命令……"
+            placeholder="搜索模块、项目知识、设计演进、实战流程或快捷命令……"
             className="flex-1 bg-transparent text-sm text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none selectable"
           />
+          {searchingRemote && (
+            <span className="text-[11px] text-[var(--text-muted)] shrink-0">检索中…</span>
+          )}
           <kbd className="px-1.5 py-0.5 text-[11px] rounded border border-[var(--border)] text-[var(--text-muted)] font-mono">
             ESC
           </kbd>

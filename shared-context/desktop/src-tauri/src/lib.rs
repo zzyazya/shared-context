@@ -55,9 +55,20 @@ fn parse_nav_args(args: &[String]) -> (Option<String>, Option<String>, Option<St
     (module_id, selected_id, unity_project, test_popup)
 }
 
-fn build_nav_payload(module_id: &str, selected_id: Option<&str>) -> Value {
+fn build_nav_payload(
+    module_id: &str,
+    selected_id: Option<&str>,
+    focus_reply: Option<&str>,
+) -> Value {
+    let mut params = serde_json::Map::new();
     if let Some(sel) = selected_id.filter(|s| !s.trim().is_empty()) {
-        json!({ "moduleId": module_id, "params": { "selected": sel } })
+        params.insert("selected".to_string(), json!(sel));
+    }
+    if let Some(rep) = focus_reply.filter(|s| !s.trim().is_empty()) {
+        params.insert("focusReply".to_string(), json!(rep));
+    }
+    if !params.is_empty() {
+        json!({ "moduleId": module_id, "params": Value::Object(params) })
     } else {
         json!({ "moduleId": module_id })
     }
@@ -105,6 +116,13 @@ async fn host_broker_action(action: String, payload: Option<Value>) -> Result<Va
 #[tauri::command]
 async fn set_close_to_tray(enabled: bool) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || services::set_workbench_pref("close_to_tray", json!(enabled)))
+        .await
+        .map_err(|e| format!("task_join_failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_launch_on_login(enabled: bool) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || services::set_launch_on_login(enabled))
         .await
         .map_err(|e| format!("task_join_failed: {e}"))?
 }
@@ -182,13 +200,14 @@ async fn notifier_open_in_workbench(
     app: AppHandle,
     module_id: String,
     selected_id: Option<String>,
+    focus_reply: Option<String>,
     event_key: Option<String>,
 ) -> Value {
     if let Some(key) = event_key.as_deref().filter(|k| !k.is_empty()) {
         notifier::dismiss(&app, key);
     }
     show_main_window(&app);
-    let payload = build_nav_payload(&module_id, selected_id.as_deref());
+    let payload = build_nav_payload(&module_id, selected_id.as_deref(), focus_reply.as_deref());
     let _ = app.emit_to("main", "workbench-navigate", payload);
     json!({ "status": "ok" })
 }
@@ -442,7 +461,7 @@ fn trigger_cli_test_popup(app: &AppHandle, selected_id: Option<&str>) {
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_i = MenuItem::with_id(app, "open", "打开工作台", true, None::<&str>)?;
-    let inbox_i = MenuItem::with_id(app, "inbox", "查看同步给我", true, None::<&str>)?;
+    let inbox_i = MenuItem::with_id(app, "inbox", "查看同步协作", true, None::<&str>)?;
     let services_i = MenuItem::with_id(app, "services", "服务与状态", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let restart_sc = MenuItem::with_id(app, "restart_sidecar", "重启本机 Sidecar", true, None::<&str>)?;
@@ -522,7 +541,7 @@ pub fn run() {
                 let _ = app.emit_to("main", "unity-project-hint", json!({ "projectPath": project }));
             }
             if let Some(mod_id) = module_id {
-                let payload = build_nav_payload(&mod_id, selected_id.as_deref());
+                let payload = build_nav_payload(&mod_id, selected_id.as_deref(), None);
                 let _ = app.emit_to("main", "workbench-navigate", payload);
             }
         }))
@@ -532,7 +551,7 @@ pub fn run() {
             let (module_id, selected_id, unity_project, test_popup) = parse_nav_args(&cli_args);
             if let Some(mod_id) = module_id {
                 if let Ok(mut guard) = initial_nav_slot().lock() {
-                    *guard = Some(build_nav_payload(&mod_id, selected_id.as_deref()));
+                    *guard = Some(build_nav_payload(&mod_id, selected_id.as_deref(), None));
                 }
             }
             if let Some(project_path) = unity_project {
@@ -546,11 +565,15 @@ pub fn run() {
                 apply_windows_titlebar_theme(&window, true);
                 if start_hidden {
                     let _ = window.hide();
+                } else {
+                    let _ = window.show();
+                    let _ = window.set_focus();
                 }
             }
             setup_tray(app.handle())?;
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(services::sync_launch_on_login_startup).await;
                 services::ensure_autostart_services().await;
                 let _ = handle.emit("sidecar-event", json!({ "event": "service_changed", "data": {} }));
                 updater::spawn_auto_update_loop(handle);
@@ -597,6 +620,7 @@ pub fn run() {
             service_logs,
             host_broker_action,
             set_close_to_tray,
+            set_launch_on_login,
             set_auto_update,
             set_window_theme,
             open_local_path,

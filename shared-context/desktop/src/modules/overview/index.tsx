@@ -2,6 +2,7 @@ import React from "react";
 import {
   Activity,
   AlertCircle,
+  Award,
   BookOpen,
   Cpu,
   FileDiff,
@@ -10,6 +11,7 @@ import {
   LayoutDashboard,
   Lightbulb,
   RefreshCw,
+  Rocket,
   ScrollText,
   Sparkles,
   Users,
@@ -21,33 +23,41 @@ import { useWorkbench } from "@/core/workbench-context";
 function OverviewView() {
   const {
     bootstrap,
-    workspaceData,
-    loadingWorkspace,
-    inboxItems,
+    activeProject,
+    projectOverview,
+    loadingOverview,
+    inboxUnreadCount,
+    inboxTotalCount,
+    recentInboxItems,
     notifications,
     openTab,
     refreshAll,
   } = useWorkbench();
 
-  const items = workspaceData?.items || [];
-  const designCount = items.filter((i) => i.kind === "designs" && !i.feedback?.archived).length;
-  const docCount = items.filter((i) => i.kind === "docs" && !i.feedback?.archived).length;
-  const methodItems = items.filter((i) => i.kind === "methods");
-  const confirmedMethods = methodItems.filter((i) => !i.inferred).length;
-  const pendingInbox = inboxItems.filter((i) => i.recipient_status === "pending");
+  const counts = projectOverview?.counts;
+  const designCount = counts?.designs ?? 0;
+  const docCount = counts?.docs ?? 0;
+  const methodCount = counts?.methods ?? 0;
+  const confirmedMethods = counts?.confirmed_methods ?? 0;
+  const memberCount = counts?.members ?? projectOverview?.members.length ?? 0;
+  const inboxReceivedTotal = counts?.inbox_received_total ?? inboxTotalCount;
+  const inboxSentTotal = counts?.inbox_sent_total ?? 0;
 
   const stats = [
     {
       label: "待处理同步",
-      value: pendingInbox.length,
-      sub: `共 ${inboxItems.length} 条交接`,
+      value: inboxUnreadCount,
+      sub:
+        inboxSentTotal > 0
+          ? `收到 ${inboxReceivedTotal} · 我发出 ${inboxSentTotal}`
+          : `共 ${inboxTotalCount} 条协作`,
       icon: Inbox,
-      tone: pendingInbox.length > 0 ? "text-[var(--accent)]" : "text-[var(--text-muted)]",
+      tone: inboxUnreadCount > 0 ? "text-[var(--accent)]" : "text-[var(--text-muted)]",
       onClick: () => openTab("inbox"),
     },
     {
       label: "实战操作流",
-      value: methodItems.length,
+      value: methodCount,
       sub: `${confirmedMethods} 条已确认 · 供 AI 自动参考`,
       icon: Sparkles,
       tone: "text-emerald-400",
@@ -71,8 +81,8 @@ function OverviewView() {
     },
   ];
 
-  const recentItems = items.slice(0, 6);
-  const inboxDisplayItems = (pendingInbox.length > 0 ? pendingInbox : inboxItems).slice(0, 6);
+  const recentItems = (projectOverview?.recent_items || []).slice(0, 6);
+  const inboxDisplayItems = recentInboxItems.slice(0, 6);
   const inboxStatusLabel: Record<string, { label: string; tone: "warning" | "accent" | "success" | "neutral" }> = {
     pending: { label: "待处理", tone: "warning" },
     acknowledged: { label: "已确认", tone: "accent" },
@@ -87,11 +97,11 @@ function OverviewView() {
           <div>
             <div className="flex items-center gap-3">
               <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text)]">
-                {workspaceData?.name || "团队协作工作台"}
+                {projectOverview?.name || activeProject?.name || "团队协作工作台"}
               </h1>
-              {workspaceData?.governance && (
-                <Badge tone={workspaceData.governance === "public" ? "success" : "neutral"}>
-                  {workspaceData.governance === "public" ? "公共治理项目" : "私有项目"}
+              {(projectOverview?.governance || activeProject?.governance) && (
+                <Badge tone={(projectOverview?.governance || activeProject?.governance) === "public" ? "success" : "neutral"}>
+                  {(projectOverview?.governance || activeProject?.governance) === "public" ? "公共治理项目" : "私有项目"}
                 </Badge>
               )}
             </div>
@@ -100,14 +110,20 @@ function OverviewView() {
               {bootstrap?.identity.job_title ? ` · ${bootstrap.identity.job_title}` : ""}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="primary" onClick={() => openTab("launcher")}>
+              <Rocket className="w-4 h-4" /> 场景快启
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => openTab("insights")}>
+              <Award className="w-4 h-4" /> 共享战报
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => openTab("brief")}>
               <ScrollText className="w-4 h-4" /> 生成模块简报
             </Button>
             <Button size="sm" variant="secondary" onClick={() => openTab("changes")}>
               <GitBranch className="w-4 h-4" /> 改动冲突雷达
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => void refreshAll()}>
+            <Button size="sm" variant="ghost" onClick={() => void refreshAll(true)}>
               <RefreshCw className="w-4 h-4" /> 刷新
             </Button>
           </div>
@@ -159,18 +175,18 @@ function OverviewView() {
               <div className="flex items-center gap-2">
                 <span className="text-[14.5px] font-semibold flex items-center gap-2">
                   <Inbox className="w-4 h-4 text-[var(--accent)]" />
-                  {pendingInbox.length > 0 ? "待处理「同步给我」" : "近期「同步给我」"}
+                  {inboxUnreadCount > 0 ? "待处理「同步协作」" : "近期「同步协作」"}
                 </span>
-                {pendingInbox.length === 0 && inboxItems.length > 0 && (
-                  <Badge tone="success">已全部处理</Badge>
+                {inboxUnreadCount === 0 && inboxTotalCount > 0 && (
+                  <Badge tone="success">收件已清空</Badge>
                 )}
               </div>
               <Button size="xs" variant="ghost" onClick={() => openTab("inbox")}>
-                全部 ({inboxItems.length})
+                全部 ({inboxTotalCount})
               </Button>
             </div>
             {inboxDisplayItems.length === 0 ? (
-              <EmptyState title="暂无同步记录" description="有同事向你投递任务、改动包或提问时会实时出现在这里" />
+              <EmptyState title="暂无同步记录" description="同事向你投递或你发出的任务交接、改动包与回传会实时展示在这里" />
             ) : (
               <div className="divide-y divide-[var(--border)]">
                 {inboxDisplayItems.map((item) => {
@@ -178,6 +194,16 @@ function OverviewView() {
                     label: item.recipient_status,
                     tone: "neutral" as const,
                   };
+                  const isSent = item.direction === "sent";
+                  const replyTotal = item.thread_reply_count ?? item.reply_count ?? 0;
+                  const recipientNames = (item.recipients || [])
+                    .map((r) => r.display_name || r.user_id)
+                    .filter(Boolean);
+                  const personLine = isSent
+                    ? recipientNames.length > 2
+                      ? `发给 ${recipientNames.slice(0, 2).join("、")} 等 ${recipientNames.length} 人`
+                      : `发给 ${recipientNames.join("、") || "同事"}`
+                    : `来自 ${item.sender_display_name || item.sender}`;
                   return (
                     <button
                       key={item.handoff_id}
@@ -187,20 +213,24 @@ function OverviewView() {
                     >
                       <div className="flex items-center justify-between gap-2.5">
                         <div className="flex items-center gap-2 min-w-0">
+                          <Badge tone={isSent ? "accent" : "neutral"}>{isSent ? "我发出" : "收到"}</Badge>
                           <Badge tone={st.tone}>{st.label}</Badge>
                           <span className="text-[14px] font-medium text-[var(--text)] truncate">{item.title}</span>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
+                          {replyTotal > 0 && <Badge tone="success">回传 {replyTotal}</Badge>}
                           {item.has_change_bundle && (
                             <Badge tone="accent">
                               <FileDiff className="w-3 h-3" /> 变更包
                             </Badge>
                           )}
-                          <span className="text-xs text-[var(--text-muted)] font-mono">{item.date.slice(5)}</span>
+                          <span className="text-xs text-[var(--text-muted)] font-mono">
+                            {(item.last_activity_at || item.date).slice(5, 16).replace("T", " ")}
+                          </span>
                         </div>
                       </div>
                       <div className="text-[13px] text-[var(--text-muted)] truncate mt-1">
-                        {item.sender_display_name || item.sender} · {item.next_action || item.text}
+                        {personLine} · {item.latest_reply ? `回复：${item.latest_reply.summary}` : item.next_action || item.text}
                       </div>
                     </button>
                   );
@@ -215,10 +245,10 @@ function OverviewView() {
                 <Users className="w-4 h-4 text-sky-400" /> 项目近期更新
               </span>
               <span className="text-xs text-[var(--text-muted)]">
-                {workspaceData?.members.length || 0} 位成员
+                {memberCount} 位成员
               </span>
             </div>
-            {loadingWorkspace ? (
+            {loadingOverview && recentItems.length === 0 ? (
               <Spinner label="加载项目动态…" />
             ) : recentItems.length === 0 ? (
               <EmptyState title="暂无项目记录" description="请先在「工作区与清理」启用项目目录或在左上角切换项目" />
@@ -279,12 +309,12 @@ function OverviewView() {
           </div>
         </Card>
 
-        {workspaceData?.warnings && workspaceData.warnings.length > 0 && (
+        {projectOverview?.warnings && projectOverview.warnings.length > 0 && (
           <div className="rounded-xl border border-[var(--warning)]/35 bg-[var(--warning-soft)] px-5 py-3.5 text-[13px] text-[var(--warning)] space-y-1">
             <div className="font-semibold flex items-center gap-2">
               <AlertCircle className="w-4 h-4" /> 同步提示
             </div>
-            {workspaceData.warnings.map((w, i) => (
+            {projectOverview.warnings.map((w, i) => (
               <div key={i} className="opacity-95">· {w}</div>
             ))}
           </div>

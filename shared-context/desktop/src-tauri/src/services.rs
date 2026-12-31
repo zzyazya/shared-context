@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[cfg(target_os = "windows")]
@@ -43,6 +44,12 @@ pub fn read_broker_autostart(ctx: &RuntimeContext) -> bool {
 pub fn read_close_to_tray(ctx: &RuntimeContext) -> bool {
     read_json_file(&workbench_prefs_path(ctx))
         .and_then(|v| v.get("close_to_tray")?.as_bool())
+        .unwrap_or(true)
+}
+
+pub fn read_launch_on_login(ctx: &RuntimeContext) -> bool {
+    read_json_file(&workbench_prefs_path(ctx))
+        .and_then(|v| v.get("launch_on_login")?.as_bool())
         .unwrap_or(true)
 }
 
@@ -167,12 +174,22 @@ pub fn run_broker_host_cli(
     ))
 }
 
-async fn probe_http_health(port: u16, token: &str) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
+fn health_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
         .timeout(Duration::from_millis(1200))
+        .pool_max_idle_per_host(4)
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+async fn probe_http_health(port: u16, token: &str) -> Result<Value, String> {
+    let client = health_http_client()?;
     let resp = client
         .get(format!("http://127.0.0.1:{port}/health"))
         .header("Authorization", format!("Bearer {token}"))
@@ -285,6 +302,7 @@ pub async fn get_services_status() -> Value {
     json!({
         "status": "ok",
         "close_to_tray": read_close_to_tray(&ctx),
+        "launch_on_login": read_launch_on_login(&ctx),
         "sidecar": sidecar_json,
         "broker": broker_json,
     })
@@ -510,6 +528,121 @@ pub fn open_local_path(raw: &str) -> Result<Value, String> {
         cmd.spawn().map_err(|e| format!("open_explorer_failed: {e}"))?;
     }
     Ok(json!({ "status": "ok", "path": target.display().to_string() }))
+}
+
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_VALUE: &str = "SharedContextWorkbench";
+
+fn resolve_workbench_exe_for_launch(ctx: &RuntimeContext, allow_dev_target: bool) -> Option<PathBuf> {
+    let stable_exe = ctx
+        .mcp_root
+        .join("workbench")
+        .join("shared-context-workbench.exe");
+    if stable_exe.is_file() {
+        return Some(stable_exe);
+    }
+    if let Some(active_exe) = read_json_file(&ctx.mcp_root.join("shared-context-workbench-active.json"))
+        .and_then(|v| v.get("executable").and_then(|s| s.as_str()).map(PathBuf::from))
+        .filter(|p| p.is_file())
+    {
+        return Some(active_exe);
+    }
+    let current = env::current_exe().ok()?;
+    if !allow_dev_target {
+        let lower = current.to_string_lossy().to_ascii_lowercase();
+        if lower.contains(r"\src-tauri\target\") {
+            return None;
+        }
+    }
+    if current.is_file() {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+pub fn apply_launch_on_login_os(
+    ctx: &RuntimeContext,
+    enabled: bool,
+    allow_dev_target: bool,
+) -> Result<Value, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if enabled {
+            let Some(exe) = resolve_workbench_exe_for_launch(ctx, allow_dev_target) else {
+                return Ok(json!({
+                    "status": "skipped",
+                    "launch_on_login": true,
+                    "reason": "no_installed_workbench_exe",
+                }));
+            };
+            let command_value = format!("\"{}\" --start-hidden", exe.display());
+            let mut cmd = Command::new("reg.exe");
+            apply_no_window(&mut cmd);
+            let out = cmd
+                .args([
+                    "add",
+                    WINDOWS_RUN_KEY,
+                    "/v",
+                    WINDOWS_RUN_VALUE,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &command_value,
+                    "/f",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("reg_add_failed: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() { "reg_add_non_zero".into() } else { err });
+            }
+            return Ok(json!({
+                "status": "ok",
+                "launch_on_login": true,
+                "target": exe.display().to_string(),
+                "command": command_value,
+            }));
+        } else {
+            let mut cmd = Command::new("reg.exe");
+            apply_no_window(&mut cmd);
+            let _ = cmd
+                .args(["delete", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE, "/f"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output();
+            return Ok(json!({
+                "status": "ok",
+                "launch_on_login": false,
+            }));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (ctx, allow_dev_target);
+        Ok(json!({
+            "status": "unsupported",
+            "launch_on_login": enabled,
+        }))
+    }
+}
+
+pub fn set_launch_on_login(enabled: bool) -> Result<Value, String> {
+    let ctx = resolve_runtime();
+    let _ = set_workbench_pref("launch_on_login", json!(enabled))?;
+    apply_launch_on_login_os(&ctx, enabled, true)
+}
+
+pub fn sync_launch_on_login_startup() {
+    let ctx = resolve_runtime();
+    let enabled = read_launch_on_login(&ctx);
+    let _ = apply_launch_on_login_os(&ctx, enabled, false);
 }
 
 pub fn create_desktop_shortcut() -> Result<Value, String> {

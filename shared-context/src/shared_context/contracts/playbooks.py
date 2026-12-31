@@ -20,6 +20,14 @@ PLAYBOOK_ROUTE_SCOPE = "playbooks"
 PLAYBOOK_KINDS = ("workflow", "guardrail", "lens")
 PLAYBOOK_STATUSES = ("draft", "confirmed", "archived")
 PLAYBOOK_VISIBILITIES = ("project", "team", "private")
+PLAYBOOK_LIFECYCLE_STAGES = (
+    "any",
+    "before_edit",
+    "after_edit",
+    "before_commit",
+    "onboarding",
+    "debug",
+)
 
 # HTTP endpoints on Team Broker
 PLAYBOOKS_UPSERT_PATH = "/playbooks/upsert"
@@ -30,6 +38,7 @@ PLAYBOOKS_ACTION_PATH = "/playbooks/action"
 PLAYBOOKS_DELETE_PATH = "/playbooks/delete"
 PLAYBOOKS_ANCHOR_HEALTH_PATH = "/playbooks/anchor-health"
 PLAYBOOKS_STALE_SUMMARY_PATH = "/playbooks/stale-summary"
+WEB_IMPACT_SUMMARY_PATH = "/web/impact-summary"
 
 DESIGNS_LIST_PATH = "/designs/list"
 DESIGNS_SEARCH_PATH = "/designs/search"
@@ -193,6 +202,55 @@ def _clean_str_list(
     return result
 
 
+_LIFECYCLE_AFTER_EDIT_RE = re.compile(
+    r"(?i)(?:code[\s_-]*review|review|自查|审校|审查|提交前|提测前|合入前|上线前|导表验证|验收|打日志|回归检查|before[\s_-]*commit|post[\s_-]*dev|after[\s_-]*edit)"
+)
+_LIFECYCLE_BEFORE_COMMIT_RE = re.compile(
+    r"(?i)(?:提交前|提测前|合入前|上线前|发布前|before[\s_-]*commit|pre[\s_-]*commit|pr[\s_-]*check)"
+)
+_LIFECYCLE_DEBUG_RE = re.compile(
+    r"(?i)(?:排障|排查|报错|崩溃|异常定位|debug|troubleshoot|日志定位|修复流程)"
+)
+_LIFECYCLE_ONBOARDING_RE = re.compile(
+    r"(?i)(?:新人|接手|上手|入门|环境搭建|onboarding|初识|快速了解)"
+)
+_LIFECYCLE_BEFORE_EDIT_RE = re.compile(
+    r"(?i)(?:方案设计|需求评审|改动前|修改前|方案对齐|架构评审|before[\s_-]*edit)"
+)
+
+
+def normalize_lifecycle_stage(value: Any) -> str:
+    raw = str(value or "").strip().casefold()
+    return raw if raw in PLAYBOOK_LIFECYCLE_STAGES else "any"
+
+
+def infer_playbook_lifecycle_stage(
+    *,
+    title: str = "",
+    summary: str = "",
+    triggers: Sequence[str] = (),
+    body: str = "",
+    explicit: Any = "",
+) -> str:
+    cleaned = normalize_lifecycle_stage(explicit)
+    if cleaned != "any":
+        return cleaned
+    probe = " ".join([str(title or ""), str(summary or ""), " ".join(str(x or "") for x in (triggers or ()))])
+    if _LIFECYCLE_BEFORE_COMMIT_RE.search(probe):
+        return "before_commit"
+    if _LIFECYCLE_AFTER_EDIT_RE.search(probe):
+        return "after_edit"
+    if _LIFECYCLE_DEBUG_RE.search(probe):
+        return "debug"
+    if _LIFECYCLE_ONBOARDING_RE.search(probe):
+        return "onboarding"
+    if _LIFECYCLE_BEFORE_EDIT_RE.search(probe):
+        return "before_edit"
+    if body and _LIFECYCLE_AFTER_EDIT_RE.search(str(body)[:400]):
+        return "after_edit"
+    return "any"
+
+
 def normalize_playbook_payload(
     payload: Mapping[str, Any],
     *,
@@ -259,6 +317,7 @@ def normalize_playbook_payload(
     source_session_count = max(1, int(raw.get("source_session_count", 1) or 1))
     revision = max(0, int(raw.get("revision", 0) or 0))
     confirmed_fixes = max(0, int(raw.get("confirmed_fixes", 0) or 0))
+    lifecycle_stage = normalize_lifecycle_stage(raw.get("lifecycle_stage"))
 
     frontmatter: dict[str, Any] = {
         "schema_version": int(raw.get("schema_version") or PLAYBOOK_SCHEMA_VERSION),
@@ -283,6 +342,8 @@ def normalize_playbook_payload(
         "created_at": str(raw.get("created_at") or "").strip(),
         "updated_at": str(raw.get("updated_at") or "").strip(),
     }
+    if lifecycle_stage != "any" or "lifecycle_stage" in raw:
+        frontmatter["lifecycle_stage"] = lifecycle_stage
     if confirmed_fixes > 0:
         frontmatter["confirmed_fixes"] = confirmed_fixes
 

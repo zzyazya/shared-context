@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -20,8 +20,12 @@ import { Badge, Button, Card, EmptyState, Input, Spinner } from "@/components/ui
 import { MarkdownReader } from "@/components/workbench/MarkdownReader";
 import { SplitWorkspace } from "@/components/workbench/SplitWorkspace";
 import { api } from "@/core/api";
+import { sourceCache, tabCache, useDebouncedValue } from "@/core/cache";
 import type { ModuleViewProps, WorkbenchModule } from "@/core/module-types";
+import type { WorkspaceItem } from "@/core/types";
 import { useWorkbench } from "@/core/workbench-context";
+
+const PAGE_SIZE = 30;
 
 const CONTEXT_LABELS: Record<string, string> = {
   technology: "技术架构",
@@ -30,12 +34,32 @@ const CONTEXT_LABELS: Record<string, string> = {
   production_collaboration: "生产协作",
 };
 
+interface DesignsCacheSnapshot {
+  items: WorkspaceItem[];
+  total: number;
+  totalAll: number;
+  hasMore: boolean;
+  contextCounts: Record<string, number>;
+  truncated: boolean;
+}
+
 function DesignsView({ tab }: ModuleViewProps) {
-  const { workspaceData, loadingWorkspace, activeProjectId, refreshWorkspace, notify } = useWorkbench();
+  const { activeProjectId, dataVersion, notify } = useWorkbench();
   const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 280);
   const [contextFilter, setContextFilter] = useState("all");
   const [showArchived, setShowArchived] = useState(false);
   const [selectedId, setSelectedId] = useState(tab.params?.selected || "");
+
+  const [items, setItems] = useState<WorkspaceItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [totalAll, setTotalAll] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [contextCounts, setContextCounts] = useState<Record<string, number>>({});
+  const [truncated, setTruncated] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+
   const [sourceText, setSourceText] = useState("");
   const [outline, setOutline] = useState<
     Array<{ title: string; changes: Array<{ title: string; change: string; reason: string }> }>
@@ -51,40 +75,91 @@ function DesignsView({ tab }: ModuleViewProps) {
   } | null>(null);
   const [loadingChild, setLoadingChild] = useState(false);
   const [acting, setActing] = useState(false);
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
     if (tab.params?.selected) setSelectedId(tab.params.selected);
   }, [tab.params?.selected]);
 
-  const allDesigns = useMemo(
-    () => (workspaceData?.items || []).filter((i) => i.kind === "designs" && (showArchived || !i.feedback?.archived)),
-    [workspaceData?.items, showArchived],
+  const cacheKey = useMemo(
+    () => `designs:${activeProjectId}:${contextFilter}:${showArchived ? "1" : "0"}:${debouncedSearch.trim()}:v${dataVersion}`,
+    [activeProjectId, contextFilter, showArchived, debouncedSearch, dataVersion],
   );
 
-  const contexts = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const item of allDesigns) {
-      const ctx = item.context || "other";
-      map.set(ctx, (map.get(ctx) || 0) + 1);
-    }
-    return Array.from(map.entries());
-  }, [allDesigns]);
+  const loadPage = useCallback(
+    async (offset: number, append: boolean, bypassCache = false) => {
+      if (!activeProjectId) return;
+      if (!append && !bypassCache) {
+        const cached = tabCache.get<DesignsCacheSnapshot>(cacheKey);
+        if (cached) {
+          setItems(cached.items);
+          setTotal(cached.total);
+          setTotalAll(cached.totalAll);
+          setHasMore(cached.hasMore);
+          setContextCounts(cached.contextCounts);
+          setTruncated(cached.truncated);
+          return;
+        }
+      }
+      const seq = ++reqSeqRef.current;
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+      try {
+        const res = await api.teamDesigns({
+          project: activeProjectId,
+          q: debouncedSearch.trim(),
+          context: contextFilter === "all" ? "" : contextFilter,
+          includeArchived: showArchived,
+          offset,
+          limit: PAGE_SIZE,
+        });
+        if (seq !== reqSeqRef.current) return;
+        if (res.status === "ok") {
+          const nextItems = append ? [...items, ...(res.items || [])] : res.items || [];
+          const deduped: WorkspaceItem[] = [];
+          const seen = new Set<string>();
+          for (const it of nextItems) {
+            if (!seen.has(it.id)) {
+              seen.add(it.id);
+              deduped.push(it);
+            }
+          }
+          const nextTotal = res.total || deduped.length;
+          const nextTotalAll = res.total_all || nextTotal;
+          const nextHasMore = Boolean(res.has_more);
+          const nextCounts = res.context_counts || {};
+          const nextTrunc = Boolean(res.truncated);
+          setItems(deduped);
+          setTotal(nextTotal);
+          setTotalAll(nextTotalAll);
+          setHasMore(nextHasMore);
+          setContextCounts(nextCounts);
+          setTruncated(nextTrunc);
+          tabCache.set(cacheKey, {
+            items: deduped,
+            total: nextTotal,
+            totalAll: nextTotalAll,
+            hasMore: nextHasMore,
+            contextCounts: nextCounts,
+            truncated: nextTrunc,
+          } satisfies DesignsCacheSnapshot);
+        }
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [activeProjectId, cacheKey, contextFilter, debouncedSearch, items, showArchived],
+  );
 
-  const items = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return allDesigns
-      .filter((i) => {
-        if (contextFilter !== "all" && (i.context || "other") !== contextFilter) return false;
-        if (!q) return true;
-        return (
-          i.title.toLowerCase().includes(q) ||
-          i.text.toLowerCase().includes(q) ||
-          (i.context || "").toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => Number(Boolean(b.feedback?.pinned)) - Number(Boolean(a.feedback?.pinned)));
-  }, [allDesigns, contextFilter, search]);
+  useEffect(() => {
+    void loadPage(0, false, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheKey]);
 
+  const contexts = useMemo(() => Object.entries(contextCounts), [contextCounts]);
   const selected = items.find((i) => i.id === selectedId) || items[0] || null;
 
   useEffect(() => {
@@ -93,16 +168,33 @@ function DesignsView({ tab }: ModuleViewProps) {
     setChildContent(null);
     setCollapsedGroups({});
     if (!selected || !activeProjectId) return;
+    const srcKey = `src:${activeProjectId}:${selected.id}`;
+    const cached = sourceCache.get(srcKey);
+    if (cached) {
+      const nextOutline = cached.outline || [];
+      setSourceText(cached.content || "");
+      setOutline(nextOutline);
+      setDetailTab(nextOutline.length > 0 ? "outline" : "source");
+      if (nextOutline.length > 2) {
+        const initCollapsed: Record<number, boolean> = {};
+        nextOutline.forEach((_g, idx) => {
+          if (idx >= 2) initCollapsed[idx] = true;
+        });
+        setCollapsedGroups(initCollapsed);
+      }
+      return;
+    }
     setLoadingSource(true);
     void api
       .teamSource(activeProjectId, selected.id)
       .then((res) => {
         if (res.status === "ok") {
           const nextOutline = res.outline || [];
-          setSourceText(res.content || "");
+          const nextContent = res.content || "";
+          setSourceText(nextContent);
           setOutline(nextOutline);
+          sourceCache.set(srcKey, { content: nextContent, outline: nextOutline });
           setDetailTab(nextOutline.length > 0 ? "outline" : "source");
-          // Collapse groups beyond the first 2 by default so user never faces a giant wall of text
           if (nextOutline.length > 2) {
             const initCollapsed: Record<number, boolean> = {};
             nextOutline.forEach((_g, idx) => {
@@ -117,10 +209,17 @@ function DesignsView({ tab }: ModuleViewProps) {
 
   const openChildDoc = async (docId: string, title: string, docPath?: string) => {
     if (!activeProjectId) return;
+    const srcKey = `src:${activeProjectId}:${docId}`;
+    const cached = sourceCache.get(srcKey);
+    if (cached) {
+      setChildContent({ id: docId, title, path: docPath, content: cached.content });
+      return;
+    }
     setLoadingChild(true);
     try {
       const res = await api.teamSource(activeProjectId, docId);
       if (res.status === "ok" && res.content) {
+        sourceCache.set(srcKey, { content: res.content });
         setChildContent({ id: docId, title, path: docPath, content: res.content });
       } else {
         notify(res.error || "暂无法读取子文档原文", "warning");
@@ -134,14 +233,32 @@ function DesignsView({ tab }: ModuleViewProps) {
     if (!selected || !activeProjectId) return;
     setActing(true);
     try {
-      await api.teamFeedback({
+      const res = (await api.teamFeedback({
         project_id: activeProjectId,
         item_id: selected.id,
         resource_id: selected.resource_id,
         vote: v,
-      });
+      })) as { signal?: WorkspaceItem["feedback"]; feedback?: WorkspaceItem["feedback"] };
       notify("已提交质量反馈", "success");
-      await refreshWorkspace();
+      const updatedSignal = res.signal || res.feedback;
+      setItems((prev) => {
+        const next = prev.map((it) => {
+          if (it.id !== selected.id) return it;
+          const cur = it.feedback || { helpful: 0, outdated: 0, inaccurate: 0, archived: false, pinned: false, viewer_vote: "" };
+          if (updatedSignal) return { ...it, feedback: { ...cur, ...updatedSignal } };
+          return {
+            ...it,
+            feedback: {
+              ...cur,
+              helpful: v === "helpful" ? cur.helpful + (cur.viewer_vote === "helpful" ? 0 : 1) : cur.helpful,
+              outdated: v === "outdated" ? cur.outdated + (cur.viewer_vote === "outdated" ? 0 : 1) : cur.outdated,
+              viewer_vote: v,
+            },
+          };
+        });
+        tabCache.set(cacheKey, { items: next, total, totalAll, hasMore, contextCounts, truncated } satisfies DesignsCacheSnapshot);
+        return next;
+      });
     } finally {
       setActing(false);
     }
@@ -158,10 +275,38 @@ function DesignsView({ tab }: ModuleViewProps) {
         action,
       });
       notify("已更新设计状态", "success");
-      await refreshWorkspace();
+      tabCache.deletePrefix(`designs:${activeProjectId}:`);
+      setItems((prev) => {
+        let next = prev.map((it) => {
+          if (it.id !== selected.id) return it;
+          const cur = it.feedback || { helpful: 0, outdated: 0, inaccurate: 0, archived: false, pinned: false, viewer_vote: "" };
+          return {
+            ...it,
+            feedback: {
+              ...cur,
+              archived: action === "archive" ? true : action === "unarchive" ? false : cur.archived,
+              pinned: action === "pin" ? true : action === "unpin" ? false : cur.pinned,
+            },
+          };
+        });
+        if (action === "archive" && !showArchived) {
+          next = next.filter((it) => it.id !== selected.id);
+          setTotal((t) => Math.max(0, t - 1));
+          setTotalAll((t) => Math.max(0, t - 1));
+        } else if (action === "pin" || action === "unpin") {
+          next = [...next].sort((a, b) => Number(Boolean(b.feedback?.pinned)) - Number(Boolean(a.feedback?.pinned)));
+        }
+        return next;
+      });
     } finally {
       setActing(false);
     }
+  };
+
+  const handleManualRefresh = () => {
+    tabCache.deletePrefix(`designs:${activeProjectId}:`);
+    sourceCache.deletePrefix(`src:${activeProjectId}:`);
+    void loadPage(0, false, true);
   };
 
   const allExpanded = outline.length > 0 && outline.every((_g, i) => !collapsedGroups[i]);
@@ -191,8 +336,8 @@ function DesignsView({ tab }: ModuleViewProps) {
               className="pl-9 h-8.5"
             />
           </div>
-          <Button size="xs" variant="ghost" onClick={() => void refreshWorkspace()} title="刷新">
-            <RefreshCw className="w-4 h-4" />
+          <Button size="xs" variant="ghost" onClick={handleManualRefresh} title="刷新">
+            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
           </Button>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -206,7 +351,7 @@ function DesignsView({ tab }: ModuleViewProps) {
                   : "text-[var(--text-muted)] hover:text-[var(--text)]"
               }`}
             >
-              全部 ({allDesigns.length})
+              全部 ({totalAll})
             </button>
             {contexts.map(([ctx, count]) => (
               <button
@@ -231,40 +376,60 @@ function DesignsView({ tab }: ModuleViewProps) {
       </div>
 
       <div className="flex-1 overflow-y-auto divide-y divide-[var(--border)]">
-        {loadingWorkspace && items.length === 0 ? (
-          <Spinner label="加载设计演进…" />
+        {loading && items.length === 0 ? (
+          <Spinner label="按页加载设计演进…" />
         ) : items.length === 0 ? (
           <EmptyState icon={<Lightbulb className="w-8 h-8" />} title="暂无设计演进记录" />
         ) : (
-          items.map((item) => {
-            const active = selected?.id === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSelectedId(item.id)}
-                className={`relative w-full text-left px-4 py-3.5 cursor-pointer transition-colors ${
-                  active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
-                }`}
-              >
-                {active && (
-                  <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[var(--accent)]" />
-                )}
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[14px] font-medium text-[var(--text)] truncate">{item.title}</span>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {item.feedback?.pinned && <Badge tone="accent">置顶</Badge>}
-                    {item.feedback?.archived && <Badge tone="neutral">已归档</Badge>}
+          <>
+            {items.map((item) => {
+              const active = selected?.id === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSelectedId(item.id)}
+                  className={`relative w-full text-left px-4 py-3.5 cursor-pointer transition-colors ${
+                    active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[var(--accent)]" />
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[14px] font-medium text-[var(--text)] truncate">{item.title}</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {item.feedback?.pinned && <Badge tone="accent">置顶</Badge>}
+                      {item.feedback?.archived && <Badge tone="neutral">已归档</Badge>}
+                    </div>
                   </div>
-                </div>
-                <div className="text-xs text-[var(--text-muted)] mt-1 flex items-center justify-between gap-2">
-                  <span className="truncate">{CONTEXT_LABELS[item.context || ""] || item.context || "设计方案"}</span>
-                  <span className="font-mono shrink-0">{item.date.slice(5)}</span>
-                </div>
-                <p className="text-[12.5px] text-[var(--text-muted)] line-clamp-1 mt-1.5">{item.text}</p>
-              </button>
-            );
-          })
+                  <div className="text-xs text-[var(--text-muted)] mt-1 flex items-center justify-between gap-2">
+                    <span className="truncate">{CONTEXT_LABELS[item.context || ""] || item.context || "设计方案"}</span>
+                    <span className="font-mono shrink-0">{item.date.slice(5)}</span>
+                  </div>
+                  <p className="text-[12.5px] text-[var(--text-muted)] line-clamp-1 mt-1.5">{item.text}</p>
+                </button>
+              );
+            })}
+            {(hasMore || truncated) && (
+              <div className="p-3 flex flex-col items-center gap-1.5 bg-[var(--surface-subtle)]/30">
+                {hasMore ? (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    loading={loadingMore}
+                    onClick={() => void loadPage(items.length, true, true)}
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" /> 加载更多（已显示 {items.length} / {total}）
+                  </Button>
+                ) : (
+                  <span className="text-[11.5px] text-[var(--text-muted)]">
+                    已显示前 {items.length} 条，输入关键词可直连服务端检索
+                  </span>
+                )}
+              </div>
+            )}
+          </>
         )}
       </div>
     </>

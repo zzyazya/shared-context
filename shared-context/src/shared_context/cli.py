@@ -229,6 +229,14 @@ def run_dev_check_central_schema(args: argparse.Namespace) -> dict[str, Any]:
         "credentials",
         "business_workspace_files",
     ]
+    if not paths.team_root.exists():
+        return {
+            "status": "ok",
+            "checked_central": True,
+            "central_data_preserved": True,
+            "planes": {},
+            "preserved": preserved,
+        }
     planes = CentralGovernanceControlPlane(paths).plane_manager.status()
     return {
         "status": "ok",

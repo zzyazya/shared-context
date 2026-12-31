@@ -25,7 +25,11 @@ from ...contracts.llm_transport import (
     maybe_attach_prompt_cache_key,
     request_structured_json,
 )
-from ...contracts.playbooks import PLAYBOOK_KINDS, SessionWorkflowTrace
+from ...contracts.playbooks import (
+    PLAYBOOK_KINDS,
+    PLAYBOOK_LIFECYCLE_STAGES,
+    SessionWorkflowTrace,
+)
 from ...contracts.structured_outputs import (
     StructuredOutputError,
     array_schema,
@@ -180,6 +184,7 @@ def playbook_batch_distill_schema() -> dict[str, Any]:
                 }
             ),
             "kind": string_schema(enum=list(PLAYBOOK_KINDS)),
+            "lifecycle_stage": string_schema(enum=list(PLAYBOOK_LIFECYCLE_STAGES)),
             "title": string_schema(),
             "summary": string_schema(),
             "triggers": string_array_schema(),
@@ -240,6 +245,7 @@ def playbook_distill_schema() -> dict[str, Any]:
                 }
             ),
             "kind": string_schema(enum=list(PLAYBOOK_KINDS)),
+            "lifecycle_stage": string_schema(enum=list(PLAYBOOK_LIFECYCLE_STAGES)),
             "title": string_schema(),
             "summary": string_schema(),
             "triggers": string_array_schema(),

@@ -72,6 +72,7 @@ from .surface import (
     resolve_mcp_surface,
     select_mcp_surface_catalog,
 )
+from .prompts import register_mcp_prompts
 from .tools_v2 import MCP_SERVER_INSTRUCTIONS_V2, V2_TOOL_NAMES, build_v2_tools
 from .legacy_catalog import (
     MCP_SERVER_INSTRUCTIONS,
@@ -1029,6 +1030,13 @@ def sidecar() -> LocalSidecar:
         return runtime
 
 
+def reset_cached_sidecar() -> None:
+    """Clear the cached in-process LocalSidecar after local identity reset/switch."""
+
+    with _SIDECAR_COMPOSITION_ROOT_LOCK:
+        _sidecar_for_runtime_roots.cache_clear()
+
+
 @lru_cache(maxsize=1)
 def _v2_catalog() -> tuple[
     dict[str, Callable[..., dict[str, Any]]],
@@ -1036,7 +1044,10 @@ def _v2_catalog() -> tuple[
     dict[str, dict[str, Any]],
     dict[str, dict[str, bool]],
 ]:
-    return build_v2_tools(lambda: sidecar())
+    return build_v2_tools(
+        lambda: sidecar(),
+        reset_runtime_callback=reset_cached_sidecar,
+    )
 
 
 def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
@@ -1537,6 +1548,7 @@ def build_mcp_server(surface: str | None = None) -> Any:
         ),
         tools=tools,
     )
+    register_mcp_prompts(server)
     return server
 
 

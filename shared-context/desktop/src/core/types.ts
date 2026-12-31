@@ -181,6 +181,7 @@ export interface BrokerServiceState {
 export interface ServicesStatusSnapshot {
   status: string;
   close_to_tray: boolean;
+  launch_on_login?: boolean;
   sidecar: SidecarServiceState;
   broker: BrokerServiceState;
 }
@@ -260,6 +261,7 @@ export interface WorkspaceMember {
   title: string;
   role: string;
   avatar: number;
+  item_count?: number;
 }
 
 export interface TeamWorkspaceData {
@@ -273,14 +275,175 @@ export interface TeamWorkspaceData {
   items: WorkspaceItem[];
 }
 
+export interface ProjectOverviewCounts {
+  docs: number;
+  designs: number;
+  methods: number;
+  confirmed_methods: number;
+  members: number;
+  inbox_pending: number;
+  inbox_total: number;
+  inbox_received_total?: number;
+  inbox_sent_total?: number;
+  conflict_overlaps: number;
+}
+
+export interface ProjectOverviewData {
+  id: string;
+  project_id: string;
+  name: string;
+  governance: string;
+  workspace_ids: string[];
+  warnings: string[];
+  members: WorkspaceMember[];
+  counts: ProjectOverviewCounts;
+  recent_items: WorkspaceItem[];
+  recent_inbox: InboxItem[];
+}
+
+export interface PagedDocsResponse {
+  status: string;
+  project_id: string;
+  items: WorkspaceItem[];
+  total: number;
+  total_all: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  type_counts: Record<string, number>;
+  truncated?: boolean;
+  warnings?: string[];
+  error?: string;
+}
+
+export interface PagedDesignsResponse {
+  status: string;
+  project_id: string;
+  items: WorkspaceItem[];
+  total: number;
+  total_all: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  context_counts: Record<string, number>;
+  truncated?: boolean;
+  warnings?: string[];
+  error?: string;
+}
+
+export interface PagedMethodsResponse {
+  status: string;
+  project_id: string;
+  items: WorkspaceItem[];
+  total: number;
+  total_all: number;
+  confirmed_count: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  kind_counts: Record<string, number>;
+  warnings?: string[];
+  error?: string;
+}
+
+export interface PagedMembersResponse {
+  status: string;
+  project_id: string;
+  members: WorkspaceMember[];
+  selected_user: string;
+  items: WorkspaceItem[];
+  total: number;
+  kind_counts: Record<string, number>;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  error?: string;
+}
+
+export interface InboxRecipientInfo {
+  user_id: string;
+  display_name?: string;
+  status: "pending" | "acknowledged" | "resolved" | string;
+  note?: string;
+  updated_at?: string;
+}
+
+export interface InboxRecipientSummary {
+  total: number;
+  pending: number;
+  acknowledged: number;
+  resolved: number;
+}
+
+export interface InboxLatestReply {
+  reply_id: string;
+  handoff_id: string;
+  thread_id?: string;
+  author_user_id: string;
+  author_display_name?: string;
+  summary: string;
+  status_hint?: string;
+  execution_agent?: string;
+  created_at: string;
+}
+
+export interface ThreadHandoffNode {
+  handoff_id: string;
+  thread_id: string;
+  title: string;
+  next_action?: string;
+  sender_user_id: string;
+  sender_display_name?: string;
+  direction: "received" | "sent" | "both" | string;
+  is_sender: boolean;
+  is_recipient: boolean;
+  collaboration_mode: string;
+  has_change_bundle?: boolean;
+  recipient_status: string;
+  recipients: InboxRecipientInfo[];
+  recipient_summary: InboxRecipientSummary;
+  created_at: string;
+  is_current: boolean;
+}
+
+export interface PagedInboxResponse {
+  status: string;
+  viewer?: string;
+  direction?: "all" | "received" | "sent" | string;
+  items: InboxItem[];
+  by_project?: Record<string, InboxItem[]>;
+  total: number;
+  total_all: number;
+  pending_count: number;
+  acknowledged_count: number;
+  resolved_count: number;
+  replied_count?: number;
+  received_pending_count?: number;
+  direction_counts?: {
+    all: number;
+    received: number;
+    sent: number;
+  };
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  error?: string;
+}
+
 export interface InboxItem {
   id: string;
   handoff_id: string;
   revision: number;
   sender: string;
   sender_display_name?: string;
+  direction?: "received" | "sent" | "both" | string;
+  is_sender?: boolean;
+  is_recipient?: boolean;
+  recipients?: InboxRecipientInfo[];
+  recipient_summary?: InboxRecipientSummary;
   date: string;
   created_at: string;
+  last_activity_at?: string;
   title: string;
   intent_type: string;
   collaboration_mode: string;
@@ -293,6 +456,10 @@ export interface InboxItem {
   recipient_status: "pending" | "acknowledged" | "resolved" | string;
   recipient_note: string;
   recipient_updated_at?: string;
+  reply_count?: number;
+  thread_reply_count?: number;
+  thread_handoff_count?: number;
+  latest_reply?: InboxLatestReply | null;
   has_change_bundle?: boolean;
   change_bundle?: ChangeBundleSummary;
 }
@@ -324,6 +491,11 @@ export interface HandoffDetail {
   workspace_id: string;
   sender_user_id: string;
   sender_display_name?: string;
+  is_sender?: boolean;
+  is_recipient?: boolean;
+  direction?: "received" | "sent" | "both" | string;
+  recipients?: InboxRecipientInfo[];
+  recipient_summary?: InboxRecipientSummary;
   recipient_status: string;
   recipient_note: string;
   created_at: string;
@@ -342,8 +514,11 @@ export interface HandoffDetail {
     url: string;
   }>;
   change_bundle?: ChangeBundleSummary | null;
+  thread_handoffs?: ThreadHandoffNode[];
   thread_replies: Array<{
     reply_id?: string;
+    handoff_id?: string;
+    thread_id?: string;
     author_user_id?: string;
     author_display_name?: string;
     summary?: string;
@@ -528,4 +703,68 @@ export interface UpdateCheckResult {
     };
   };
   storage?: LocalStorageStats;
+}
+
+export interface ValueLedgerEvent {
+  ts: string;
+  category: string;
+  title: string;
+  author?: string;
+  why?: string;
+  workspace?: string;
+  goal?: string;
+}
+
+export interface ImpactResourceItem {
+  resource_id: string;
+  title: string;
+  resource_kind: string;
+  teammates_count: number;
+  reuse_count: number;
+  last_used_at: string;
+}
+
+export interface ValueDailyPoint {
+  date: string;
+  label: string;
+  context_recalls: number;
+  conflicts_checked: number;
+  conflicts_detected: number;
+  quick_launches: number;
+}
+
+export interface ValueCategorySlice {
+  category: string;
+  count: number;
+}
+
+export interface ValueSummaryResponse {
+  status: string;
+  window_days: number;
+  local: {
+    window_days: number;
+    totals: Record<string, number>;
+    totals_30d?: Record<string, number>;
+    daily_series?: ValueDailyPoint[];
+    category_breakdown?: ValueCategorySlice[];
+    recent_events: ValueLedgerEvent[];
+    updated_at?: string;
+  };
+  team_impact: {
+    window_days: number;
+    unique_teammates_helped: number;
+    total_reuses: number;
+    top_resources: ImpactResourceItem[];
+    reachable: boolean;
+  };
+}
+
+export interface QuickLaunchResponse {
+  status: string;
+  agent?: string;
+  label?: string;
+  prompt_text?: string;
+  clipboard_copied?: boolean;
+  reason?: string;
+  error?: string;
 }

@@ -40,7 +40,7 @@ from ..contracts.utils import now_iso, sha256_bytes, sha256_text
 
 
 VAULT_INDEX_VERSION = "md_vault_index.v1"
-SYNC_THROTTLE_SECONDS = 1.0
+SYNC_THROTTLE_SECONDS = 3.0
 
 
 class VaultConflictError(RuntimeError):
@@ -372,10 +372,7 @@ class MarkdownVault:
     def _sync_index_locked(self) -> dict[str, int]:
         disk_files = self._iter_disk_markdown_files()
         disk_by_rel = {rel: (path, mtime_ns, size) for rel, path, mtime_ns, size in disk_files}
-        added = 0
-        updated = 0
-        removed = 0
-        with runtime_sqlite_transaction(self.index_path, foreign_keys=True) as db:
+        with closing(open_runtime_sqlite(self.index_path)) as db:
             indexed: dict[str, tuple[str, int, int]] = {
                 str(row["rel_path"]): (
                     str(row["doc_id"]),
@@ -386,22 +383,40 @@ class MarkdownVault:
                     "SELECT doc_id, rel_path, mtime_ns, size_bytes FROM docs"
                 ).fetchall()
             }
-            # Remove rows whose .md file was deleted from disk
-            for rel_path, (doc_id, _, _) in indexed.items():
-                if rel_path not in disk_by_rel:
-                    db.execute("DELETE FROM docs WHERE doc_id=?", (doc_id,))
-                    removed += 1
-            # Upsert added or modified .md files
-            for rel_path, (path, mtime_ns, size) in disk_by_rel.items():
-                existing = indexed.get(rel_path)
-                if existing is not None and existing[1] == mtime_ns and existing[2] == size:
-                    continue
-                try:
-                    doc = self._parse_disk_file(rel_path, path, mtime_ns, size)
-                except OSError:
-                    continue
+        to_remove = [
+            doc_id
+            for rel_path, (doc_id, _, _) in indexed.items()
+            if rel_path not in disk_by_rel
+        ]
+        to_upsert: list[tuple[str, Path, int, int, bool]] = []
+        for rel_path, (path, mtime_ns, size) in disk_by_rel.items():
+            existing = indexed.get(rel_path)
+            if existing is not None and existing[1] == mtime_ns and existing[2] == size:
+                continue
+            to_upsert.append((rel_path, path, mtime_ns, size, existing is None))
+
+        if not to_remove and not to_upsert:
+            self._last_sync_monotonic = time.monotonic()
+            return {"added": 0, "updated": 0, "removed": 0}
+
+        parsed_docs: list[tuple[VaultDocument, bool]] = []
+        for rel_path, path, mtime_ns, size, is_new in to_upsert:
+            try:
+                doc = self._parse_disk_file(rel_path, path, mtime_ns, size)
+            except OSError:
+                continue
+            parsed_docs.append((doc, is_new))
+
+        added = 0
+        updated = 0
+        removed = 0
+        with runtime_sqlite_transaction(self.index_path, foreign_keys=True) as db:
+            for doc_id in to_remove:
+                db.execute("DELETE FROM docs WHERE doc_id=?", (doc_id,))
+                removed += 1
+            for doc, is_new in parsed_docs:
                 self._upsert_doc_in_tx(db, doc)
-                if existing is None:
+                if is_new:
                     added += 1
                 else:
                     updated += 1
@@ -558,6 +573,12 @@ class MarkdownVault:
         *,
         filter_fn: Callable[[dict[str, Any]], bool] | None = None,
         include_body: bool = False,
+        project_id: str = "",
+        include_team_visibility: bool = False,
+        owner_user_id: str = "",
+        kind: str = "",
+        status: str = "",
+        exclude_archived: bool = False,
     ) -> list[dict[str, Any]]:
         self.sync_index()
         cols = (
@@ -565,9 +586,35 @@ class MarkdownVault:
             if include_body
             else "doc_id, rel_path, content_sha256, revision, updated_at, meta_json"
         )
+        clauses: list[str] = []
+        params: list[Any] = []
+        clean_proj = str(project_id or "").strip()
+        if clean_proj:
+            if include_team_visibility:
+                clauses.append("(project_id=? OR visibility='team')")
+                params.append(clean_proj)
+            else:
+                clauses.append("project_id=?")
+                params.append(clean_proj)
+        clean_owner = str(owner_user_id or "").strip()
+        if clean_owner:
+            clauses.append("owner_user_id=?")
+            params.append(clean_owner)
+        clean_kind = str(kind or "").strip().casefold()
+        if clean_kind:
+            clauses.append("LOWER(kind)=?")
+            params.append(clean_kind)
+        clean_status = str(status or "").strip().casefold()
+        if clean_status:
+            clauses.append("LOWER(status)=?")
+            params.append(clean_status)
+        elif exclude_archived:
+            clauses.append("LOWER(status)<>'archived'")
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with closing(open_runtime_sqlite(self.index_path)) as db:
             rows = db.execute(
-                f"SELECT {cols} FROM docs ORDER BY updated_at DESC, doc_id ASC"
+                f"SELECT {cols} FROM docs{where_sql} ORDER BY updated_at DESC, doc_id ASC",
+                tuple(params),
             ).fetchall()
         items: list[dict[str, Any]] = []
         for row in rows:

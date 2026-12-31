@@ -24,6 +24,7 @@ from ..contracts.work_intent import (
     COLLABORATION_INBOUND_PREFIX,
     COLLABORATION_REPLY_PREFIX,
     FORBIDDEN_COLLABORATION_CLI_FLAGS,
+    QUICK_LAUNCH_PROMPT_PREFIX,
     normalize_cli_permission_mode,
 )
 from ..contracts.conflict_review import INTERNAL_CONFLICT_REVIEW_MARKER
@@ -44,6 +45,7 @@ def validate_collaboration_prompt_attribution(prompt_text: str) -> None:
         stripped.startswith(COLLABORATION_INBOUND_PREFIX)
         or stripped.startswith(COLLABORATION_REPLY_PREFIX)
         or stripped.startswith(INTERNAL_CONFLICT_REVIEW_MARKER)
+        or stripped.startswith(QUICK_LAUNCH_PROMPT_PREFIX)
     ):
         raise ValueError("collaboration_prompt_missing_attribution_prefix")
 

@@ -314,6 +314,8 @@ class LocalSidecar:
         self.state = LocalState(home, team_home)
         self.paths = self.state.paths
         self.audit = AuditLog(self.paths)
+        from .value_ledger import LocalValueLedger
+        self.value_ledger = LocalValueLedger(self.paths)
         self.runtime_config = load_runtime_config(self.paths)
         central_url = broker_url(self.runtime_config)
         central_token = broker_token(self.runtime_config)
@@ -1461,13 +1463,29 @@ class LocalSidecar:
             reason = str(exc)
             immutable_binding = reason.startswith("local_identity_")
             invalid_profile = reason.startswith("identity_profile_")
+            existing_uid = ""
+            if immutable_binding:
+                existing_id = self.state.get_identity()
+                existing_uid = str(existing_id.user_id) if existing_id is not None else ""
             return {
                 "status": "conflict" if immutable_binding else "invalid_request",
                 "reason": reason,
                 "user_id": user_id,
+                **({"current_user_id": existing_uid} if existing_uid else {}),
                 "expected_format": "" if immutable_binding or invalid_profile else USER_ID_FORMAT,
+                **(
+                    {
+                        "ai_message": (
+                            f"本机已绑定工号 {existing_uid or '现有账号'}，不能直接覆盖。"
+                            f"如需切换为 {user_id}，请调用 shared_context_help(action='switch_account', new_user_id='{user_id}') "
+                            "获取预览并经用户确认后安全切换（会完整保留 API Key 与本地策略）。"
+                        ),
+                    }
+                    if immutable_binding
+                    else {}
+                ),
                 "allowed_next_actions": (
-                    ["use_separate_local_state"]
+                    ["use_separate_local_state", "shared_context_help:switch_account"]
                     if immutable_binding
                     else ["setup_identity_tool"] if invalid_profile else ["ask_user_id"]
                 ),
@@ -1489,9 +1507,9 @@ class LocalSidecar:
                 "user_id": candidate.user_id,
                 "ai_message": (
                     "本机设备凭据已在中央服被撤销或重置。"
-                    "请先执行「清理本地缓存」（会重置本机身份和设备 ID），再重新登记工号。"
+                    "请调用 shared_context_help(action='reset_local_state') 获取清理预览并经用户确认后重置本机身份与设备凭证（保留 API Key 与本地策略），再重新登记工号。"
                 ),
-                "allowed_next_actions": ["cleanup_local_state"],
+                "allowed_next_actions": ["cleanup_local_state", "shared_context_help:reset_local_state"],
             }
         identity = self.state.register_identity(
             user_id,
@@ -1602,8 +1620,14 @@ class LocalSidecar:
                 return {
                     "status": "conflict",
                     "reason": "local_identity_owner_is_immutable",
+                    "current_user_id": identity.user_id,
                     "workspace": probe,
-                    "allowed_next_actions": ["use_separate_local_state"],
+                    "ai_message": (
+                        f"本机已绑定工号 {identity.user_id}，不能直接覆盖。"
+                        f"如需切换为 {user_id}，请调用 shared_context_help(action='switch_account', new_user_id='{user_id}') "
+                        "预览并经用户确认后安全切换（保留 API Key 与本地策略）。"
+                    ),
+                    "allowed_next_actions": ["use_separate_local_state", "shared_context_help:switch_account"],
                 }
             if team_id and team_id != identity.team_id:
                 return {

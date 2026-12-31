@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
   Bug,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Download,
   Edit3,
@@ -26,10 +27,15 @@ import {
 import { Badge, Button, Card, EmptyState, Input, Spinner, Textarea } from "@/components/ui/primitives";
 import { ConfirmDangerDialog } from "@/components/workbench/ConfirmDangerDialog";
 import { MarkdownReader } from "@/components/workbench/MarkdownReader";
+import { pickPreferredQuickAgent } from "@/components/workbench/QuickLaunchPanel";
 import { SplitWorkspace } from "@/components/workbench/SplitWorkspace";
 import { api } from "@/core/api";
+import { sourceCache, tabCache, useDebouncedValue } from "@/core/cache";
 import type { ModuleViewProps, WorkbenchModule } from "@/core/module-types";
+import type { WorkspaceItem } from "@/core/types";
 import { useWorkbench } from "@/core/workbench-context";
+
+const PAGE_SIZE = 30;
 
 const KIND_LABELS: Record<string, string> = {
   workflow: "实战操作流",
@@ -43,17 +49,40 @@ const VISIBILITY_LABELS: Record<string, { label: string; icon: React.ComponentTy
   private: { label: "仅自己可见", icon: Lock },
 };
 
+interface MethodsCacheSnapshot {
+  items: WorkspaceItem[];
+  total: number;
+  totalAll: number;
+  hasMore: boolean;
+  kindCounts: Record<string, number>;
+}
+
 function MethodsView({ tab }: ModuleViewProps) {
-  const { bootstrap, workspaceData, loadingWorkspace, activeProjectId, refreshWorkspace, notify } = useWorkbench();
+  const { bootstrap, activeProjectId, dataVersion, refreshOverview, notify } = useWorkbench();
   const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 280);
   const [kindFilter, setKindFilter] = useState("all");
   const [mineOnly, setMineOnly] = useState(false);
   const [selectedId, setSelectedId] = useState(tab.params?.selected || "");
+
+  const [items, setItems] = useState<WorkspaceItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [totalAll, setTotalAll] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [kindCountsMap, setKindCountsMap] = useState<Record<string, number>>({});
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const [selectedBody, setSelectedBody] = useState("");
+  const [loadingBody, setLoadingBody] = useState(false);
+
   const [acting, setActing] = useState(false);
+  const [launchingWorkflow, setLaunchingWorkflow] = useState(false);
   const [distilling, setDistilling] = useState(false);
   const [checkingAnchors, setCheckingAnchors] = useState(false);
   const [editing, setEditing] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const reqSeqRef = useRef(0);
 
   // S4 Promote-to-Repo-Skill panel state
   const [exportOpen, setExportOpen] = useState(false);
@@ -76,42 +105,81 @@ function MethodsView({ tab }: ModuleViewProps) {
     if (tab.params?.selected) setSelectedId(tab.params.selected);
   }, [tab.params?.selected]);
 
-  const allMethods = useMemo(
-    () => (workspaceData?.items || []).filter((i) => i.kind === "methods" && (!mineOnly || i.is_owner)),
-    [workspaceData?.items, mineOnly],
+  const cacheKey = useMemo(
+    () => `methods:${activeProjectId}:${kindFilter}:${mineOnly ? "1" : "0"}:${debouncedSearch.trim()}:v${dataVersion}`,
+    [activeProjectId, kindFilter, mineOnly, debouncedSearch, dataVersion],
   );
 
-  const kindCounts = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const m of allMethods) {
-      const k = m.playbook_kind || m.context || "workflow";
-      map.set(k, (map.get(k) || 0) + 1);
-    }
-    return Array.from(map.entries());
-  }, [allMethods]);
+  const loadPage = useCallback(
+    async (offset: number, append: boolean, bypassCache = false) => {
+      if (!activeProjectId) return;
+      if (!append && !bypassCache) {
+        const cached = tabCache.get<MethodsCacheSnapshot>(cacheKey);
+        if (cached) {
+          setItems(cached.items);
+          setTotal(cached.total);
+          setTotalAll(cached.totalAll);
+          setHasMore(cached.hasMore);
+          setKindCountsMap(cached.kindCounts);
+          return;
+        }
+      }
+      const seq = ++reqSeqRef.current;
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+      try {
+        const res = await api.teamMethods({
+          project: activeProjectId,
+          q: debouncedSearch.trim(),
+          kind: kindFilter === "all" ? "" : kindFilter,
+          mineOnly,
+          offset,
+          limit: PAGE_SIZE,
+        });
+        if (seq !== reqSeqRef.current) return;
+        if (res.status === "ok") {
+          const nextItems = append ? [...items, ...(res.items || [])] : res.items || [];
+          const deduped: WorkspaceItem[] = [];
+          const seen = new Set<string>();
+          for (const it of nextItems) {
+            if (!seen.has(it.id)) {
+              seen.add(it.id);
+              deduped.push(it);
+            }
+          }
+          const nextTotal = res.total || deduped.length;
+          const nextTotalAll = res.total_all || nextTotal;
+          const nextHasMore = Boolean(res.has_more);
+          const nextCounts = res.kind_counts || {};
+          setItems(deduped);
+          setTotal(nextTotal);
+          setTotalAll(nextTotalAll);
+          setHasMore(nextHasMore);
+          setKindCountsMap(nextCounts);
+          tabCache.set(cacheKey, {
+            items: deduped,
+            total: nextTotal,
+            totalAll: nextTotalAll,
+            hasMore: nextHasMore,
+            kindCounts: nextCounts,
+          } satisfies MethodsCacheSnapshot);
+        }
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [activeProjectId, cacheKey, debouncedSearch, items, kindFilter, mineOnly],
+  );
 
-  const items = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return allMethods.filter((i) => {
-      const k = i.playbook_kind || i.context || "workflow";
-      if (kindFilter !== "all" && k !== kindFilter) return false;
-      if (!q) return true;
-      const haystack = [
-        i.title,
-        i.text,
-        i.body || "",
-        i.owner_name || "",
-        i.owner_user_id,
-        ...(i.tools_used || []),
-        ...(i.skills_used || []),
-        ...(i.triggers || []),
-        ...(i.error_signatures || []),
-      ]
-        .join(" ")
-        .toLowerCase();
-      return haystack.includes(q);
-    });
-  }, [allMethods, kindFilter, search]);
+  useEffect(() => {
+    void loadPage(0, false, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheKey]);
+
+  const kindCounts = useMemo(() => Object.entries(kindCountsMap), [kindCountsMap]);
 
   const selected = items.find((i) => i.id === selectedId || i.playbook_id === selectedId) || items[0] || null;
   const enabledWorkspaces = useMemo(
@@ -119,12 +187,48 @@ function MethodsView({ tab }: ModuleViewProps) {
     [bootstrap?.workspaces],
   );
 
+  const loadPlaybookBody = useCallback(
+    async (item: WorkspaceItem, bypassCache = false): Promise<string> => {
+      if (item.body && !bypassCache) {
+        setSelectedBody(item.body);
+        return item.body;
+      }
+      const pbKey = `pb:${activeProjectId}:${item.playbook_id || item.id}`;
+      if (!bypassCache) {
+        const cached = sourceCache.get(pbKey);
+        if (cached) {
+          setSelectedBody(cached.content);
+          return cached.content;
+        }
+      }
+      setLoadingBody(true);
+      try {
+        const res = await api.teamSource(activeProjectId, item.id, item.playbook_id || item.canonical_resource_id || "");
+        if (res.status === "ok" && typeof res.content === "string") {
+          sourceCache.set(pbKey, { content: res.content });
+          setSelectedBody(res.content);
+          return res.content;
+        }
+        setSelectedBody(item.text || "");
+        return item.text || "";
+      } finally {
+        setLoadingBody(false);
+      }
+    },
+    [activeProjectId],
+  );
+
   useEffect(() => {
     setEditing(false);
     setDeleteOpen(false);
     setExportOpen(false);
     setExportPreview(null);
-  }, [selected?.id]);
+    if (!selected || !activeProjectId) {
+      setSelectedBody("");
+      return;
+    }
+    void loadPlaybookBody(selected, false);
+  }, [selected?.id, activeProjectId, loadPlaybookBody]);
 
   useEffect(() => {
     if (!exportWorkspace && enabledWorkspaces.length > 0) {
@@ -132,14 +236,21 @@ function MethodsView({ tab }: ModuleViewProps) {
     }
   }, [enabledWorkspaces, exportWorkspace]);
 
-  const startEdit = () => {
+  const startEdit = async () => {
     if (!selected) return;
+    const bodyText = selectedBody || (await loadPlaybookBody(selected, false));
     setEditTitle(selected.title || "");
     setEditSummary(selected.text || "");
     setEditKind(selected.playbook_kind || "workflow");
     setEditVisibility(selected.visibility || "project");
-    setEditBody(selected.body || selected.text || "");
+    setEditBody(bodyText || selected.text || "");
     setEditing(true);
+  };
+
+  const handleManualRefresh = () => {
+    tabCache.deletePrefix(`methods:${activeProjectId}:`);
+    sourceCache.deletePrefix(`pb:${activeProjectId}:`);
+    void loadPage(0, false, true);
   };
 
   const runAction = async (
@@ -169,7 +280,15 @@ function MethodsView({ tab }: ModuleViewProps) {
         notify(msgMap[action] || "操作完成", "success");
         setEditing(false);
         setDeleteOpen(false);
-        await refreshWorkspace();
+        const pbKey = `pb:${activeProjectId}:${selected.playbook_id || selected.id}`;
+        sourceCache.delete(pbKey);
+        tabCache.deletePrefix(`methods:${activeProjectId}:`);
+        if (action === "edit" && typeof extra.body === "string") {
+          setSelectedBody(extra.body);
+          sourceCache.set(pbKey, { content: extra.body });
+        }
+        await loadPage(0, false, true);
+        void refreshOverview(activeProjectId, false);
       } else {
         notify(String(res.error || res.reason || "操作失败"), "danger");
       }
@@ -182,15 +301,33 @@ function MethodsView({ tab }: ModuleViewProps) {
     if (!selected || !activeProjectId) return;
     setActing(true);
     try {
-      const res = await api.teamFeedback({
+      const res = (await api.teamFeedback({
         project_id: activeProjectId,
         item_id: selected.id,
         resource_id: selected.playbook_id || selected.resource_id || selected.canonical_resource_id,
         vote,
-      });
+      })) as { status?: string; resource_id?: string; signal?: WorkspaceItem["feedback"]; feedback?: WorkspaceItem["feedback"]; error?: string };
       if (res.status === "ok" || res.resource_id) {
         notify(vote === "helpful" ? "已标记为有用（提升 AI 召回权重）" : "已标记为废话/过时（降低召回权重）", "success");
-        await refreshWorkspace();
+        const updatedSignal = res.signal || res.feedback;
+        setItems((prev) => {
+          const next = prev.map((it) => {
+            if (it.id !== selected.id) return it;
+            const cur = it.feedback || { helpful: 0, outdated: 0, inaccurate: 0, archived: false, pinned: false, viewer_vote: "" };
+            if (updatedSignal) return { ...it, feedback: { ...cur, ...updatedSignal } };
+            return {
+              ...it,
+              feedback: {
+                ...cur,
+                helpful: vote === "helpful" ? cur.helpful + (cur.viewer_vote === "helpful" ? 0 : 1) : cur.helpful,
+                outdated: vote === "outdated" ? cur.outdated + (cur.viewer_vote === "outdated" ? 0 : 1) : cur.outdated,
+                viewer_vote: vote,
+              },
+            };
+          });
+          tabCache.set(cacheKey, { items: next, total, totalAll, hasMore, kindCounts: kindCountsMap } satisfies MethodsCacheSnapshot);
+          return next;
+        });
       } else {
         notify(String(res.error || "反馈提交失败"), "danger");
       }
@@ -214,7 +351,9 @@ function MethodsView({ tab }: ModuleViewProps) {
         const u = (res.updated || []).length;
         const s = (res.skipped || []).length;
         notify(`扫描提炼完成：新增 ${c} 条、更新 ${u} 条、跳过低信号 ${s} 条`, "success");
-        await refreshWorkspace();
+        tabCache.deletePrefix(`methods:${activeProjectId}:`);
+        await loadPage(0, false, true);
+        void refreshOverview(activeProjectId, false);
       } else {
         notify(`提炼未执行：${String(res.reason || res.status || "未知原因")}`, "warning");
       }
@@ -238,7 +377,8 @@ function MethodsView({ tab }: ModuleViewProps) {
           `锚点巡检完成（对比 origin/HEAD）：核验 ${res.reports_submitted || 0} 条卡片，确认失效锚点 ${staleCount} 条`,
           staleCount > 0 ? "warning" : "success",
         );
-        await refreshWorkspace();
+        tabCache.deletePrefix(`methods:${activeProjectId}:`);
+        await loadPage(0, false, true);
       } else {
         notify(String(res.error || "锚点巡检未执行"), "warning");
       }
@@ -298,12 +438,13 @@ function MethodsView({ tab }: ModuleViewProps) {
 
   const handleCopyForAi = async () => {
     if (!selected) return;
+    const bodyText = selectedBody || (await loadPlaybookBody(selected, false));
     const text = [
       `请参考团队实战流程「${selected.title}」(playbook_id: ${selected.playbook_id || selected.id})：`,
       selected.skills_used?.length ? `优先加载 Skill/规则：${selected.skills_used.join(", ")}` : "",
       selected.tools_used?.length ? `涉及工具链：${selected.tools_used.join(", ")}` : "",
       "",
-      selected.body || selected.text,
+      bodyText || selected.text,
     ]
       .filter(Boolean)
       .join("\n");
@@ -312,6 +453,32 @@ function MethodsView({ tab }: ModuleViewProps) {
       notify("已复制完整实战流程，可直接粘贴给 AI", "success");
     } catch {
       notify("复制失败", "danger");
+    }
+  };
+
+  const handleRunWithAgent = async () => {
+    if (!selected) return;
+    setLaunchingWorkflow(true);
+    try {
+      const agent = pickPreferredQuickAgent(bootstrap);
+      const res = await api.quickLaunch({
+        scenario: "workflow",
+        agent,
+        project_id: activeProjectId,
+        target_id: selected.playbook_id || selected.id,
+        target_name: selected.title,
+      });
+      if (res.status === "ok") {
+        notify(`已拉起 Agent 按《${selected.title}》执行`, "success");
+      } else if (res.status === "clipboard_copied" || res.status === "fallback_clipboard") {
+        notify("已复制该工作流的起手指令，可直接粘贴给 Agent", "success");
+      } else {
+        notify(res.error || res.reason || "启动失败", "danger");
+      }
+    } catch (err) {
+      notify(`启动失败：${err instanceof Error ? err.message : String(err)}`, "danger");
+    } finally {
+      setLaunchingWorkflow(false);
     }
   };
 
@@ -346,8 +513,8 @@ function MethodsView({ tab }: ModuleViewProps) {
           >
             <ShieldCheck className="w-4 h-4" />
           </Button>
-          <Button size="xs" variant="ghost" onClick={() => void refreshWorkspace()} title="刷新">
-            <RefreshCw className="w-4 h-4" />
+          <Button size="xs" variant="ghost" onClick={handleManualRefresh} title="刷新">
+            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
           </Button>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -361,7 +528,7 @@ function MethodsView({ tab }: ModuleViewProps) {
                   : "text-[var(--text-muted)] hover:text-[var(--text)]"
               }`}
             >
-              全部 ({allMethods.length})
+              全部 ({totalAll})
             </button>
             {kindCounts.map(([k, count]) => (
               <button
@@ -386,8 +553,8 @@ function MethodsView({ tab }: ModuleViewProps) {
       </div>
 
       <div className="flex-1 overflow-y-auto divide-y divide-[var(--border)]">
-        {loadingWorkspace && items.length === 0 ? (
-          <Spinner label="加载实战操作流…" />
+        {loading && items.length === 0 ? (
+          <Spinner label="按页加载实战操作流…" />
         ) : items.length === 0 ? (
           <EmptyState
             icon={<Sparkles className="w-8 h-8" />}
@@ -395,57 +562,71 @@ function MethodsView({ tab }: ModuleViewProps) {
             description="完成真实带工具链/Skill 的开发或 Demo 会话后会自动提炼，也可点击右上角「提炼」立即扫描"
           />
         ) : (
-          items.map((item) => {
-            const active = selected?.id === item.id;
-            const pbKind = item.playbook_kind || "workflow";
-            const toolsCount = (item.tools_used || []).length;
-            const skillsCount = (item.skills_used || []).length;
-            const itemNegVotes = (item.feedback?.outdated || 0) + (item.feedback?.inaccurate || 0);
-            const itemHelpfulVotes = item.feedback?.helpful || 0;
-            const itemDownvoted = itemNegVotes >= 2 && itemNegVotes > itemHelpfulVotes;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSelectedId(item.id)}
-                className={`relative w-full text-left px-4 py-3.5 cursor-pointer transition-colors ${
-                  active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
-                }`}
-              >
-                {active && (
-                  <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[var(--accent)]" />
-                )}
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[14px] font-medium text-[var(--text)] truncate">{item.title}</span>
-                  <Badge tone={item.inferred ? "warning" : "success"}>
-                    {item.inferred ? "待审" : "已确认"}
-                  </Badge>
-                </div>
-                <div className="text-xs text-[var(--text-muted)] mt-1 flex items-center justify-between gap-2">
-                  <span className="truncate">
-                    {item.owner_name || item.owner_user_id}
-                    {item.owner_role ? `(${item.owner_role})` : ""} · {KIND_LABELS[pbKind] || pbKind}
-                  </span>
-                  <span className="font-mono shrink-0">{item.date.slice(5)}</span>
-                </div>
-                {(toolsCount > 0 || skillsCount > 0 || itemDownvoted || (item.stale_anchors?.length || 0) > 0 || (item.error_signatures?.length || 0) > 0) && (
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                    {skillsCount > 0 && <span>Skill ×{skillsCount}</span>}
-                    {toolsCount > 0 && <span>工具 ×{toolsCount}</span>}
-                    {(item.error_signatures?.length || 0) > 0 && (
-                      <span className="text-rose-400">报错指纹 ×{item.error_signatures?.length}</span>
-                    )}
-                    {(item.stale_anchors?.length || 0) > 0 && (
-                      <span className="text-[var(--danger)] font-medium">· 锚点失效</span>
-                    )}
-                    {itemDownvoted && (
-                      <span className="text-[var(--warning)] font-medium">· 多人标过时</span>
-                    )}
+          <>
+            {items.map((item) => {
+              const active = selected?.id === item.id;
+              const pbKind = item.playbook_kind || "workflow";
+              const toolsCount = (item.tools_used || []).length;
+              const skillsCount = (item.skills_used || []).length;
+              const itemNegVotes = (item.feedback?.outdated || 0) + (item.feedback?.inaccurate || 0);
+              const itemHelpfulVotes = item.feedback?.helpful || 0;
+              const itemDownvoted = itemNegVotes >= 2 && itemNegVotes > itemHelpfulVotes;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSelectedId(item.id)}
+                  className={`relative w-full text-left px-4 py-3.5 cursor-pointer transition-colors ${
+                    active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[var(--accent)]" />
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[14px] font-medium text-[var(--text)] truncate">{item.title}</span>
+                    <Badge tone={item.inferred ? "warning" : "success"}>
+                      {item.inferred ? "待审" : "已确认"}
+                    </Badge>
                   </div>
-                )}
-              </button>
-            );
-          })
+                  <div className="text-xs text-[var(--text-muted)] mt-1 flex items-center justify-between gap-2">
+                    <span className="truncate">
+                      {item.owner_name || item.owner_user_id}
+                      {item.owner_role ? `(${item.owner_role})` : ""} · {KIND_LABELS[pbKind] || pbKind}
+                    </span>
+                    <span className="font-mono shrink-0">{item.date.slice(5)}</span>
+                  </div>
+                  {(toolsCount > 0 || skillsCount > 0 || itemDownvoted || (item.stale_anchors?.length || 0) > 0 || (item.error_signatures?.length || 0) > 0) && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                      {skillsCount > 0 && <span>Skill ×{skillsCount}</span>}
+                      {toolsCount > 0 && <span>工具 ×{toolsCount}</span>}
+                      {(item.error_signatures?.length || 0) > 0 && (
+                        <span className="text-rose-400">报错指纹 ×{item.error_signatures?.length}</span>
+                      )}
+                      {(item.stale_anchors?.length || 0) > 0 && (
+                        <span className="text-[var(--danger)] font-medium">· 锚点失效</span>
+                      )}
+                      {itemDownvoted && (
+                        <span className="text-[var(--warning)] font-medium">· 多人标过时</span>
+                      )}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+            {hasMore && (
+              <div className="p-3 flex justify-center bg-[var(--surface-subtle)]/30">
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  loading={loadingMore}
+                  onClick={() => void loadPage(items.length, true, true)}
+                >
+                  <ChevronDown className="w-3.5 h-3.5" /> 加载更多（已显示 {items.length} / {total}）
+                </Button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </>
@@ -495,6 +676,14 @@ function MethodsView({ tab }: ModuleViewProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="primary"
+              loading={launchingWorkflow}
+              onClick={() => void handleRunWithAgent()}
+            >
+              <Play className="w-3.5 h-3.5" /> 用 Agent 执行
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => void handleCopyForAi()}>
               <Copy className="w-3.5 h-3.5" /> 复制给 AI
             </Button>
@@ -508,7 +697,7 @@ function MethodsView({ tab }: ModuleViewProps) {
                     <CheckCircle2 className="w-4 h-4" /> 确认
                   </Button>
                 )}
-                <Button size="sm" variant="secondary" onClick={startEdit}>
+                <Button size="sm" variant="secondary" onClick={() => void startEdit()}>
                   <Edit3 className="w-3.5 h-3.5" /> 编辑 MD
                 </Button>
                 <Button size="sm" variant="danger" onClick={() => setDeleteOpen(true)}>
@@ -783,19 +972,23 @@ function MethodsView({ tab }: ModuleViewProps) {
               </Card>
             )}
 
-            {/* Full Markdown Body */}
+            {/* Full Markdown Body (lazily loaded on selection) */}
             <Card className="p-6 space-y-3">
-              {selected.text && selected.body && selected.text !== selected.body && (
+              {selected.text && selectedBody && selected.text !== selectedBody && (
                 <div className="text-sm text-[var(--text-secondary)] border-b border-[var(--border)] pb-3">
                   {selected.text}
                 </div>
               )}
-              <MarkdownReader
-                content={selected.body || selected.text || "（暂无正文）"}
-                showToc={false}
-                showModeToggle={false}
-                compact
-              />
+              {loadingBody ? (
+                <Spinner label="正在加载实战流程正文…" />
+              ) : (
+                <MarkdownReader
+                  content={selectedBody || selected.text || "（暂无正文）"}
+                  showToc={false}
+                  showModeToggle={false}
+                  compact
+                />
+              )}
             </Card>
 
             {/* Feedback & Quick Visibility Bar */}

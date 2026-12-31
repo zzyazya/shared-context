@@ -29,6 +29,7 @@ from ..contracts.playbooks import (
     PLAYBOOK_STATUSES,
     PLAYBOOK_VISIBILITIES,
     clean_error_signatures,
+    infer_playbook_lifecycle_stage,
     make_playbook_id,
     normalize_error_signature,
     normalize_playbook_payload,
@@ -611,17 +612,25 @@ class CentralPlaybooksService:
         owner_user_id: str = "",
         kind: str = "",
         status: str = "",
+        query: str = "",
+        mine_only: bool = False,
+        offset: int = 0,
+        limit: int = 0,
+        summary_only: bool = False,
         include_archived: bool = False,
         include_body: bool = False,
         feedback_store: CentralFeedbackStore | None = None,
     ) -> dict[str, Any]:
         authorized_projects = self._authorized_project_ids(principal)
         target_project = str(project_id or "").strip()
-        target_owner = str(owner_user_id or "").strip()
+        target_owner = principal.user_id if mine_only else str(owner_user_id or "").strip()
         target_kind = str(kind or "").strip().casefold()
         target_status = str(status or "").strip().casefold()
+        clean_query = str(query or "").strip().casefold()
+        safe_offset = max(0, int(offset or 0))
+        safe_limit = max(0, min(int(limit or 0), 200))
 
-        def _predicate(meta: dict[str, Any]) -> bool:
+        def _base_predicate(meta: dict[str, Any]) -> bool:
             if not self._can_read_meta(
                 principal,
                 meta,
@@ -636,20 +645,73 @@ class CentralPlaybooksService:
                 doc_vis = str(meta.get("visibility") or "project")
                 if doc_proj != target_project and doc_vis != "team":
                     return False
-            if target_kind and str(meta.get("kind") or "") != target_kind:
-                return False
-            if target_status and str(meta.get("status") or "") != target_status:
+            if target_status and str(meta.get("status") or "").casefold() != target_status:
                 return False
             return True
 
-        items = self.vault.list_docs(filter_fn=_predicate, include_body=include_body)
-        if feedback_store is not None and items:
+        def _matches_query(item: dict[str, Any]) -> bool:
+            if not clean_query:
+                return True
+            haystack = " ".join(
+                [
+                    str(item.get("title") or ""),
+                    str(item.get("summary") or ""),
+                    str(item.get("owner_name") or ""),
+                    str(item.get("owner_user_id") or ""),
+                    str(item.get("owner_role") or ""),
+                    " ".join(str(v) for v in (item.get("tools_used") or []) if v),
+                    " ".join(str(v) for v in (item.get("skills_used") or []) if v),
+                    " ".join(str(v) for v in (item.get("triggers") or []) if v),
+                    " ".join(str(v) for v in (item.get("error_signatures") or []) if v),
+                    " ".join(str(v) for v in (item.get("touched_patterns") or []) if v),
+                    str(item.get("body") or "")[:2000] if include_body else "",
+                ]
+            ).casefold()
+            tokens = [tok for tok in clean_query.split() if tok]
+            return all(tok in haystack for tok in tokens)
+
+        base_items = self.vault.list_docs(
+            filter_fn=_base_predicate,
+            include_body=bool(include_body and not summary_only),
+            project_id=target_project,
+            include_team_visibility=bool(target_project),
+            owner_user_id=target_owner,
+            status=target_status,
+            exclude_archived=not include_archived,
+        )
+
+        kind_counts: dict[str, int] = {}
+        confirmed_count = 0
+        for item in base_items:
+            k = str(item.get("kind") or "workflow")
+            kind_counts[k] = kind_counts.get(k, 0) + 1
+            if str(item.get("status") or "").casefold() == "confirmed":
+                confirmed_count += 1
+
+        filtered = [
+            item
+            for item in base_items
+            if (not target_kind or str(item.get("kind") or "").casefold() == target_kind)
+            and _matches_query(item)
+        ]
+        total = len(filtered)
+        if summary_only:
+            page = filtered[:safe_limit] if safe_limit > 0 else []
+            has_more = total > len(page)
+        elif safe_limit > 0:
+            page = filtered[safe_offset : safe_offset + safe_limit]
+            has_more = (safe_offset + len(page)) < total
+        else:
+            page = filtered[safe_offset:] if safe_offset else filtered
+            has_more = False
+
+        if feedback_store is not None and page:
             fb_map = feedback_store.get_signals(
                 principal.team_id,
-                [str(i["id"]) for i in items],
+                [str(i["id"]) for i in page],
                 viewer_user_id=principal.user_id,
             )
-            for item in items:
+            for item in page:
                 stats = fb_map.get(str(item["id"]), {})
                 item["feedback"] = stats
                 helpful = int(stats.get("helpful", 0) or 0)
@@ -657,15 +719,22 @@ class CentralPlaybooksService:
                     stats.get("inaccurate", 0) or 0
                 )
                 item["needs_review"] = negative >= 2 and negative > helpful
-        stale_map = self._stale_anchors_map([str(i["id"]) for i in items]) if items else {}
-        for item in items:
+        stale_map = self._stale_anchors_map([str(i["id"]) for i in page]) if page else {}
+        for item in page:
             item["is_owner"] = str(item.get("owner_user_id") or "") == principal.user_id
             item["stale_anchors"] = stale_map.get(str(item["id"]), [])
             item.setdefault("needs_review", False)
         return {
             "status": "ok",
-            "count": len(items),
-            "playbooks": items,
+            "count": len(page),
+            "total": total,
+            "total_all": len(base_items),
+            "confirmed_count": confirmed_count,
+            "kind_counts": kind_counts,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "has_more": has_more,
+            "playbooks": page,
         }
 
     def search(
@@ -778,6 +847,13 @@ class CentralPlaybooksService:
             ):
                 continue
             hit["playbook_id"] = str(hit["id"])
+            hit["lifecycle_stage"] = infer_playbook_lifecycle_stage(
+                title=str(hit.get("title") or ""),
+                summary=str(hit.get("summary") or ""),
+                triggers=list(hit.get("triggers") or []),
+                body=str(hit.get("body") or ""),
+                explicit=hit.get("lifecycle_stage", ""),
+            )
             hit["feedback"] = fb
             hit["stale_anchors"] = stale_cache.get(str(hit["id"]), [])
             hit["is_owner"] = str(hit.get("owner_user_id") or "") == principal.user_id
@@ -810,6 +886,13 @@ class CentralPlaybooksService:
         ):
             raise PlaybookAuthorizationError("playbook_read_forbidden")
         data = doc.as_dict(include_body=True)
+        data["lifecycle_stage"] = infer_playbook_lifecycle_stage(
+            title=str(data.get("title") or ""),
+            summary=str(data.get("summary") or ""),
+            triggers=list(data.get("triggers") or []),
+            body=str(data.get("body") or ""),
+            explicit=data.get("lifecycle_stage", ""),
+        )
         data["is_owner"] = str(doc.frontmatter.get("owner_user_id") or "") == principal.user_id
         data["stale_anchors"] = self._stale_anchors_map([clean_id]).get(clean_id, [])
         return {

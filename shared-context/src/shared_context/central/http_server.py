@@ -9,7 +9,7 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from ..contracts.auth import AuthManager
 from ..contracts.broker_runtime import (
@@ -38,6 +38,7 @@ from ..contracts.playbooks import (
     PLAYBOOKS_SEARCH_PATH,
     PLAYBOOKS_STALE_SUMMARY_PATH,
     PLAYBOOKS_UPSERT_PATH,
+    WEB_IMPACT_SUMMARY_PATH,
 )
 from ..contracts.governance import (
     AuthenticatedPrincipal,
@@ -670,7 +671,23 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         if path == "/web/logout":
             return {"status": "ok"}
         if path == "/web/inbox":
-            return work_handoff_service().inbox(principal, 50, include_workspace=True)
+            inbox_limit = int(payload.get("limit", 50) if payload.get("limit") is not None else 50)
+            inbox_summary_only = bool(payload.get("summary_only", False))
+            if inbox_summary_only:
+                inbox_limit = max(0, min(inbox_limit, 50))
+            else:
+                inbox_limit = max(1, min(inbox_limit, 50))
+            return work_handoff_service().inbox(
+                principal,
+                inbox_limit,
+                include_workspace=True,
+                offset=max(0, int(payload.get("offset", 0) or 0)),
+                status_filter=str(payload.get("status_filter") or ""),
+                query=str(payload.get("query") or ""),
+                summary_only=inbox_summary_only,
+                direction=str(payload.get("direction") or "received"),
+                has_replies=bool(payload.get("has_replies", False)),
+            )
         if path == "/web/inbox/status":
             return handle_web_inbox_status(principal, payload, work_handoff_service())
         if path == "/web/inbox/launch-cli":
@@ -706,6 +723,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 user_id_filter=str(payload.get("user_id") or ""),
                 repo_key_filter=str(payload.get("repo_key") or ""),
                 include_stale=bool(payload.get("include_stale", True)),
+                summary_only=bool(payload.get("summary_only", False)),
             )
         if path == WEB_CONFLICT_FILES_MUTATE_PATH:
             mut_payload = dict(payload)
@@ -1104,6 +1122,11 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 owner_user_id=str(payload.get("owner_user_id") or ""),
                 kind=str(payload.get("kind") or ""),
                 status=str(payload.get("status") or ""),
+                query=str(payload.get("query") or ""),
+                mine_only=bool(payload.get("mine_only", False)),
+                offset=max(0, int(payload.get("offset", 0) or 0)),
+                limit=max(0, int(payload.get("limit", 0) or 0)),
+                summary_only=bool(payload.get("summary_only", False)),
                 include_archived=bool(payload.get("include_archived", False)),
                 include_body=bool(payload.get("include_body", False)),
                 feedback_store=feedback_store(),
@@ -1122,13 +1145,27 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             )
         if path == PLAYBOOKS_READ_PATH:
             try:
-                return governance.playbooks.read(
+                res = governance.playbooks.read(
                     principal, str(payload.get("playbook_id") or payload.get("id") or "")
                 )
             except VaultNotFoundError:
                 return {"status": "not_found"}
             except PlaybookAuthorizationError as exc:
                 raise PermissionError(str(exc)) from exc
+            pb = res.get("playbook") if isinstance(res, Mapping) else None
+            if isinstance(pb, Mapping):
+                try:
+                    feedback_store().record_cross_member_reuse(
+                        team_id=principal.team_id,
+                        resource_id=str(pb.get("id") or ""),
+                        owner_user_id=str(pb.get("owner_user_id") or ""),
+                        consumer_user_id=principal.user_id,
+                        title=str(pb.get("title") or ""),
+                        resource_kind=str(pb.get("kind") or "playbook"),
+                    )
+                except Exception:
+                    pass
+            return res
         if path == PLAYBOOKS_ACTION_PATH:
             pb_id = str(payload.get("playbook_id") or payload.get("id") or "")
             op = str(payload.get("action") or "")
@@ -1209,11 +1246,49 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 limit=int(payload.get("limit", 10) or 10),
             )
         if path == DESIGNS_READ_PATH:
-            return governance.designs.read(
+            res = governance.designs.read(
                 principal,
                 str(payload.get("design_id") or payload.get("canonical_resource_id") or ""),
                 operation=str(payload.get("operation") or "full_text"),
             )
+            if isinstance(res, Mapping) and res.get("status") == "ok":
+                manifest = res.get("manifest") if isinstance(res.get("manifest"), Mapping) else {}
+                owner_uid = str(
+                    manifest.get("owner_user_id")
+                    or res.get("owner_user_id")
+                    or ""
+                ).strip()
+                if owner_uid:
+                    try:
+                        feedback_store().record_cross_member_reuse(
+                            team_id=principal.team_id,
+                            resource_id=str(
+                                res.get("design_id")
+                                or res.get("canonical_resource_id")
+                                or payload.get("design_id")
+                                or ""
+                            ),
+                            owner_user_id=owner_uid,
+                            consumer_user_id=principal.user_id,
+                            title=str(manifest.get("title") or res.get("title") or ""),
+                            resource_kind="design",
+                        )
+                    except Exception:
+                        pass
+            return res
+        if path == WEB_IMPACT_SUMMARY_PATH:
+            days = int(payload.get("days", 7) or 7)
+            limit = int(payload.get("limit", 6) or 6)
+            return {
+                "status": "ok",
+                "owner_user_id": principal.user_id,
+                **feedback_store().owner_impact_summary(
+                    team_id=principal.team_id,
+                    owner_user_id=principal.user_id,
+                    days=days,
+                    limit=limit,
+                ),
+            }
         if path == DESIGNS_UPSERT_PATH:
             design_id = str(
                 payload.get("design_id")
@@ -1610,28 +1685,96 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 requested_scope,
             )
             page_limit = int(payload.get("limit", 10) or 10)
-            try:
-                manifest_catalog = broker.search_resources(
-                    identity,
-                    workspace,
-                    query=query_value,
-                    scope=requested_scope,
-                    limit=page_limit,
-                    rerank=payload.get("rerank", "auto"),
-                )
-            except Exception as exc:
-                manifest_catalog = search_plane_failure_payload(
-                    "generic", exc
-                )
+            web_section = (
+                str(payload.get("section") or "all").strip().casefold()
+                if path == "/web/resources"
+                else "all"
+            )
+            if web_section not in {"all", "docs", "designs", "summary"}:
+                web_section = "all"
+            web_offset = max(0, int(payload.get("offset", 0) or 0)) if path == "/web/resources" else 0
+            web_resource_type = (
+                str(payload.get("resource_type") or "").strip().casefold()
+                if path == "/web/resources"
+                else ""
+            )
+            web_context_filter = (
+                str(payload.get("context_filter") or "").strip().casefold()
+                if path == "/web/resources"
+                else ""
+            )
+            web_owner_user_id = (
+                str(payload.get("owner_user_id") or "").strip()
+                if path == "/web/resources"
+                else ""
+            )
+            web_include_archived = (
+                bool(payload.get("include_archived", True))
+                if path == "/web/resources"
+                else True
+            )
+            need_generic = (path != "/web/resources") or web_section in {"all", "docs", "summary"}
+            need_generated = (path != "/web/resources") or web_section in {"all", "designs", "summary"}
+            if path == "/web/resources" and web_section in {"docs", "designs"}:
+                paged_fetch_depth = max(512, min(1000, web_offset + max(1, page_limit) + 64))
+            elif path == "/web/resources" and web_section == "summary":
+                paged_fetch_depth = 512
+            else:
+                paged_fetch_depth = max(1, min(page_limit, 100))
+
+            if need_generic:
+                try:
+                    manifest_catalog = broker.search_resources(
+                        identity,
+                        workspace,
+                        query=query_value,
+                        scope=requested_scope,
+                        limit=min(100, paged_fetch_depth),
+                        rerank=payload.get("rerank", "auto"),
+                    )
+                except Exception as exc:
+                    manifest_catalog = search_plane_failure_payload(
+                        "generic", exc
+                    )
+            else:
+                manifest_catalog = {
+                    "status": "ok",
+                    "resources": [],
+                    "query_plan": {},
+                    "candidate_pool_size": 0,
+                    "candidate_scan_budget": 1,
+                    "candidate_scanned": 0,
+                    "truncated": False,
+                    "index_kind": "generic_skipped_by_section.v1",
+                    "catalog_version": "generic:skipped",
+                    "permission_version": "generic:skipped",
+                }
             query_plan = dict(manifest_catalog.get("query_plan", {}))
-            internal_design_limit = design_search_plane_limit(
-                page_limit,
-                query_value,
-                query_plan,
+            internal_design_limit = (
+                paged_fetch_depth
+                if (path == "/web/resources" and web_section in {"docs", "designs", "summary"})
+                else design_search_plane_limit(
+                    page_limit,
+                    query_value,
+                    query_plan,
+                )
             )
             artifact_search_principal = governance.artifact_principal(
                 principal, "search"
             )
+            artifact_kwargs: dict[str, Any] = {}
+            if path == "/web/resources":
+                if web_section == "docs":
+                    artifact_kwargs["section_filter"] = "documents"
+                    artifact_kwargs["scan_budget"] = max(256, min(1024, paged_fetch_depth + 64))
+                elif web_section == "designs":
+                    artifact_kwargs["section_filter"] = "designs"
+                    artifact_kwargs["scan_budget"] = max(256, min(1024, paged_fetch_depth + 64))
+                elif web_section == "summary":
+                    artifact_kwargs["separate_designs"] = True
+                    artifact_kwargs["scan_budget"] = 1024
+                else:
+                    artifact_kwargs["separate_designs"] = True
             try:
                 artifacts = governance.artifact_registry.search_resources(
                     artifact_search_principal,
@@ -1641,23 +1784,39 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     required_governed_scope_refs=(
                         required_project_scope_refs
                     ),
-                    **({"separate_designs": True} if path == "/web/resources" else {}),
+                    **artifact_kwargs,
                 )
             except Exception as exc:
                 artifacts = search_plane_failure_payload("artifact", exc)
-            try:
-                generated = governance.generated_repository.search_resources(
-                    principal,
-                    query=query_value,
-                    scope=requested_scope,
-                    limit=internal_design_limit,
-                    route_scopes=("design_thinking",),
-                    required_governed_scope_refs=(
-                        required_project_scope_refs
-                    ),
-                )
-            except Exception as exc:
-                generated = search_plane_failure_payload("generated", exc)
+            if need_generated:
+                try:
+                    generated = governance.generated_repository.search_resources(
+                        principal,
+                        query=query_value,
+                        scope=requested_scope,
+                        limit=min(100, internal_design_limit),
+                        route_scopes=("design_thinking",),
+                        required_governed_scope_refs=(
+                            required_project_scope_refs
+                        ),
+                    )
+                except Exception as exc:
+                    generated = search_plane_failure_payload("generated", exc)
+            else:
+                generated = {
+                    "status": "ok",
+                    "plane": "generated",
+                    "resources": [],
+                    "items": [],
+                    "count": 0,
+                    "candidate_scan_budget": 1,
+                    "candidate_scanned": 0,
+                    "candidate_total_hint": 0,
+                    "truncated": False,
+                    "index_kind": "designs_vault_skipped_by_section.v1",
+                    "catalog_version": "designs_vault:skipped",
+                    "permission_version": "designs_vault:skipped",
+                }
             # A generic record must never shadow any canonical Generated id,
             # including an asset that is not visible through this endpoint
             # (for example a User Handbook card).  Keep the planes disjoint at
@@ -1773,6 +1932,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             web_limits = {}
             if path == "/web/resources":
                 limit = max(1, min(page_limit, 100))
+                has_query = bool(str(query_value or "").strip())
                 documents, raw_designs = [], []
                 for resource in ranked_resources:
                     metadata = resource.get("source", {}).get("metadata", {})
@@ -1780,205 +1940,330 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     is_design = selector.get("plane") == "generated" or metadata.get("route_scope") == "design_thinking"
                     (raw_designs if is_design else documents).append(resource)
 
+                if not has_query:
+                    documents.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+
                 # Fold sibling design_thinking sub-docs under the same
                 # (scope_ref, design_domain, design_object_key) into one
                 # primary system entry with its sub-docs in design_artifact_members,
                 # so the UI never displays 5 duplicate-titled rows for one system.
-                grouped_designs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-                ungrouped_designs: list[dict[str, Any]] = []
-                for item in raw_designs:
-                    meta = (item.get("source") or {}).get("metadata") or {}
-                    sel = item.get("exact_selector") or {}
-                    obj_key = str(meta.get("design_object_key") or "").strip()
-                    dom = str(meta.get("design_domain") or "").strip()
-                    sref = str(sel.get("scope_ref") or meta.get("governed_scope_ref") or "").strip()
-                    if obj_key and sref:
-                        grouped_designs.setdefault((sref, dom, obj_key), []).append(item)
-                    else:
-                        ungrouped_designs.append(item)
-
                 designs: list[dict[str, Any]] = []
-                for group_items in grouped_designs.values():
-                    # Prefer AI-distilled MD evolution card (`plane == "generated"`) as primary
-                    group_items.sort(
-                        key=lambda r: (
-                            0 if (r.get("exact_selector") or {}).get("plane") == "generated" else 1,
-                            str(r.get("updated_at") or ""),
-                        ),
-                        reverse=False,
-                    )
-                    # For non-generated-only groups, newest artifact first
-                    if (group_items[0].get("exact_selector") or {}).get("plane") != "generated":
-                        group_items.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
-                    primary = dict(group_items[0])
-                    primary_sel = primary.get("exact_selector") or {}
-                    primary_plane = primary_sel.get("plane")
-                    primary_meta = (primary.get("source") or {}).get("metadata") or {}
-                    primary_sref = str(
-                        primary_sel.get("scope_ref")
-                        or primary_meta.get("governed_scope_ref")
-                        or ""
-                    ).strip()
-                    primary_obj_key = str(
-                        primary_meta.get("design_object_key") or ""
-                    ).strip()
-                    folded_members: list[dict[str, Any]] = []
-                    seen_view_ids: set[str] = set()
-                    parent_view_ids: set[str] = set()
-                    primary_vid = str(
-                        primary_sel.get("canonical_view_id")
-                        or primary_meta.get("canonical_view_id")
-                        or ""
-                    )
-                    if primary_plane == "artifact" and primary_vid:
-                        seen_view_ids.add(primary_vid)
-                        parent_view_ids.add(primary_vid)
+                deferred_member_expansions: list[tuple[dict[str, Any], str, str, list[str], list[dict[str, Any]], set[str], Any]] = []
+                if web_section in {"all", "designs", "summary"} and raw_designs:
+                    grouped_designs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+                    ungrouped_designs: list[dict[str, Any]] = []
+                    for item in raw_designs:
+                        meta = (item.get("source") or {}).get("metadata") or {}
+                        sel = item.get("exact_selector") or {}
+                        obj_key = str(meta.get("design_object_key") or "").strip()
+                        dom = str(meta.get("design_domain") or "").strip()
+                        sref = str(sel.get("scope_ref") or meta.get("governed_scope_ref") or "").strip()
+                        if obj_key and sref:
+                            grouped_designs.setdefault((sref, dom, obj_key), []).append(item)
+                        else:
+                            ungrouped_designs.append(item)
 
-                    def _member_title(raw_title: Any, binding_disp: str) -> str:
-                        cleaned = str(raw_title or "").strip()
-                        if cleaned:
-                            return cleaned
-                        return Path(binding_disp).name if binding_disp else "子文档"
+                    for group_items in grouped_designs.values():
+                        # Prefer AI-distilled MD evolution card (`plane == "generated"`) as primary
+                        group_items.sort(
+                            key=lambda r: (
+                                0 if (r.get("exact_selector") or {}).get("plane") == "generated" else 1,
+                                str(r.get("updated_at") or ""),
+                            ),
+                            reverse=False,
+                        )
+                        # For non-generated-only groups, newest artifact first
+                        if (group_items[0].get("exact_selector") or {}).get("plane") != "generated":
+                            group_items.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+                        primary = dict(group_items[0])
+                        primary_sel = primary.get("exact_selector") or {}
+                        primary_plane = primary_sel.get("plane")
+                        primary_meta = (primary.get("source") or {}).get("metadata") or {}
+                        primary_sref = str(
+                            primary_sel.get("scope_ref")
+                            or primary_meta.get("governed_scope_ref")
+                            or ""
+                        ).strip()
+                        primary_obj_key = str(
+                            primary_meta.get("design_object_key") or ""
+                        ).strip()
+                        folded_members: list[dict[str, Any]] = []
+                        seen_view_ids: set[str] = set()
+                        parent_view_ids: set[str] = set()
+                        primary_vid = str(
+                            primary_sel.get("canonical_view_id")
+                            or primary_meta.get("canonical_view_id")
+                            or ""
+                        )
+                        if primary_plane == "artifact" and primary_vid:
+                            seen_view_ids.add(primary_vid)
+                            parent_view_ids.add(primary_vid)
 
-                    def _normalize_member(entry: Mapping[str, Any]) -> dict[str, Any]:
-                        ref = dict(entry.get("artifact_ref") or {})
-                        bdisp = str(entry.get("binding_display") or "")
-                        vid = str(
-                            entry.get("canonical_view_id")
-                            or ref.get("artifact_view_id")
-                            or (entry.get("exact_selector") or {}).get("canonical_view_id")
-                            or ""
-                        )
-                        rid = str(
-                            entry.get("canonical_resource_id")
-                            or ref.get("artifact_id")
-                            or (entry.get("exact_selector") or {}).get("canonical_resource_id")
-                            or ""
-                        )
-                        digest = str(
-                            entry.get("full_version_digest")
-                            or (entry.get("exact_selector") or {}).get("content_digest")
-                            or ""
-                        )
-                        sref_val = str(
-                            entry.get("governed_scope_ref")
-                            or (entry.get("exact_selector") or {}).get("scope_ref")
-                            or primary_sref
-                        )
-                        normalized: dict[str, Any] = {
-                            "title": _member_title(entry.get("title"), bdisp),
-                            "binding_display": bdisp,
-                            "summary": str(entry.get("summary") or ""),
-                            "document_role": str(entry.get("document_role") or "unknown"),
-                            "canonical_resource_id": rid,
-                            "canonical_view_id": vid,
-                            "full_version_digest": digest,
-                            "governed_scope_ref": sref_val,
-                        }
-                        if primary_plane != "generated":
-                            if isinstance(entry.get("exact_selector"), Mapping):
-                                normalized["exact_selector"] = dict(entry["exact_selector"])
-                            if entry.get("allowed_read_operations"):
-                                normalized["allowed_read_operations"] = list(
-                                    entry["allowed_read_operations"]
+                        def _member_title(raw_title: Any, binding_disp: str) -> str:
+                            cleaned = str(raw_title or "").strip()
+                            if cleaned:
+                                return cleaned
+                            return Path(binding_disp).name if binding_disp else "子文档"
+
+                        def _make_normalizer(p_sref: str, p_plane: Any) -> Any:
+                            def _normalize_member(entry: Mapping[str, Any]) -> dict[str, Any]:
+                                ref = dict(entry.get("artifact_ref") or {})
+                                bdisp = str(entry.get("binding_display") or "")
+                                vid = str(
+                                    entry.get("canonical_view_id")
+                                    or ref.get("artifact_view_id")
+                                    or (entry.get("exact_selector") or {}).get("canonical_view_id")
+                                    or ""
                                 )
-                        return normalized
+                                rid = str(
+                                    entry.get("canonical_resource_id")
+                                    or ref.get("artifact_id")
+                                    or (entry.get("exact_selector") or {}).get("canonical_resource_id")
+                                    or ""
+                                )
+                                digest = str(
+                                    entry.get("full_version_digest")
+                                    or (entry.get("exact_selector") or {}).get("content_digest")
+                                    or ""
+                                )
+                                sref_val = str(
+                                    entry.get("governed_scope_ref")
+                                    or (entry.get("exact_selector") or {}).get("scope_ref")
+                                    or p_sref
+                                )
+                                normalized: dict[str, Any] = {
+                                    "title": _member_title(entry.get("title"), bdisp),
+                                    "binding_display": bdisp,
+                                    "summary": str(entry.get("summary") or ""),
+                                    "document_role": str(entry.get("document_role") or "unknown"),
+                                    "canonical_resource_id": rid,
+                                    "canonical_view_id": vid,
+                                    "full_version_digest": digest,
+                                    "governed_scope_ref": sref_val,
+                                }
+                                if p_plane != "generated":
+                                    if isinstance(entry.get("exact_selector"), Mapping):
+                                        normalized["exact_selector"] = dict(entry["exact_selector"])
+                                    if entry.get("allowed_read_operations"):
+                                        normalized["allowed_read_operations"] = list(
+                                            entry["allowed_read_operations"]
+                                        )
+                                return normalized
+                            return _normalize_member
 
-                    def _add_member(entry: Mapping[str, Any]) -> None:
-                        normalized = _normalize_member(entry)
-                        vid = str(normalized.get("canonical_view_id") or "")
-                        if vid and vid in seen_view_ids:
-                            return
-                        if vid:
-                            seen_view_ids.add(vid)
-                        folded_members.append(normalized)
+                        normalizer = _make_normalizer(primary_sref, primary_plane)
 
-                    # First include sibling artifact resources from the same group
-                    # (and any child design_artifact_members attached to them).
-                    for sib in group_items[1:]:
-                        sib_sel = sib.get("exact_selector") or {}
-                        if sib_sel.get("plane") != "artifact":
-                            continue
-                        sib_src = sib.get("source") or {}
-                        sib_meta = sib_src.get("metadata") or {}
-                        binding_disp = str(sib_src.get("path_display") or sib_meta.get("binding_display") or "")
-                        sib_vid = str(sib_sel.get("canonical_view_id") or sib_meta.get("canonical_view_id") or "")
-                        if sib_vid:
-                            parent_view_ids.add(sib_vid)
-                        summary_txt = str(sib.get("summary") or sib.get("description") or "")
-                        _add_member(
-                            {
-                                "title": _member_title(sib.get("title"), binding_disp),
-                                "binding_display": binding_disp,
-                                "summary": summary_txt,
-                                "document_role": str(sib_meta.get("document_role") or "unknown"),
-                                "canonical_resource_id": str(sib_sel.get("canonical_resource_id") or sib_meta.get("canonical_resource_id") or ""),
-                                "canonical_view_id": sib_vid,
-                                "full_version_digest": str(sib_sel.get("content_digest") or sib_meta.get("full_content_digest") or ""),
-                                "governed_scope_ref": str(sib_sel.get("scope_ref") or sib_meta.get("governed_scope_ref") or ""),
-                                "exact_selector": sib_sel,
-                                "allowed_read_operations": ["full_text"],
-                            }
-                        )
-                        for sib_child in sib.get("design_artifact_members") or []:
-                            if isinstance(sib_child, Mapping):
-                                _add_member(sib_child)
+                        def _add_member(entry: Mapping[str, Any], members_out: list[dict[str, Any]] = folded_members, seen_ids: set[str] = seen_view_ids, norm_fn: Any = normalizer) -> None:
+                            normalized = norm_fn(entry)
+                            vid = str(normalized.get("canonical_view_id") or "")
+                            if vid and vid in seen_ids:
+                                return
+                            if vid:
+                                seen_ids.add(vid)
+                            members_out.append(normalized)
 
-                    # Preserve any pre-existing design_artifact_members / metadata.artifact_members
-                    existing_members = list(primary.get("design_artifact_members") or [])
-                    if primary_plane == "generated":
-                        for m in primary_meta.get("artifact_members") or []:
-                            if not isinstance(m, Mapping):
+                        for sib in group_items[1:]:
+                            sib_sel = sib.get("exact_selector") or {}
+                            if sib_sel.get("plane") != "artifact":
                                 continue
-                            ref = dict(m.get("artifact_ref") or {})
-                            m_vid = str(m.get("canonical_view_id") or ref.get("artifact_view_id") or "")
-                            if m_vid:
-                                parent_view_ids.add(m_vid)
-                            existing_members.append(dict(m))
-                    for m in existing_members:
-                        if isinstance(m, Mapping):
-                            _add_member(m)
+                            sib_src = sib.get("source") or {}
+                            sib_meta = sib_src.get("metadata") or {}
+                            binding_disp = str(sib_src.get("path_display") or sib_meta.get("binding_display") or "")
+                            sib_vid = str(sib_sel.get("canonical_view_id") or sib_meta.get("canonical_view_id") or "")
+                            if sib_vid:
+                                parent_view_ids.add(sib_vid)
+                            summary_txt = str(sib.get("summary") or sib.get("description") or "")
+                            _add_member(
+                                {
+                                    "title": _member_title(sib.get("title"), binding_disp),
+                                    "binding_display": binding_disp,
+                                    "summary": summary_txt,
+                                    "document_role": str(sib_meta.get("document_role") or "unknown"),
+                                    "canonical_resource_id": str(sib_sel.get("canonical_resource_id") or sib_meta.get("canonical_resource_id") or ""),
+                                    "canonical_view_id": sib_vid,
+                                    "full_version_digest": str(sib_sel.get("content_digest") or sib_meta.get("full_content_digest") or ""),
+                                    "governed_scope_ref": str(sib_sel.get("scope_ref") or sib_meta.get("governed_scope_ref") or ""),
+                                    "exact_selector": sib_sel,
+                                    "allowed_read_operations": ["full_text"],
+                                }
+                            )
+                            for sib_child in sib.get("design_artifact_members") or []:
+                                if isinstance(sib_child, Mapping):
+                                    _add_member(sib_child)
 
-                    # Expand authorized child design_artifact_member views linked via
-                    # artifact_design_memberships or matching parent_object_key.
-                    if primary_sref and (primary_obj_key or parent_view_ids):
+                        existing_members = list(primary.get("design_artifact_members") or [])
+                        if primary_plane == "generated":
+                            for m in primary_meta.get("artifact_members") or []:
+                                if not isinstance(m, Mapping):
+                                    continue
+                                ref = dict(m.get("artifact_ref") or {})
+                                m_vid = str(m.get("canonical_view_id") or ref.get("artifact_view_id") or "")
+                                if m_vid:
+                                    parent_view_ids.add(m_vid)
+                                existing_members.append(dict(m))
+                        for m in existing_members:
+                            if isinstance(m, Mapping):
+                                _add_member(m)
+
+                        if folded_members:
+                            primary["design_artifact_members"] = folded_members
+                        if web_section != "summary" and primary_sref and (primary_obj_key or parent_view_ids):
+                            deferred_member_expansions.append(
+                                (primary, primary_sref, primary_obj_key, sorted(parent_view_ids), folded_members, seen_view_ids, normalizer)
+                            )
+                        designs.append(primary)
+                    designs.extend(ungrouped_designs)
+                    designs.sort(
+                        key=lambda r: (
+                            0 if bool((r.get("feedback") or {}).get("pinned")) else 1,
+                            "" if has_query else "",
+                        )
+                    )
+                    if not has_query:
+                        designs.sort(
+                            key=lambda r: (
+                                1 if bool((r.get("feedback") or {}).get("pinned")) else 0,
+                                str(r.get("updated_at") or ""),
+                            ),
+                            reverse=True,
+                        )
+
+                def _expand_design_members_for_page(selected_items: Sequence[dict[str, Any]]) -> None:
+                    if not deferred_member_expansions:
+                        return
+                    selected_ids = {id(item) for item in selected_items}
+                    for primary, p_sref, p_obj_key, p_vids, folded_members, seen_ids, norm_fn in deferred_member_expansions:
+                        if id(primary) not in selected_ids:
+                            continue
                         try:
                             expanded_children = (
                                 governance.artifact_registry.list_design_members_for_parent(
                                     artifact_search_principal,
-                                    governed_scope_ref=primary_sref,
-                                    parent_object_key=primary_obj_key,
-                                    parent_canonical_view_ids=sorted(parent_view_ids),
+                                    governed_scope_ref=p_sref,
+                                    parent_object_key=p_obj_key,
+                                    parent_canonical_view_ids=p_vids,
                                 )
                             )
                         except Exception:
                             expanded_children = []
                         for child in expanded_children:
-                            if isinstance(child, Mapping):
-                                _add_member(child)
+                            if not isinstance(child, Mapping):
+                                continue
+                            normalized = norm_fn(child)
+                            vid = str(normalized.get("canonical_view_id") or "")
+                            if vid and vid in seen_ids:
+                                continue
+                            if vid:
+                                seen_ids.add(vid)
+                            folded_members.append(normalized)
+                        if folded_members:
+                            def _member_sort_key(item: Mapping[str, Any]) -> tuple[int, str, str]:
+                                bdisp = str(item.get("binding_display") or "").replace("\\", "/")
+                                fname = Path(bdisp).name.casefold() if bdisp else ""
+                                is_overview = 0 if fname in {"readme.md", "index.md", "proposal.md"} else 1
+                                return (is_overview, bdisp.casefold(), str(item.get("title") or "").casefold())
 
-                    if folded_members:
-                        def _member_sort_key(item: Mapping[str, Any]) -> tuple[int, str, str]:
-                            bdisp = str(item.get("binding_display") or "").replace("\\", "/")
-                            fname = Path(bdisp).name.casefold() if bdisp else ""
-                            is_overview = 0 if fname in {"readme.md", "index.md", "proposal.md"} else 1
-                            return (is_overview, bdisp.casefold(), str(item.get("title") or "").casefold())
-
-                        folded_members.sort(key=_member_sort_key)
-                        primary["design_artifact_members"] = folded_members
-                    designs.append(primary)
-                designs.extend(ungrouped_designs)
-                designs.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+                            folded_members.sort(key=_member_sort_key)
+                            primary["design_artifact_members"] = folded_members
 
                 sections = artifacts.get("section_limits", {})
-                web_limits = {
-                    "documents_truncated": bool(manifest_catalog["truncated"] or sections.get("documents")
-                                                or len(documents) > limit),
-                    "designs_truncated": bool(generated["truncated"] or sections.get("designs")
-                                              or len(designs) > limit),
-                }
-                truncated = truncated or any(web_limits.values())
-                resources = documents[:limit] + designs[:limit]
+                if web_section == "docs":
+                    base_docs = [
+                        d for d in documents
+                        if (web_include_archived or not bool((d.get("feedback") or {}).get("archived")))
+                        and (not web_owner_user_id or str(d.get("owner_user_id") or "") == web_owner_user_id)
+                    ]
+                    type_counts: dict[str, int] = {}
+                    for d in base_docs:
+                        meta = (d.get("source") or {}).get("metadata") or {}
+                        rt = str(meta.get("project_context_role") or d.get("resource_type") or "doc")
+                        type_counts[rt] = type_counts.get(rt, 0) + 1
+                    filtered_docs = [
+                        d for d in base_docs
+                        if not web_resource_type
+                        or str(((d.get("source") or {}).get("metadata") or {}).get("project_context_role") or d.get("resource_type") or "doc").casefold() == web_resource_type
+                    ]
+                    page_docs = filtered_docs[web_offset : web_offset + limit]
+                    docs_trunc = bool(manifest_catalog["truncated"] or sections.get("documents"))
+                    web_limits = {
+                        "section": "docs",
+                        "total": len(filtered_docs),
+                        "total_all": len(base_docs),
+                        "offset": web_offset,
+                        "limit": limit,
+                        "has_more": (web_offset + len(page_docs)) < len(filtered_docs),
+                        "type_counts": type_counts,
+                        "documents_truncated": bool(docs_trunc or len(filtered_docs) > (web_offset + len(page_docs))),
+                        "designs_truncated": False,
+                    }
+                    truncated = truncated or docs_trunc
+                    resources = page_docs
+                elif web_section == "designs":
+                    base_designs = [
+                        d for d in designs
+                        if (web_include_archived or not bool((d.get("feedback") or {}).get("archived")))
+                        and (not web_owner_user_id or str(d.get("owner_user_id") or "") == web_owner_user_id)
+                    ]
+                    context_counts: dict[str, int] = {}
+                    for d in base_designs:
+                        meta = (d.get("source") or {}).get("metadata") or {}
+                        ctx = str(meta.get("design_domain") or "other")
+                        context_counts[ctx] = context_counts.get(ctx, 0) + 1
+                    filtered_designs = [
+                        d for d in base_designs
+                        if not web_context_filter
+                        or str(((d.get("source") or {}).get("metadata") or {}).get("design_domain") or "other").casefold() == web_context_filter
+                    ]
+                    page_designs = filtered_designs[web_offset : web_offset + limit]
+                    _expand_design_members_for_page(page_designs)
+                    designs_trunc = bool(generated["truncated"] or sections.get("designs"))
+                    web_limits = {
+                        "section": "designs",
+                        "total": len(filtered_designs),
+                        "total_all": len(base_designs),
+                        "offset": web_offset,
+                        "limit": limit,
+                        "has_more": (web_offset + len(page_designs)) < len(filtered_designs),
+                        "context_counts": context_counts,
+                        "documents_truncated": False,
+                        "designs_truncated": bool(designs_trunc or len(filtered_designs) > (web_offset + len(page_designs))),
+                    }
+                    truncated = truncated or designs_trunc
+                    resources = page_designs
+                elif web_section == "summary":
+                    active_docs = [d for d in documents if not bool((d.get("feedback") or {}).get("archived"))]
+                    active_designs = [d for d in designs if not bool((d.get("feedback") or {}).get("archived"))]
+                    merged_recent = sorted(
+                        [*active_docs, *active_designs],
+                        key=lambda r: str(r.get("updated_at") or ""),
+                        reverse=True,
+                    )
+                    member_owners: dict[str, int] = {}
+                    for r in (*active_docs, *active_designs):
+                        uid = str(r.get("owner_user_id") or "").strip()
+                        if uid:
+                            member_owners[uid] = member_owners.get(uid, 0) + 1
+                    web_limits = {
+                        "section": "summary",
+                        "doc_count": len(active_docs),
+                        "design_count": len(active_designs),
+                        "owner_counts": member_owners,
+                        "documents_truncated": bool(manifest_catalog["truncated"] or sections.get("documents")),
+                        "designs_truncated": bool(generated["truncated"] or sections.get("designs")),
+                    }
+                    truncated = truncated or bool(web_limits["documents_truncated"] or web_limits["designs_truncated"])
+                    resources = merged_recent[:limit]
+                else:
+                    designs_slice = designs[:limit]
+                    _expand_design_members_for_page(designs_slice)
+                    web_limits = {
+                        "documents_truncated": bool(manifest_catalog["truncated"] or sections.get("documents")
+                                                    or len(documents) > limit),
+                        "designs_truncated": bool(generated["truncated"] or sections.get("designs")
+                                                  or len(designs) > limit),
+                    }
+                    truncated = truncated or any(web_limits.values())
+                    resources = documents[:limit] + designs_slice
             partial_reasons = search_plane_partial_reasons(
                 source_statistics
             )

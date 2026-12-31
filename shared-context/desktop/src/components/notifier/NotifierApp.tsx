@@ -197,9 +197,14 @@ export function NotifierApp() {
   }
 
   const openInWorkbench = () => {
+    const focusReply =
+      card.event_type === "work_intent_reply" && card.raw_notification?.reply_id
+        ? String(card.raw_notification.reply_id)
+        : null;
     void invoke("notifier_open_in_workbench", {
       moduleId: card.target_module || "inbox",
       selectedId: card.selected_id || null,
+      focusReply,
       eventKey: card.event_key,
     });
   };

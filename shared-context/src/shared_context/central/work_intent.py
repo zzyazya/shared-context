@@ -77,6 +77,8 @@ class CentralWorkHandoffs:
                 )""",
                 """CREATE INDEX IF NOT EXISTS handoff_inbox
                    ON handoff_recipients(team_id, user_id, handoff_id)""",
+                """CREATE INDEX IF NOT EXISTS handoff_owner
+                   ON handoffs(team_id, owner_user_id, created_at)""",
                 """CREATE TABLE IF NOT EXISTS handoff_display_names(
                     team_id TEXT NOT NULL, user_id TEXT NOT NULL, normalized_name TEXT NOT NULL,
                     PRIMARY KEY(team_id, user_id)
@@ -460,66 +462,402 @@ class CentralWorkHandoffs:
             return False
         return True
 
-    def inbox(self, principal: AuthenticatedPrincipal, limit: int, *, include_workspace: bool = False) -> dict[str, Any]:
-        if type(limit) is not int or not 1 <= limit <= 50:
-            raise ValueError("work_handoff_limit_invalid")
-        items = []
-        with closing(open_runtime_sqlite(self.db_path)) as db:
+    @staticmethod
+    def _summarize_recipients(
+        recipients: list[dict[str, Any]],
+    ) -> tuple[dict[str, int], str]:
+        counts = {"total": len(recipients), "pending": 0, "acknowledged": 0, "resolved": 0}
+        for rec in recipients:
+            st = str(rec.get("status") or "pending").lower()
+            if st in counts:
+                counts[st] += 1
+            else:
+                counts["pending"] += 1
+        if counts["total"] > 0 and counts["resolved"] == counts["total"]:
+            agg = "resolved"
+        elif counts["acknowledged"] > 0 or counts["resolved"] > 0:
+            agg = "acknowledged"
+        else:
+            agg = "pending"
+        return counts, agg
+
+    @staticmethod
+    def _batch_load_recipients(
+        db: Any, team_id: str, handoff_ids: list[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        result: dict[str, list[dict[str, Any]]] = {hid: [] for hid in handoff_ids}
+        if not handoff_ids:
+            return result
+        chunk_size = 400
+        for idx in range(0, len(handoff_ids), chunk_size):
+            chunk = handoff_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
             rows = db.execute(
-                """SELECT handoffs.*,
-                          COALESCE(hrs.status, 'pending') AS recipient_status,
-                          COALESCE(hrs.note, '') AS recipient_note,
-                          COALESCE(hrs.updated_at, '') AS recipient_updated_at,
-                          COALESCE(mp.display_name, '') AS sender_display_name,
-                          (SELECT COUNT(1) FROM handoff_replies hr
-                            WHERE hr.handoff_id = handoffs.handoff_id
-                              AND hr.team_id = handoffs.team_id) AS reply_count
-                   FROM handoff_recipients
-                   JOIN handoffs USING(handoff_id)
-                   LEFT JOIN handoff_recipient_status hrs
-                     ON hrs.handoff_id = handoffs.handoff_id
-                    AND hrs.user_id = handoff_recipients.user_id
-                   LEFT JOIN member_profiles mp
-                     ON mp.team_id = handoffs.team_id
-                    AND mp.user_id = handoffs.owner_user_id
-                   WHERE handoff_recipients.team_id=? AND handoff_recipients.user_id=?
-                   ORDER BY handoffs.created_at DESC, handoffs.handoff_id DESC""",
-                (principal.team_id, principal.user_id),
-            )
+                f"""SELECT hr.handoff_id,
+                           hr.user_id,
+                           COALESCE(mp.display_name, '') AS display_name,
+                           COALESCE(hrs.status, 'pending') AS status,
+                           COALESCE(hrs.note, '') AS note,
+                           COALESCE(hrs.updated_at, '') AS updated_at
+                    FROM handoff_recipients hr
+                    LEFT JOIN handoff_recipient_status hrs
+                      ON hrs.handoff_id = hr.handoff_id
+                     AND hrs.user_id = hr.user_id
+                    LEFT JOIN member_profiles mp
+                      ON mp.team_id = hr.team_id
+                     AND mp.user_id = hr.user_id
+                    WHERE hr.team_id=? AND hr.handoff_id IN ({placeholders})
+                    ORDER BY hr.handoff_id ASC, hr.user_id ASC""",
+                (team_id, *chunk),
+            ).fetchall()
             for row in rows:
-                if not self._has_current_access(principal, row):
+                hid = str(row["handoff_id"])
+                result.setdefault(hid, []).append(
+                    {
+                        "user_id": str(row["user_id"]),
+                        "display_name": str(row["display_name"] or ""),
+                        "status": str(row["status"] or "pending"),
+                        "note": str(row["note"] or ""),
+                        "updated_at": str(row["updated_at"] or ""),
+                    }
+                )
+        return result
+
+    @staticmethod
+    def _batch_load_reply_stats(
+        db: Any, team_id: str, handoff_ids: list[str]
+    ) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
+        counts: dict[str, int] = {}
+        latest: dict[str, dict[str, Any]] = {}
+        if not handoff_ids:
+            return counts, latest
+        chunk_size = 400
+        for idx in range(0, len(handoff_ids), chunk_size):
+            chunk = handoff_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"""SELECT hr.reply_id,
+                           hr.handoff_id,
+                           hr.thread_id,
+                           hr.author_user_id,
+                           hr.payload_json,
+                           hr.created_at,
+                           COALESCE(mp.display_name, '') AS author_display_name
+                    FROM handoff_replies hr
+                    LEFT JOIN member_profiles mp
+                      ON mp.team_id = hr.team_id
+                     AND mp.user_id = hr.author_user_id
+                    WHERE hr.team_id=? AND hr.handoff_id IN ({placeholders})
+                    ORDER BY hr.created_at DESC, hr.rowid DESC, hr.reply_id DESC""",
+                (team_id, *chunk),
+            ).fetchall()
+            for row in rows:
+                hid = str(row["handoff_id"])
+                counts[hid] = counts.get(hid, 0) + 1
+                if hid not in latest:
+                    try:
+                        payload = json.loads(str(row["payload_json"] or "{}"))
+                    except ValueError:
+                        payload = {}
+                    latest[hid] = {
+                        "reply_id": str(row["reply_id"]),
+                        "handoff_id": hid,
+                        "thread_id": str(row["thread_id"]),
+                        "author_user_id": str(row["author_user_id"]),
+                        "author_display_name": str(row["author_display_name"] or ""),
+                        "summary": str(payload.get("summary") or payload.get("details") or "")[:300],
+                        "status_hint": str(payload.get("status_hint") or "replied"),
+                        "execution_agent": str(payload.get("execution_agent") or ""),
+                        "created_at": str(row["created_at"] or ""),
+                    }
+        return counts, latest
+
+    def inbox(
+        self,
+        principal: AuthenticatedPrincipal,
+        limit: int,
+        *,
+        include_workspace: bool = False,
+        offset: int = 0,
+        status_filter: str = "",
+        query: str = "",
+        summary_only: bool = False,
+        direction: str = "received",
+        has_replies: bool = False,
+    ) -> dict[str, Any]:
+        if type(limit) is not int or (not summary_only and not 1 <= limit <= 50) or (summary_only and not 0 <= limit <= 50):
+            raise ValueError("work_handoff_limit_invalid")
+        safe_offset = max(0, int(offset or 0))
+        clean_status = str(status_filter or "").strip().lower()
+        if clean_status not in {"", "pending", "acknowledged", "resolved"}:
+            clean_status = ""
+        clean_direction = str(direction or "received").strip().lower()
+        if clean_direction not in {"received", "sent", "all"}:
+            clean_direction = "received"
+        clean_query = str(query or "").strip().casefold()
+        query_tokens = [tok for tok in clean_query.split() if tok]
+        want_replies_only = bool(has_replies)
+
+        access_cache: dict[tuple[str, int], bool] = {}
+
+        def _can_access_row(row: Mapping[str, Any]) -> bool:
+            key = (str(row["scope_ref"]), int(row["lifecycle_epoch"]))
+            cached = access_cache.get(key)
+            if cached is not None:
+                return cached
+            allowed = self._has_current_access(principal, row)
+            access_cache[key] = allowed
+            return allowed
+
+        with closing(open_runtime_sqlite(self.db_path)) as db:
+            raw_rows = db.execute(
+                """WITH viewer_handoffs AS (
+                       SELECT handoff_id, 1 AS is_recipient, 0 AS is_sender
+                       FROM handoff_recipients
+                       WHERE team_id=? AND user_id=?
+                       UNION ALL
+                       SELECT handoff_id, 0 AS is_recipient, 1 AS is_sender
+                       FROM handoffs
+                       WHERE team_id=? AND owner_user_id=?
+                   ),
+                   merged AS (
+                       SELECT handoff_id,
+                              MAX(is_recipient) AS is_recipient,
+                              MAX(is_sender) AS is_sender
+                       FROM viewer_handoffs
+                       GROUP BY handoff_id
+                   )
+                   SELECT h.*,
+                          m.is_recipient,
+                          m.is_sender,
+                          COALESCE(hrs.status, 'pending') AS my_recipient_status,
+                          COALESCE(hrs.note, '') AS my_recipient_note,
+                          COALESCE(hrs.updated_at, '') AS my_recipient_updated_at,
+                          COALESCE(mp.display_name, '') AS sender_display_name
+                   FROM merged m
+                   JOIN handoffs h ON h.handoff_id = m.handoff_id
+                   LEFT JOIN handoff_recipient_status hrs
+                     ON hrs.handoff_id = h.handoff_id
+                    AND hrs.user_id = ?
+                   LEFT JOIN member_profiles mp
+                     ON mp.team_id = h.team_id
+                    AND mp.user_id = h.owner_user_id
+                   ORDER BY h.created_at DESC, h.rowid DESC, h.handoff_id DESC""",
+                (
+                    principal.team_id,
+                    principal.user_id,
+                    principal.team_id,
+                    principal.user_id,
+                    principal.user_id,
+                ),
+            ).fetchall()
+
+            accessible_rows = [row for row in raw_rows if _can_access_row(row)]
+            accessible_ids = [str(row["handoff_id"]) for row in accessible_rows]
+            recipients_by_hid = self._batch_load_recipients(db, principal.team_id, accessible_ids)
+            reply_counts_by_hid, latest_reply_by_hid = self._batch_load_reply_stats(
+                db, principal.team_id, accessible_ids
+            )
+
+        # Parse snapshots once to compute thread-level chain stats & direction counts.
+        parsed_entries: list[dict[str, Any]] = []
+        thread_handoff_counts: dict[str, int] = {}
+        thread_reply_counts: dict[str, int] = {}
+        thread_latest_reply: dict[str, dict[str, Any]] = {}
+        direction_counts = {"all": 0, "received": 0, "sent": 0}
+        received_pending_count = 0
+
+        for row in accessible_rows:
+            hid = str(row["handoff_id"])
+            is_recipient = bool(row["is_recipient"])
+            is_sender = bool(row["is_sender"])
+            direction_counts["all"] += 1
+            if is_recipient:
+                direction_counts["received"] += 1
+                if str(row["my_recipient_status"] or "pending") == "pending":
+                    received_pending_count += 1
+            if is_sender:
+                direction_counts["sent"] += 1
+
+            snapshot = json.loads(row["snapshot_json"])
+            intent = snapshot["intent"]
+            thread_id = str(intent.get("thread_id") or hid)
+            thread_handoff_counts[thread_id] = thread_handoff_counts.get(thread_id, 0) + 1
+            direct_rc = int(reply_counts_by_hid.get(hid, 0))
+            thread_reply_counts[thread_id] = thread_reply_counts.get(thread_id, 0) + direct_rc
+            direct_latest = latest_reply_by_hid.get(hid)
+            if direct_latest is not None:
+                prev_latest = thread_latest_reply.get(thread_id)
+                if prev_latest is None or (
+                    str(direct_latest["created_at"]),
+                    str(direct_latest["reply_id"]),
+                ) > (str(prev_latest["created_at"]), str(prev_latest["reply_id"])):
+                    thread_latest_reply[thread_id] = direct_latest
+
+            rec_list = recipients_by_hid.get(hid, [])
+            rec_summary, agg_status = self._summarize_recipients(rec_list)
+            effective_status = (
+                str(row["my_recipient_status"] or "pending")
+                if is_recipient
+                else agg_status
+            )
+            item_direction = (
+                "both"
+                if (is_sender and is_recipient)
+                else ("sent" if is_sender else "received")
+            )
+            parsed_entries.append(
+                {
+                    "row": row,
+                    "hid": hid,
+                    "snapshot": snapshot,
+                    "intent": intent,
+                    "thread_id": thread_id,
+                    "is_sender": is_sender,
+                    "is_recipient": is_recipient,
+                    "direction": item_direction,
+                    "recipients": rec_list,
+                    "recipient_summary": rec_summary,
+                    "effective_status": effective_status,
+                    "direct_reply_count": direct_rc,
+                    "direct_latest_reply": direct_latest,
+                }
+            )
+
+        # Scope to active direction, attach thread stats, sort by latest activity, and paginate.
+        scoped_entries: list[dict[str, Any]] = []
+        status_counts = {"pending": 0, "acknowledged": 0, "resolved": 0}
+        replied_count = 0
+
+        for entry in parsed_entries:
+            if clean_direction == "received" and not entry["is_recipient"]:
+                continue
+            if clean_direction == "sent" and not entry["is_sender"]:
+                continue
+            tid = entry["thread_id"]
+            t_reply_count = int(thread_reply_counts.get(tid, 0))
+            t_handoff_count = int(thread_handoff_counts.get(tid, 1))
+            latest_reply = entry["direct_latest_reply"] or thread_latest_reply.get(tid)
+            created_at = str(entry["row"]["created_at"] or "")
+            last_activity_at = max(
+                created_at,
+                str(latest_reply["created_at"]) if latest_reply else "",
+            )
+            entry["thread_reply_count"] = t_reply_count
+            entry["thread_handoff_count"] = t_handoff_count
+            entry["latest_reply"] = latest_reply
+            entry["last_activity_at"] = last_activity_at
+
+            eff_st = entry["effective_status"]
+            if eff_st in status_counts:
+                status_counts[eff_st] += 1
+            if entry["direct_reply_count"] > 0 or t_reply_count > 0:
+                replied_count += 1
+            scoped_entries.append(entry)
+
+        scoped_entries.sort(
+            key=lambda e: (e["last_activity_at"], str(e["row"]["created_at"] or ""), e["hid"]),
+            reverse=True,
+        )
+
+        total_in_direction = len(scoped_entries)
+        matched_entries: list[dict[str, Any]] = []
+        for entry in scoped_entries:
+            if clean_status and entry["effective_status"] != clean_status:
+                continue
+            if want_replies_only and not (
+                entry["direct_reply_count"] > 0 or entry["thread_reply_count"] > 0
+            ):
+                continue
+            if query_tokens:
+                row = entry["row"]
+                intent = entry["intent"]
+                latest_rep = entry["latest_reply"]
+                recipient_names = " ".join(
+                    f"{r['user_id']} {r['display_name']}" for r in entry["recipients"]
+                )
+                hay = " ".join(
+                    [
+                        entry["hid"],
+                        str(intent.get("title") or ""),
+                        str(row["owner_user_id"] or ""),
+                        str(row["sender_display_name"] or ""),
+                        recipient_names,
+                        str(intent.get("next_action") or ""),
+                        str(intent.get("goal") or ""),
+                        str(latest_rep.get("summary") or "") if latest_rep else "",
+                    ]
+                ).casefold()
+                if not all(tok in hay for tok in query_tokens):
                     continue
-                snapshot = json.loads(row["snapshot_json"])
-                intent = snapshot["intent"]
-                collaboration_mode = str(intent.get("collaboration_mode") or "handoff")
-                items.append({
+            matched_entries.append(entry)
+
+        matched_total = len(matched_entries)
+        page_slice = matched_entries[safe_offset : safe_offset + limit]
+        items: list[dict[str, Any]] = []
+        for entry in page_slice:
+            row = entry["row"]
+            snapshot = entry["snapshot"]
+            intent = entry["intent"]
+            collaboration_mode = str(intent.get("collaboration_mode") or "handoff")
+            items.append(
+                {
                     **({"workspace_id": snapshot["workspace_id"]} if include_workspace else {}),
-                    "handoff_id": row["handoff_id"],
+                    "handoff_id": entry["hid"],
                     "intent_id": snapshot["intent_id"],
                     "intent_revision": snapshot["intent_revision"],
                     "sender_user_id": row["owner_user_id"],
                     "sender_display_name": str(row["sender_display_name"] or ""),
+                    "direction": entry["direction"],
+                    "is_sender": entry["is_sender"],
+                    "is_recipient": entry["is_recipient"],
+                    "recipients": entry["recipients"],
+                    "recipient_summary": entry["recipient_summary"],
                     "created_at": row["created_at"],
+                    "last_activity_at": entry["last_activity_at"],
                     "title": intent["title"],
                     "intent_type": intent["intent_type"],
                     "collaboration_mode": collaboration_mode,
-                    "thread_id": str(intent.get("thread_id") or row["handoff_id"]),
+                    "thread_id": entry["thread_id"],
                     "goal": str(intent.get("goal") or "")[:400],
                     **(
                         {"body_text": format_human_readable_intent(intent)[:12000]}
-                        if collaboration_mode == "notify"
+                        if (collaboration_mode == "notify" and not summary_only)
                         else {}
                     ),
                     "next_action": intent["next_action"],
                     **({"change_bundle": intent["change_bundle"]} if intent.get("change_bundle") else {}),
-                    "recipient_status": str(row["recipient_status"] or "pending"),
-                    "recipient_note": str(row["recipient_note"] or ""),
-                    "recipient_updated_at": str(row["recipient_updated_at"] or ""),
-                    "reply_count": int(row["reply_count"] or 0),
-                })
-                if len(items) == limit:
-                    break
-        return {"status": "ok", "items": items, "count": len(items)}
+                    "recipient_status": entry["effective_status"],
+                    "recipient_note": (
+                        str(row["my_recipient_note"] or "") if entry["is_recipient"] else ""
+                    ),
+                    "recipient_updated_at": (
+                        str(row["my_recipient_updated_at"] or "") if entry["is_recipient"] else ""
+                    ),
+                    "reply_count": entry["direct_reply_count"],
+                    "thread_reply_count": entry["thread_reply_count"],
+                    "thread_handoff_count": entry["thread_handoff_count"],
+                    "latest_reply": entry["latest_reply"],
+                }
+            )
+
+        return {
+            "status": "ok",
+            "direction": clean_direction,
+            "items": items,
+            "count": len(items),
+            "total": matched_total,
+            "total_all": total_in_direction,
+            "pending_count": status_counts["pending"],
+            "acknowledged_count": status_counts["acknowledged"],
+            "resolved_count": status_counts["resolved"],
+            "replied_count": replied_count,
+            "received_pending_count": received_pending_count,
+            "direction_counts": direction_counts,
+            "offset": safe_offset,
+            "limit": limit,
+            "has_more": (safe_offset + len(items)) < matched_total,
+        }
 
     def update_recipient_status(
         self,
@@ -605,9 +943,14 @@ class CentralWorkHandoffs:
                        LEFT JOIN member_profiles mp
                          ON mp.team_id = hr.team_id AND mp.user_id = hr.author_user_id
                        WHERE hr.team_id=? AND hr.handoff_id=?
-                       ORDER BY hr.created_at ASC, hr.reply_id ASC""",
+                       ORDER BY hr.created_at ASC, hr.rowid ASC, hr.reply_id ASC""",
                     (principal.team_id, handoff_id),
                 ).fetchall()
+                if row is not None
+                else []
+            )
+            recipient_statuses = (
+                self._batch_load_recipients(db, principal.team_id, [handoff_id]).get(handoff_id, [])
                 if row is not None
                 else []
             )
@@ -618,17 +961,31 @@ class CentralWorkHandoffs:
         visible = [item for item in artifacts if can_access_artifact(item["exact_selector"])]
         snapshot["intent"]["artifacts"] = visible
         replies = [self._format_reply_row(reply_row, can_access_artifact) for reply_row in reply_rows]
+        is_sender = str(row["owner_user_id"]) == principal.user_id
+        is_recipient = any(r["user_id"] == principal.user_id for r in recipient_statuses)
+        direction = (
+            "both"
+            if (is_sender and is_recipient)
+            else ("sent" if is_sender else "received")
+        )
+        recipient_summary, agg_status = self._summarize_recipients(recipient_statuses)
+        effective_status = str(row["recipient_status"] or "pending") if is_recipient else agg_status
         return {
             "status": "ok",
             **snapshot,
             "sender_user_id": row["owner_user_id"],
             "sender_display_name": str(row["sender_display_name"] or ""),
+            "is_sender": is_sender,
+            "is_recipient": is_recipient,
+            "direction": direction,
+            "recipient_statuses": recipient_statuses,
+            "recipient_summary": recipient_summary,
             "collaboration_mode": str(snapshot["intent"].get("collaboration_mode") or "handoff"),
             "thread_id": str(snapshot["intent"].get("thread_id") or handoff_id),
             "created_at": row["created_at"],
-            "recipient_status": str(row["recipient_status"] or "pending"),
-            "recipient_note": str(row["recipient_note"] or ""),
-            "recipient_updated_at": str(row["recipient_updated_at"] or ""),
+            "recipient_status": effective_status,
+            "recipient_note": str(row["recipient_note"] or "") if is_recipient else "",
+            "recipient_updated_at": str(row["recipient_updated_at"] or "") if is_recipient else "",
             "replies": replies,
             "reply_count": len(replies),
             "unavailable_artifact_count": len(artifacts) - len(visible),
@@ -789,7 +1146,7 @@ class CentralWorkHandoffs:
                              )
                          )
                      )
-                   ORDER BY hr.created_at DESC, hr.reply_id DESC""",
+                   ORDER BY hr.created_at DESC, hr.rowid DESC, hr.reply_id DESC""",
                 (principal.team_id, principal.user_id, principal.user_id, principal.user_id),
             )
             for row in rows:
@@ -856,7 +1213,7 @@ class CentralWorkHandoffs:
                          SELECT 1 FROM handoff_recipients
                          WHERE handoff_recipients.handoff_id=handoffs.handoff_id AND user_id=?
                      ))
-                   ORDER BY handoffs.created_at ASC, handoffs.handoff_id ASC""",
+                   ORDER BY handoffs.created_at ASC, handoffs.rowid ASC, handoffs.handoff_id ASC""",
                 (principal.team_id, principal.user_id, principal.user_id),
             ).fetchall()
             matched_handoffs: list[dict[str, Any]] = []
@@ -888,6 +1245,31 @@ class CentralWorkHandoffs:
                 )
             if not matched_handoffs:
                 return {"status": "not_found", "reason": "work_handoff_thread_not_found"}
+            recipients_by_hid = self._batch_load_recipients(
+                db, principal.team_id, sorted(matched_ids)
+            )
+            for mh in matched_handoffs:
+                hid = mh["handoff_id"]
+                rec_list = recipients_by_hid.get(hid, [])
+                rec_summary, agg_status = self._summarize_recipients(rec_list)
+                is_sender = mh["sender_user_id"] == principal.user_id
+                my_rec = next((r for r in rec_list if r["user_id"] == principal.user_id), None)
+                is_recipient = my_rec is not None
+                mh["is_sender"] = is_sender
+                mh["is_recipient"] = is_recipient
+                mh["direction"] = (
+                    "both"
+                    if (is_sender and is_recipient)
+                    else ("sent" if is_sender else "received")
+                )
+                mh["recipient_statuses"] = rec_list
+                mh["recipient_summary"] = rec_summary
+                mh["effective_status"] = (
+                    str(my_rec["status"]) if my_rec is not None else agg_status
+                )
+                mh["has_change_bundle"] = bool(
+                    (mh.get("intent") or {}).get("change_bundle")
+                )
             placeholders = ",".join("?" for _ in matched_ids)
             reply_rows = db.execute(
                 f"""SELECT hr.*, COALESCE(mp.display_name, '') AS author_display_name
@@ -895,7 +1277,7 @@ class CentralWorkHandoffs:
                     LEFT JOIN member_profiles mp
                       ON mp.team_id = hr.team_id AND mp.user_id = hr.author_user_id
                     WHERE hr.team_id=? AND hr.handoff_id IN ({placeholders})
-                    ORDER BY hr.created_at ASC, hr.reply_id ASC""",
+                    ORDER BY hr.created_at ASC, hr.rowid ASC, hr.reply_id ASC""",
                 (principal.team_id, *sorted(matched_ids)),
             ).fetchall()
         replies = [self._format_reply_row(r, can_access_artifact) for r in reply_rows]

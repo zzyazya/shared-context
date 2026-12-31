@@ -22,7 +22,9 @@ from ...contracts.playbooks import (
     PLAYBOOK_KINDS,
     PLAYBOOK_ROUTE_SCOPE,
     SessionWorkflowTrace,
+    infer_playbook_lifecycle_stage,
     make_playbook_id,
+    normalize_lifecycle_stage,
     normalize_playbook_payload,
     render_markdown_document,
     safe_doc_slug,
@@ -137,6 +139,12 @@ def _merge_update_preserving_existing(
     merged["error_signatures"] = _union_ordered(
         existing_pb.get("error_signatures"), payload.get("error_signatures"), limit=8
     )
+    in_stage = normalize_lifecycle_stage(payload.get("lifecycle_stage"))
+    ex_stage = normalize_lifecycle_stage(existing_pb.get("lifecycle_stage"))
+    if in_stage != "any":
+        merged["lifecycle_stage"] = in_stage
+    elif ex_stage != "any":
+        merged["lifecycle_stage"] = ex_stage
 
     ex_body = str(existing_pb.get("body") or "").strip()
     new_body = str(payload.get("body") or "").strip()
@@ -386,6 +394,8 @@ class PlaybooksRouteEngine:
         if kind not in PLAYBOOK_KINDS:
             kind = "workflow"
 
+        summary_text = str(raw.get("summary") or "").strip()
+        triggers_list = list(raw.get("triggers") or [])
         payload = {
             "id": target_id,
             "project_id": trace.project_id,
@@ -393,12 +403,19 @@ class PlaybooksRouteEngine:
             "status": "draft",
             "visibility": "project" if trace.project_id else "private",
             "title": title,
-            "summary": str(raw.get("summary") or "").strip(),
-            "triggers": list(raw.get("triggers") or []),
+            "summary": summary_text,
+            "triggers": triggers_list,
             "tools_used": tools_used or trace.tools_invoked[:8],
             "skills_used": skills_used or trace.skills_and_rules_read[:8],
             "touched_patterns": touched or trace.touched_patterns[:8],
             "error_signatures": err_sigs or (trace.error_signatures[:8] if kind == "guardrail" else []),
+            "lifecycle_stage": infer_playbook_lifecycle_stage(
+                title=title,
+                summary=summary_text,
+                triggers=triggers_list,
+                body=body,
+                explicit=raw.get("lifecycle_stage", ""),
+            ),
             "body": body,
         }
         return action, payload, "grounded_playbook"

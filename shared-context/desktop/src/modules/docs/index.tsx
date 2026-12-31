@@ -1,12 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, BookOpen, Copy, RefreshCw, Search, ThumbsDown, ThumbsUp } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, BookOpen, ChevronDown, Copy, RefreshCw, Search, ThumbsDown, ThumbsUp } from "lucide-react";
 import { Badge, Button, Card, EmptyState, Input, Spinner } from "@/components/ui/primitives";
 import { MarkdownReader } from "@/components/workbench/MarkdownReader";
 import { SplitWorkspace } from "@/components/workbench/SplitWorkspace";
 import { api } from "@/core/api";
+import { sourceCache, tabCache, useDebouncedValue } from "@/core/cache";
 import type { ModuleViewProps, WorkbenchModule } from "@/core/module-types";
+import type { WorkspaceItem } from "@/core/types";
 import { useWorkbench } from "@/core/workbench-context";
 import { copyText } from "@/lib/utils";
+
+const PAGE_SIZE = 30;
 
 const TYPE_LABELS: Record<string, string> = {
   skill: "技能",
@@ -22,49 +26,138 @@ const TYPE_LABELS: Record<string, string> = {
   knowledge: "知识",
 };
 
+interface DocsCacheSnapshot {
+  items: WorkspaceItem[];
+  total: number;
+  totalAll: number;
+  hasMore: boolean;
+  typeCounts: Record<string, number>;
+  truncated: boolean;
+}
+
 function DocsView({ tab }: ModuleViewProps) {
-  const { workspaceData, loadingWorkspace, activeProjectId, refreshWorkspace, notify } = useWorkbench();
+  const { activeProjectId, dataVersion, notify } = useWorkbench();
   const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 280);
   const [typeFilter, setTypeFilter] = useState("all");
   const [selectedId, setSelectedId] = useState(tab.params?.selected || "");
+
+  const [items, setItems] = useState<WorkspaceItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [totalAll, setTotalAll] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [typeCounts, setTypeCounts] = useState<Record<string, number>>({});
+  const [truncated, setTruncated] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+
   const [sourceText, setSourceText] = useState("");
   const [sourceError, setSourceError] = useState("");
   const [loadingSource, setLoadingSource] = useState(false);
+  const [voting, setVoting] = useState(false);
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
     if (tab.params?.selected) setSelectedId(tab.params.selected);
   }, [tab.params?.selected]);
 
-  const allDocs = useMemo(
-    () => (workspaceData?.items || []).filter((i) => i.kind === "docs" && !i.feedback?.archived),
-    [workspaceData?.items],
+  const cacheKey = useMemo(
+    () => `docs:${activeProjectId}:${typeFilter}:${debouncedSearch.trim()}:v${dataVersion}`,
+    [activeProjectId, typeFilter, debouncedSearch, dataVersion],
   );
 
-  const resourceTypes = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const d of allDocs) {
-      const t = d.resource_type || "doc";
-      map.set(t, (map.get(t) || 0) + 1);
-    }
-    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
-  }, [allDocs]);
+  const loadPage = useCallback(
+    async (offset: number, append: boolean, bypassCache = false) => {
+      if (!activeProjectId) return;
+      if (!append && !bypassCache) {
+        const cached = tabCache.get<DocsCacheSnapshot>(cacheKey);
+        if (cached) {
+          setItems(cached.items);
+          setTotal(cached.total);
+          setTotalAll(cached.totalAll);
+          setHasMore(cached.hasMore);
+          setTypeCounts(cached.typeCounts);
+          setTruncated(cached.truncated);
+          return;
+        }
+      }
+      const seq = ++reqSeqRef.current;
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+      try {
+        const res = await api.teamDocs({
+          project: activeProjectId,
+          q: debouncedSearch.trim(),
+          type: typeFilter === "all" ? "" : typeFilter,
+          includeArchived: false,
+          offset,
+          limit: PAGE_SIZE,
+        });
+        if (seq !== reqSeqRef.current) return;
+        if (res.status === "ok") {
+          const nextItems = append ? [...items, ...(res.items || [])] : res.items || [];
+          // Deduplicate by id in case server order shifted between pages
+          const deduped: WorkspaceItem[] = [];
+          const seen = new Set<string>();
+          for (const it of nextItems) {
+            if (!seen.has(it.id)) {
+              seen.add(it.id);
+              deduped.push(it);
+            }
+          }
+          const nextTotal = res.total || deduped.length;
+          const nextTotalAll = res.total_all || nextTotal;
+          const nextHasMore = Boolean(res.has_more);
+          const nextCounts = res.type_counts || {};
+          const nextTrunc = Boolean(res.truncated);
+          setItems(deduped);
+          setTotal(nextTotal);
+          setTotalAll(nextTotalAll);
+          setHasMore(nextHasMore);
+          setTypeCounts(nextCounts);
+          setTruncated(nextTrunc);
+          tabCache.set(cacheKey, {
+            items: deduped,
+            total: nextTotal,
+            totalAll: nextTotalAll,
+            hasMore: nextHasMore,
+            typeCounts: nextCounts,
+            truncated: nextTrunc,
+          } satisfies DocsCacheSnapshot);
+        }
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [activeProjectId, cacheKey, debouncedSearch, items, typeFilter],
+  );
 
-  const items = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return allDocs.filter((i) => {
-      if (typeFilter !== "all" && (i.resource_type || "doc") !== typeFilter) return false;
-      if (!q) return true;
-      return (
-        i.title.toLowerCase().includes(q) ||
-        i.text.toLowerCase().includes(q) ||
-        (i.resource_type || "").toLowerCase().includes(q)
-      );
-    });
-  }, [allDocs, typeFilter, search]);
+  // Trigger initial/filter load on tab mount, project switch, or debounced search/type change
+  useEffect(() => {
+    void loadPage(0, false, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheKey]);
+
+  const resourceTypes = useMemo(
+    () => Object.entries(typeCounts).sort((a, b) => b[1] - a[1]),
+    [typeCounts],
+  );
 
   const selected = items.find((i) => i.id === selectedId) || items[0] || null;
 
-  const fetchDocSource = useCallback(async (projectId: string, itemId: string) => {
+  const fetchDocSource = useCallback(async (projectId: string, itemId: string, bypassCache = false) => {
+    const srcKey = `src:${projectId}:${itemId}`;
+    if (!bypassCache) {
+      const cached = sourceCache.get(srcKey);
+      if (cached) {
+        setSourceText(cached.content);
+        setSourceError("");
+        return;
+      }
+    }
     setSourceText("");
     setSourceError("");
     if (!itemId || !projectId) return;
@@ -73,6 +166,7 @@ function DocsView({ tab }: ModuleViewProps) {
       const res = await api.teamSource(projectId, itemId);
       if (res.status === "ok" && res.content) {
         setSourceText(res.content);
+        sourceCache.set(srcKey, { content: res.content });
       } else {
         setSourceError(String(res.error || "暂时只能查看摘要，原文回源不可用"));
       }
@@ -89,19 +183,50 @@ function DocsView({ tab }: ModuleViewProps) {
       setSourceError("");
       return;
     }
-    void fetchDocSource(activeProjectId, selected.id);
+    void fetchDocSource(activeProjectId, selected.id, false);
   }, [selected?.id, activeProjectId, fetchDocSource]);
 
   const sendVote = async (vote: "helpful" | "outdated") => {
     if (!selected || !activeProjectId) return;
-    await api.teamFeedback({
-      project_id: activeProjectId,
-      item_id: selected.id,
-      resource_id: selected.resource_id,
-      vote,
-    });
-    notify("已记录你的反馈", "success");
-    await refreshWorkspace();
+    setVoting(true);
+    try {
+      const res = (await api.teamFeedback({
+        project_id: activeProjectId,
+        item_id: selected.id,
+        resource_id: selected.resource_id,
+        vote,
+      })) as { status?: string; signal?: WorkspaceItem["feedback"]; feedback?: WorkspaceItem["feedback"] };
+      notify("已记录你的反馈", "success");
+      const updatedSignal = res.signal || res.feedback;
+      setItems((prev) => {
+        const next = prev.map((it) => {
+          if (it.id !== selected.id) return it;
+          if (updatedSignal) {
+            return { ...it, feedback: { ...(it.feedback || { helpful: 0, outdated: 0, inaccurate: 0, archived: false, pinned: false, viewer_vote: "" }), ...updatedSignal } };
+          }
+          const cur = it.feedback || { helpful: 0, outdated: 0, inaccurate: 0, archived: false, pinned: false, viewer_vote: "" };
+          return {
+            ...it,
+            feedback: {
+              ...cur,
+              helpful: vote === "helpful" ? cur.helpful + (cur.viewer_vote === "helpful" ? 0 : 1) : cur.helpful,
+              outdated: vote === "outdated" ? cur.outdated + (cur.viewer_vote === "outdated" ? 0 : 1) : cur.outdated,
+              viewer_vote: vote,
+            },
+          };
+        });
+        tabCache.set(cacheKey, { items: next, total, totalAll, hasMore, typeCounts, truncated } satisfies DocsCacheSnapshot);
+        return next;
+      });
+    } finally {
+      setVoting(false);
+    }
+  };
+
+  const handleManualRefresh = () => {
+    tabCache.deletePrefix(`docs:${activeProjectId}:`);
+    sourceCache.deletePrefix(`src:${activeProjectId}:`);
+    void loadPage(0, false, true);
   };
 
   const leftPane = (
@@ -113,12 +238,12 @@ function DocsView({ tab }: ModuleViewProps) {
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={`检索 ${allDocs.length} 篇 Skill / Rules / 项目文档…`}
+              placeholder={`服务端检索${totalAll > 0 ? ` ${totalAll} 篇` : ""} Skill / Rules / 项目文档…`}
               className="pl-9 h-8.5"
             />
           </div>
-          <Button size="xs" variant="ghost" onClick={() => void refreshWorkspace()} title="刷新">
-            <RefreshCw className="w-4 h-4" />
+          <Button size="xs" variant="ghost" onClick={handleManualRefresh} title="刷新项目知识">
+            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
           </Button>
         </div>
 
@@ -133,7 +258,7 @@ function DocsView({ tab }: ModuleViewProps) {
                   : "text-[var(--text-muted)] hover:text-[var(--text)]"
               }`}
             >
-              全部 ({allDocs.length})
+              全部 ({totalAll})
             </button>
             {resourceTypes.map(([rt, count]) => (
               <button
@@ -154,34 +279,54 @@ function DocsView({ tab }: ModuleViewProps) {
       </div>
 
       <div className="flex-1 overflow-y-auto divide-y divide-[var(--border)]">
-        {loadingWorkspace && items.length === 0 ? (
-          <Spinner label="加载项目知识…" />
+        {loading && items.length === 0 ? (
+          <Spinner label="按页加载项目知识…" />
         ) : items.length === 0 ? (
           <EmptyState icon={<BookOpen className="w-8 h-8" />} title="暂无匹配的项目知识" />
         ) : (
-          items.map((item) => {
-            const active = selected?.id === item.id;
-            const rt = item.resource_type || "";
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSelectedId(item.id)}
-                className={`relative w-full text-left px-4 py-3 cursor-pointer transition-colors ${
-                  active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
-                }`}
-              >
-                {active && (
-                  <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[var(--accent)]" />
+          <>
+            {items.map((item) => {
+              const active = selected?.id === item.id;
+              const rt = item.resource_type || "";
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSelectedId(item.id)}
+                  className={`relative w-full text-left px-4 py-3 cursor-pointer transition-colors ${
+                    active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[var(--accent)]" />
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13.5px] font-medium text-[var(--text)] truncate">{item.title}</span>
+                    {rt && <Badge tone="neutral">{TYPE_LABELS[rt] || rt}</Badge>}
+                  </div>
+                  <p className="text-[12.5px] text-[var(--text-muted)] line-clamp-1 mt-1">{item.text}</p>
+                </button>
+              );
+            })}
+            {(hasMore || truncated) && (
+              <div className="p-3 flex flex-col items-center gap-1.5 bg-[var(--surface-subtle)]/30">
+                {hasMore ? (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    loading={loadingMore}
+                    onClick={() => void loadPage(items.length, true, true)}
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" /> 加载更多（已显示 {items.length} / {total}）
+                  </Button>
+                ) : (
+                  <span className="text-[11.5px] text-[var(--text-muted)]">
+                    已显示前 {items.length} 条，输入关键词可直连服务端检索全库
+                  </span>
                 )}
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[13.5px] font-medium text-[var(--text)] truncate">{item.title}</span>
-                  {rt && <Badge tone="neutral">{TYPE_LABELS[rt] || rt}</Badge>}
-                </div>
-                <p className="text-[12.5px] text-[var(--text-muted)] line-clamp-1 mt-1">{item.text}</p>
-              </button>
-            );
-          })
+              </div>
+            )}
+          </>
         )}
       </div>
     </>
@@ -207,10 +352,10 @@ function DocsView({ tab }: ModuleViewProps) {
             <h2 className="text-[22px] font-semibold text-[var(--text)] selectable leading-snug">{selected.title}</h2>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <Button size="xs" variant="ghost" onClick={() => void sendVote("helpful")}>
+            <Button size="xs" variant="ghost" disabled={voting} onClick={() => void sendVote("helpful")}>
               <ThumbsUp className="w-3.5 h-3.5" /> 有用 ({selected.feedback?.helpful || 0})
             </Button>
-            <Button size="xs" variant="ghost" onClick={() => void sendVote("outdated")}>
+            <Button size="xs" variant="ghost" disabled={voting} onClick={() => void sendVote("outdated")}>
               <ThumbsDown className="w-3.5 h-3.5" /> 过时 ({selected.feedback?.outdated || 0})
             </Button>
             <Button
@@ -234,7 +379,7 @@ function DocsView({ tab }: ModuleViewProps) {
             <Button
               size="xs"
               variant="secondary"
-              onClick={() => activeProjectId && void fetchDocSource(activeProjectId, selected.id)}
+              onClick={() => activeProjectId && void fetchDocSource(activeProjectId, selected.id, true)}
             >
               <RefreshCw className="w-3 h-3" /> 重试回源
             </Button>

@@ -1,73 +1,185 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { ChevronDown, Search, Users } from "lucide-react";
-import { Badge, Button, Card, EmptyState, Input } from "@/components/ui/primitives";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, RefreshCw, Search, UserCheck, Users } from "lucide-react";
+import { Badge, Button, Card, EmptyState, Input, Spinner } from "@/components/ui/primitives";
+import { pickPreferredQuickAgent } from "@/components/workbench/QuickLaunchPanel";
 import { SplitWorkspace } from "@/components/workbench/SplitWorkspace";
+import { api } from "@/core/api";
+import { tabCache, useDebouncedValue } from "@/core/cache";
 import type { WorkbenchModule } from "@/core/module-types";
+import type { WorkspaceItem, WorkspaceMember } from "@/core/types";
 import { useWorkbench } from "@/core/workbench-context";
 
 const KIND_META: Record<string, { label: string; mod: string; tone: "accent" | "success" | "warning" | "neutral" }> = {
-  work: { label: "工作进度", mod: "work", tone: "warning" },
   designs: { label: "设计演进", mod: "designs", tone: "accent" },
   docs: { label: "项目知识", mod: "docs", tone: "neutral" },
-  methods: { label: "个人蒸馏", mod: "methods", tone: "success" },
+  methods: { label: "实战流程", mod: "methods", tone: "success" },
 };
 
 const PAGE_SIZE = 20;
 
-function MembersView() {
-  const { workspaceData, openTab } = useWorkbench();
-  const members = workspaceData?.members || [];
-  const [selectedUser, setSelectedUser] = useState("");
-  const [kindFilter, setKindFilter] = useState("all");
-  const [search, setSearch] = useState("");
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+interface MembersCacheSnapshot {
+  members: WorkspaceMember[];
+  selectedUser: string;
+  items: WorkspaceItem[];
+  total: number;
+  hasMore: boolean;
+  kindCounts: Record<string, number>;
+}
 
-  const current = members.find((m) => m.user === selectedUser) || members[0] || null;
+function MembersView() {
+  const { bootstrap, activeProjectId, projectOverview, dataVersion, openTab, notify } = useWorkbench();
+  const [members, setMembers] = useState<WorkspaceMember[]>(projectOverview?.members || []);
+  const [launchingRoleplay, setLaunchingRoleplay] = useState(false);
+  const [selectedUser, setSelectedUser] = useState("");
+  const [kindFilter, setKindFilter] = useState<"all" | "docs" | "designs" | "methods">("all");
+  const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 280);
+
+  const [items, setItems] = useState<WorkspaceItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [kindCounts, setKindCounts] = useState<Record<string, number>>({});
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
-    setVisibleCount(PAGE_SIZE);
+    if (projectOverview?.members && projectOverview.members.length > 0 && members.length === 0) {
+      setMembers(projectOverview.members);
+    }
+  }, [projectOverview?.members, members.length]);
+
+  // Reset selected member when switching project
+  useEffect(() => {
+    setSelectedUser("");
     setKindFilter("all");
     setSearch("");
-  }, [current?.user]);
+    setItems([]);
+    setMembers(projectOverview?.members || []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProjectId]);
 
-  const allMemberItems = useMemo(() => {
-    if (!current || !workspaceData?.items) return [];
-    return workspaceData.items.filter((i) => i.owner_user_id === current.user);
-  }, [current, workspaceData?.items]);
+  const effectiveUser = selectedUser || members[0]?.user || "";
+  const cacheKey = `members:${activeProjectId}:${effectiveUser}:${kindFilter}:${debouncedSearch.trim()}:v${dataVersion}`;
 
-  const kindCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const item of allMemberItems) {
-      counts[item.kind] = (counts[item.kind] || 0) + 1;
+  const loadPage = useCallback(
+    async (offset: number, append: boolean, bypassCache = false) => {
+      if (!activeProjectId) return;
+      if (!append && !bypassCache) {
+        const cached = tabCache.get<MembersCacheSnapshot>(cacheKey);
+        if (cached) {
+          setMembers(cached.members);
+          if (!selectedUser && cached.selectedUser) setSelectedUser(cached.selectedUser);
+          setItems(cached.items);
+          setTotal(cached.total);
+          setHasMore(cached.hasMore);
+          setKindCounts(cached.kindCounts);
+          return;
+        }
+      }
+      const seq = ++reqSeqRef.current;
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+      try {
+        const res = await api.teamMembers({
+          project: activeProjectId,
+          user: effectiveUser,
+          kind: kindFilter,
+          q: debouncedSearch.trim(),
+          offset,
+          limit: PAGE_SIZE,
+        });
+        if (seq !== reqSeqRef.current) return;
+        if (res.status === "ok") {
+          const nextMembers = res.members?.length ? res.members : members;
+          const nextItems = append ? [...items, ...(res.items || [])] : res.items || [];
+          const deduped: WorkspaceItem[] = [];
+          const seen = new Set<string>();
+          for (const it of nextItems) {
+            if (!seen.has(it.id)) {
+              seen.add(it.id);
+              deduped.push(it);
+            }
+          }
+          const nextTotal = res.total || deduped.length;
+          const nextHasMore = Boolean(res.has_more);
+          const nextCounts = res.kind_counts || {};
+          setMembers(nextMembers);
+          if (!selectedUser && res.selected_user) setSelectedUser(res.selected_user);
+          setItems(deduped);
+          setTotal(nextTotal);
+          setHasMore(nextHasMore);
+          setKindCounts(nextCounts);
+          tabCache.set(cacheKey, {
+            members: nextMembers,
+            selectedUser: res.selected_user || effectiveUser,
+            items: deduped,
+            total: nextTotal,
+            hasMore: nextHasMore,
+            kindCounts: nextCounts,
+          } satisfies MembersCacheSnapshot);
+        }
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [activeProjectId, cacheKey, debouncedSearch, effectiveUser, items, kindFilter, members, selectedUser],
+  );
+
+  useEffect(() => {
+    void loadPage(0, false, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheKey]);
+
+  const current = members.find((m) => m.user === effectiveUser) || members[0] || null;
+  const totalAllKinds =
+    (kindCounts.docs || 0) + (kindCounts.designs || 0) + (kindCounts.methods || 0) || total;
+
+  const handleLaunchRoleplay = async () => {
+    if (!current) return;
+    setLaunchingRoleplay(true);
+    try {
+      const agent = pickPreferredQuickAgent(bootstrap);
+      const res = await api.quickLaunch({
+        scenario: "roleplay",
+        agent,
+        project_id: activeProjectId,
+        target_id: current.user,
+        target_name: current.user,
+      });
+      if (res.status === "ok") {
+        notify(`已拉起 Agent：请 ${current.user} 分身审方案`, "success");
+      } else if (res.status === "clipboard_copied" || res.status === "fallback_clipboard") {
+        notify(`已复制请 ${current.user} 分身审方案的起手指令到剪贴板`, "success");
+      } else {
+        notify(res.error || res.reason || "启动失败", "danger");
+      }
+    } catch (err) {
+      notify(`启动失败：${err instanceof Error ? err.message : String(err)}`, "danger");
+    } finally {
+      setLaunchingRoleplay(false);
     }
-    return counts;
-  }, [allMemberItems]);
-
-  const filteredItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return allMemberItems.filter((i) => {
-      if (kindFilter !== "all" && i.kind !== kindFilter) return false;
-      if (!q) return true;
-      return i.title.toLowerCase().includes(q) || i.text.toLowerCase().includes(q);
-    });
-  }, [allMemberItems, kindFilter, search]);
-
-  const pagedItems = filteredItems.slice(0, visibleCount);
-  const remaining = Math.max(0, filteredItems.length - pagedItems.length);
+  };
 
   const leftPane = (
     <div className="flex-1 overflow-y-auto divide-y divide-[var(--border)]">
       {members.length === 0 ? (
-        <EmptyState icon={<Users className="w-7 h-7" />} title="暂无成员信息" />
+        loading ? <Spinner label="加载项目成员…" /> : <EmptyState icon={<Users className="w-7 h-7" />} title="暂无成员信息" />
       ) : (
         members.map((m) => {
           const active = current?.user === m.user;
-          const count = (workspaceData?.items || []).filter((i) => i.owner_user_id === m.user).length;
           return (
             <button
               key={m.id}
               type="button"
-              onClick={() => setSelectedUser(m.user)}
+              onClick={() => {
+                setSelectedUser(m.user);
+                setKindFilter("all");
+                setSearch("");
+              }}
               className={`relative w-full text-left px-4 py-3.5 flex items-center justify-between gap-2.5 cursor-pointer transition-colors ${
                 active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
               }`}
@@ -84,7 +196,9 @@ function MembersView() {
                   <div className="text-xs text-[var(--text-muted)] mt-0.5 truncate">{m.role}</div>
                 </div>
               </div>
-              <Badge tone="neutral">{count}</Badge>
+              {typeof m.item_count === "number" && m.item_count > 0 && (
+                <Badge tone="neutral">{m.item_count}</Badge>
+              )}
             </button>
           );
         })
@@ -108,26 +222,43 @@ function MembersView() {
                 <Badge tone="accent">{current.role}</Badge>
               </div>
               <p className="text-[13px] text-[var(--text-muted)] mt-1">
-                共关联 {allMemberItems.length} 条记录
+                当前页签按需加载 {totalAllKinds} 条记录
                 {kindCounts.docs ? ` · 知识 ${kindCounts.docs}` : ""}
                 {kindCounts.designs ? ` · 设计 ${kindCounts.designs}` : ""}
-                {kindCounts.methods ? ` · 经验 ${kindCounts.methods}` : ""}
-                {kindCounts.work ? ` · 进度 ${kindCounts.work}` : ""}
+                {kindCounts.methods ? ` · 实战流 ${kindCounts.methods}` : ""}
               </p>
             </div>
           </div>
 
-          <div className="relative w-64">
-            <Search className="w-4 h-4 text-[var(--text-muted)] absolute left-2.5 top-2.5" />
-            <Input
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-                setVisibleCount(PAGE_SIZE);
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={launchingRoleplay}
+              onClick={() => void handleLaunchRoleplay()}
+            >
+              <UserCheck className="w-3.5 h-3.5" /> 请 TA 分身审方案
+            </Button>
+            <div className="relative w-64">
+              <Search className="w-4 h-4 text-[var(--text-muted)] absolute left-2.5 top-2.5" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="服务端筛选该成员的条目…"
+                className="pl-9 h-8.5"
+              />
+            </div>
+            <Button
+              size="xs"
+              variant="ghost"
+              title="刷新"
+              onClick={() => {
+                tabCache.deletePrefix(`members:${activeProjectId}:`);
+                void loadPage(0, false, true);
               }}
-              placeholder="筛选该成员的条目…"
-              className="pl-9 h-8.5"
-            />
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+            </Button>
           </div>
         </div>
 
@@ -135,45 +266,41 @@ function MembersView() {
         <div className="flex flex-wrap gap-1.5">
           <button
             type="button"
-            onClick={() => {
-              setKindFilter("all");
-              setVisibleCount(PAGE_SIZE);
-            }}
+            onClick={() => setKindFilter("all")}
             className={`px-3 py-1 rounded-lg text-xs cursor-pointer transition-colors ${
               kindFilter === "all"
                 ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
                 : "bg-[var(--surface)] border border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text)]"
             }`}
           >
-            全部 ({allMemberItems.length})
+            全部 ({totalAllKinds})
           </button>
-          {(["docs", "designs", "methods", "work"] as const)
-            .filter((k) => (kindCounts[k] || 0) > 0)
+          {(["docs", "designs", "methods"] as const)
+            .filter((k) => (kindCounts[k] || 0) > 0 || kindFilter === k)
             .map((k) => (
               <button
                 key={k}
                 type="button"
-                onClick={() => {
-                  setKindFilter(k);
-                  setVisibleCount(PAGE_SIZE);
-                }}
+                onClick={() => setKindFilter(k)}
                 className={`px-3 py-1 rounded-lg text-xs cursor-pointer transition-colors ${
                   kindFilter === k
                     ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
                     : "bg-[var(--surface)] border border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text)]"
                 }`}
               >
-                {KIND_META[k].label} ({kindCounts[k]})
+                {KIND_META[k].label} ({kindCounts[k] || 0})
               </button>
             ))}
         </div>
 
-        {pagedItems.length === 0 ? (
+        {loading && items.length === 0 ? (
+          <Spinner label="加载成员贡献…" />
+        ) : items.length === 0 ? (
           <EmptyState title="该成员在当前筛选下暂无关联条目" />
         ) : (
           <div className="space-y-3">
             <Card className="divide-y divide-[var(--border)] overflow-hidden">
-              {pagedItems.map((item) => {
+              {items.map((item) => {
                 const meta = KIND_META[item.kind] || { label: item.kind, mod: "docs", tone: "neutral" as const };
                 return (
                   <button
@@ -195,10 +322,15 @@ function MembersView() {
               })}
             </Card>
 
-            {remaining > 0 && (
+            {hasMore && (
               <div className="flex justify-center pt-1">
-                <Button size="sm" variant="secondary" onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}>
-                  <ChevronDown className="w-4 h-4" /> 加载更多（剩余 {remaining} 条）
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={loadingMore}
+                  onClick={() => void loadPage(items.length, true, true)}
+                >
+                  <ChevronDown className="w-4 h-4" /> 加载更多（已显示 {items.length} / {total}）
                 </Button>
               </div>
             )}

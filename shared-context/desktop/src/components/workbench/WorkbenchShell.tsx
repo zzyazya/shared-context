@@ -214,7 +214,7 @@ export function WorkbenchShell() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => void refreshAll()}
+                  onClick={() => void refreshAll(true)}
                   title="刷新全部数据"
                   className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
                 >

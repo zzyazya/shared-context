@@ -6,13 +6,20 @@ import type {
   BundlePreviewData,
   BundleProbeData,
   HandoffDetail,
-  InboxItem,
   LocalStorageStats,
+  PagedDesignsResponse,
+  PagedDocsResponse,
+  PagedInboxResponse,
+  PagedMembersResponse,
+  PagedMethodsResponse,
+  ProjectOverviewData,
+  QuickLaunchResponse,
   ServicesStatusSnapshot,
   TeamProjectSummary,
   TeamWorkspaceData,
   UpdateCheckResult,
   UpdateProgressPayload,
+  ValueSummaryResponse,
 } from "./types";
 
 declare global {
@@ -65,6 +72,7 @@ export async function fetchServiceStatus(): Promise<ServicesStatusSnapshot> {
     return {
       status: "ok",
       close_to_tray: true,
+      launch_on_login: true,
       sidecar: {
         running: false,
         status: "browser_preview",
@@ -116,6 +124,11 @@ export async function runHostBrokerAction(
 
 export async function setCloseToTray(enabled: boolean): Promise<Record<string, unknown>> {
   return invoke("set_close_to_tray", { enabled });
+}
+
+export async function setLaunchOnLogin(enabled: boolean): Promise<Record<string, unknown>> {
+  if (!isTauriRuntime()) return { status: "browser_preview", launch_on_login: enabled };
+  return invoke("set_launch_on_login", { enabled });
 }
 
 export async function setAutoUpdate(enabled: boolean): Promise<Record<string, unknown>> {
@@ -192,7 +205,8 @@ export async function previewDesktopPopup(payload?: Record<string, unknown>): Pr
 // Typed Desktop API Helpers
 // ------------------------------------------------------------------
 export const api = {
-  bootstrap: () => sidecarGet<BootstrapSnapshot>("/desktop/bootstrap"),
+  bootstrap: (force = false) =>
+    sidecarGet<BootstrapSnapshot>(`/desktop/bootstrap${force ? "?force=1" : ""}`),
   onboarding: (body: Record<string, unknown>) =>
     sidecarPost<{ status: string; bootstrap?: BootstrapSnapshot; reason?: string; ai_message?: string; existing_devices?: Array<Record<string, unknown>> }>("/desktop/onboarding", body),
   updateProfile: (body: { display_name?: string; job_title?: string }) =>
@@ -209,18 +223,116 @@ export const api = {
   notificationAction: (body: Record<string, unknown>) => sidecarPost("/desktop/notifications/action", body),
   localCleanup: (body: Record<string, unknown>) => sidecarPost("/desktop/cleanup", body),
 
-  // Team
-  teamProjects: () => sidecarGet<{ status: string; projects: TeamProjectSummary[]; error?: string }>("/desktop/team/projects"),
+  // Team (tab-scoped & paginated)
+  teamProjects: (refresh = false) =>
+    sidecarGet<{ status: string; projects: TeamProjectSummary[]; error?: string }>(
+      `/desktop/team/projects${refresh ? "?refresh=1" : ""}`,
+    ),
+  teamOverview: (projectId = "", refresh = false) =>
+    sidecarGet<{ status: string; viewer: string; projects: TeamProjectSummary[]; current: ProjectOverviewData | null; error?: string }>(
+      `/desktop/team/overview?project=${encodeURIComponent(projectId)}&refresh=${refresh ? "1" : "0"}`,
+    ),
+  teamDocs: (params: {
+    project?: string;
+    q?: string;
+    type?: string;
+    owner?: string;
+    includeArchived?: boolean;
+    offset?: number;
+    limit?: number;
+  }) =>
+    sidecarGet<PagedDocsResponse>(
+      `/desktop/team/docs?project=${encodeURIComponent(params.project || "")}` +
+        `&q=${encodeURIComponent(params.q || "")}` +
+        `&type=${encodeURIComponent(params.type || "")}` +
+        `&owner=${encodeURIComponent(params.owner || "")}` +
+        `&include_archived=${params.includeArchived ? "1" : "0"}` +
+        `&offset=${Math.max(0, params.offset || 0)}` +
+        `&limit=${Math.max(1, params.limit || 30)}`,
+    ),
+  teamDesigns: (params: {
+    project?: string;
+    q?: string;
+    context?: string;
+    owner?: string;
+    includeArchived?: boolean;
+    offset?: number;
+    limit?: number;
+  }) =>
+    sidecarGet<PagedDesignsResponse>(
+      `/desktop/team/designs?project=${encodeURIComponent(params.project || "")}` +
+        `&q=${encodeURIComponent(params.q || "")}` +
+        `&context=${encodeURIComponent(params.context || "")}` +
+        `&owner=${encodeURIComponent(params.owner || "")}` +
+        `&include_archived=${params.includeArchived ? "1" : "0"}` +
+        `&offset=${Math.max(0, params.offset || 0)}` +
+        `&limit=${Math.max(1, params.limit || 30)}`,
+    ),
+  teamMethods: (params: {
+    project?: string;
+    q?: string;
+    kind?: string;
+    mineOnly?: boolean;
+    owner?: string;
+    offset?: number;
+    limit?: number;
+  }) =>
+    sidecarGet<PagedMethodsResponse>(
+      `/desktop/team/methods?project=${encodeURIComponent(params.project || "")}` +
+        `&q=${encodeURIComponent(params.q || "")}` +
+        `&kind=${encodeURIComponent(params.kind || "")}` +
+        `&mine_only=${params.mineOnly ? "1" : "0"}` +
+        `&owner=${encodeURIComponent(params.owner || "")}` +
+        `&offset=${Math.max(0, params.offset || 0)}` +
+        `&limit=${Math.max(1, params.limit || 30)}`,
+    ),
+  teamMembers: (params: {
+    project?: string;
+    user?: string;
+    kind?: string;
+    q?: string;
+    offset?: number;
+    limit?: number;
+  }) =>
+    sidecarGet<PagedMembersResponse>(
+      `/desktop/team/members?project=${encodeURIComponent(params.project || "")}` +
+        `&user=${encodeURIComponent(params.user || "")}` +
+        `&kind=${encodeURIComponent(params.kind || "all")}` +
+        `&q=${encodeURIComponent(params.q || "")}` +
+        `&offset=${Math.max(0, params.offset || 0)}` +
+        `&limit=${Math.max(1, params.limit || 20)}`,
+    ),
   teamWorkspace: (projectId = "", query = "") =>
     sidecarGet<{ status: string; viewer: string; projects: TeamProjectSummary[]; current: TeamWorkspaceData | null; error?: string }>(
       `/desktop/team/workspace?project=${encodeURIComponent(projectId)}&q=${encodeURIComponent(query)}`,
     ),
-  teamSource: (projectId: string, itemId: string) =>
+  teamSource: (projectId: string, itemId: string, playbookId = "") =>
     sidecarGet<{ status: string; content?: string; outline?: Array<{ title: string; changes: Array<{ title: string; change: string; reason: string }> }>; error?: string }>(
-      `/desktop/team/source?project=${encodeURIComponent(projectId)}&id=${encodeURIComponent(itemId)}`,
+      `/desktop/team/source?project=${encodeURIComponent(projectId)}&id=${encodeURIComponent(itemId)}${playbookId ? `&playbook_id=${encodeURIComponent(playbookId)}` : ""}`,
     ),
-  teamInbox: () =>
-    sidecarGet<{ status: string; viewer: string; items: InboxItem[]; by_project: Record<string, InboxItem[]>; error?: string }>("/desktop/team/inbox"),
+  teamInbox: (params?: {
+    direction?: "all" | "received" | "sent";
+    status?: string;
+    hasReplies?: boolean;
+    q?: string;
+    offset?: number;
+    limit?: number;
+    summaryOnly?: boolean;
+  }) => {
+    const p = params || {};
+    const direction = p.direction || "received";
+    const status = p.status && p.status !== "all" ? p.status : "";
+    const limit = p.limit !== undefined ? p.limit : 30;
+    return sidecarGet<PagedInboxResponse>(
+      `/desktop/team/inbox?direction=${encodeURIComponent(direction)}` +
+        `&status=${encodeURIComponent(status)}` +
+        `&has_replies=${p.hasReplies ? "1" : "0"}` +
+        `&q=${encodeURIComponent(p.q || "")}` +
+        `&offset=${Math.max(0, p.offset || 0)}` +
+        `&limit=${Math.max(0, limit)}` +
+        `&summary_only=${p.summaryOnly ? "1" : "0"}`,
+    );
+  },
   teamHandoffDetail: (handoffId: string) =>
     sidecarGet<HandoffDetail>(`/desktop/team/handoff/detail?handoff_id=${encodeURIComponent(handoffId)}`),
   teamBundlePreview: (handoffId: string) =>
@@ -233,9 +345,21 @@ export const api = {
     sidecarPost("/desktop/team/inbox/reply", body),
   teamInboxLaunchCli: (body: { handoff_id: string; agent: string; auto_reply?: boolean; permission_mode?: string; mode?: string }) =>
     sidecarPost("/desktop/team/inbox/launch-cli", body),
-  teamChanges: (params: { project?: string; allRepos?: boolean; user?: string; repo?: string; includeStale?: boolean }) =>
+  teamChanges: (params: {
+    project?: string;
+    allRepos?: boolean;
+    user?: string;
+    repo?: string;
+    includeStale?: boolean;
+    summaryOnly?: boolean;
+  }) =>
     sidecarGet(
-      `/desktop/team/changes?project=${encodeURIComponent(params.project || "")}&all_repos=${params.allRepos ? "1" : "0"}&user=${encodeURIComponent(params.user || "")}&repo=${encodeURIComponent(params.repo || "")}&include_stale=${params.includeStale === false ? "0" : "1"}`,
+      `/desktop/team/changes?project=${encodeURIComponent(params.project || "")}` +
+        `&all_repos=${params.allRepos ? "1" : "0"}` +
+        `&user=${encodeURIComponent(params.user || "")}` +
+        `&repo=${encodeURIComponent(params.repo || "")}` +
+        `&include_stale=${params.includeStale === false ? "0" : "1"}` +
+        `&summary_only=${params.summaryOnly ? "1" : "0"}`,
     ),
   teamChangesMutate: (body: Record<string, unknown>) => sidecarPost("/desktop/team/changes/mutate", body),
   teamConflictsReview: (body: Record<string, unknown>) => sidecarPost("/desktop/team/conflicts/review", body),
@@ -259,6 +383,20 @@ export const api = {
       `/desktop/team/brief?project=${encodeURIComponent(projectId)}&module=${encodeURIComponent(moduleTopic)}`,
     ),
   teamDiagnostics: () => sidecarGet("/desktop/team/diagnostics"),
+  valueSummary: (days = 7) =>
+    sidecarGet<ValueSummaryResponse>(`/desktop/value-summary?days=${Math.max(1, Math.min(30, days))}`),
+  quickLaunch: (body: {
+    scenario: string;
+    agent?: string;
+    project_id?: string;
+    workspace_path?: string;
+    target_id?: string;
+    target_name?: string;
+    topic?: string;
+    prompt?: string;
+    permission_mode?: string;
+    dry_run?: boolean;
+  }) => sidecarPost<QuickLaunchResponse>("/desktop/quick-launch", body),
 };
 
 export async function subscribeTauriEvents(handlers: {

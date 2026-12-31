@@ -37,6 +37,7 @@ class AssistSessionStore:
         self._max_entries = max(16, int(max_entries))
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[str, str], AssistSessionTicket] = OrderedDict()
+        self._cited: OrderedDict[tuple[str, str], set[str]] = OrderedDict()
 
     @staticmethod
     def _key(workspace_path: str, session_key: str) -> tuple[str, str]:
@@ -70,10 +71,36 @@ class AssistSessionStore:
         key = self._key(workspace_path, session_key)
         with self._lock:
             self._entries.pop(key, None)
+            self._cited.pop(key, None)
 
     def clear_all(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._cited.clear()
+
+    def get_cited_keys(self, workspace_path: str, session_key: str = "default") -> set[str]:
+        key = self._key(workspace_path, session_key)
+        with self._lock:
+            existing = self._cited.get(key)
+            if existing is None:
+                return set()
+            self._cited.move_to_end(key)
+            return set(existing)
+
+    def mark_cited(self, workspace_path: str, session_key: str, keys: list[str] | tuple[str, ...]) -> None:
+        clean = [str(k).strip() for k in keys if str(k).strip()]
+        if not clean:
+            return
+        key = self._key(workspace_path, session_key)
+        with self._lock:
+            bucket = self._cited.setdefault(key, set())
+            bucket.update(clean)
+            if len(bucket) > 128:
+                # Keep bounded per session
+                self._cited[key] = set(list(bucket)[-96:])
+            self._cited.move_to_end(key)
+            while len(self._cited) > self._max_entries:
+                self._cited.popitem(last=False)
 
     def update_from_result(
         self,

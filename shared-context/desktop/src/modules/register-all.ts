@@ -5,6 +5,8 @@ import { designsModule } from "./designs";
 import { docsModule } from "./docs";
 import { hostBrokerModule } from "./host/broker";
 import { inboxModule } from "./inbox";
+import { insightsModule } from "./insights";
+import { launcherModule } from "./launcher";
 import { membersModule } from "./members";
 import { methodsModule } from "./methods";
 import { overviewModule } from "./overview";
@@ -30,6 +32,7 @@ export function registerAllModules(): void {
 
   // Workspace
   registerModule(overviewModule);
+  registerModule(launcherModule);
   registerModule(inboxModule);
   registerModule(changesModule);
   registerModule(designsModule);
@@ -39,6 +42,7 @@ export function registerAllModules(): void {
   registerModule(methodsModule);
   registerModule(briefModule);
   registerModule(membersModule);
+  registerModule(insightsModule);
 
   // Local Control & Services
   registerModule(servicesModule);

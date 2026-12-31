@@ -1378,6 +1378,7 @@ class CentralConflictPresenceService:
         user_id_filter: str = "",
         repo_key_filter: str = "",
         include_stale: bool = True,
+        summary_only: bool = False,
         now_epoch: float | None = None,
     ) -> dict[str, Any]:
         """Return changed files visible under an authorized project, grouped by Git repo/root."""
@@ -1674,28 +1675,57 @@ class CentralConflictPresenceService:
                 grp["auto_noise_count"] += 1
             else:
                 grp["substantive_count"] += 1
-            grp["files"].append(
-                {
-                    "rel_path": item["rel_path"],
-                    "path_key": item["path_key"],
-                    "change_kind": item["change_kind"],
-                    "hotness": item["hotness"],
-                    "provenance": item["provenance"],
-                    "mtime_epoch": item["mtime_epoch"],
-                    "meta_tag": item["meta_tag"],
-                    "is_excel": item["is_excel"],
-                    "auto_noise_suspect": is_noise,
-                    "auto_noise_reason": item["auto_noise_reason"],
-                    "user_id": item["user_id"],
-                    "display_name": item["display_name"] or item["user_id"],
-                    "online": item["online"],
-                    "is_owner": item["is_owner"],
-                    "repo_root": item["repo_root"],
-                    "branch": item["branch"],
-                    "overlap_count": overlap_count,
-                    "overlap_others": others_on_file,
-                }
+            if not summary_only:
+                grp["files"].append(
+                    {
+                        "rel_path": item["rel_path"],
+                        "path_key": item["path_key"],
+                        "change_kind": item["change_kind"],
+                        "hotness": item["hotness"],
+                        "provenance": item["provenance"],
+                        "mtime_epoch": item["mtime_epoch"],
+                        "meta_tag": item["meta_tag"],
+                        "is_excel": item["is_excel"],
+                        "auto_noise_suspect": is_noise,
+                        "auto_noise_reason": item["auto_noise_reason"],
+                        "user_id": item["user_id"],
+                        "display_name": item["display_name"] or item["user_id"],
+                        "online": item["online"],
+                        "is_owner": item["is_owner"],
+                        "repo_root": item["repo_root"],
+                        "branch": item["branch"],
+                        "overlap_count": overlap_count,
+                        "overlap_others": others_on_file,
+                    }
+                )
+
+        if summary_only:
+            total_files_count = total_substantive + total_auto_noise
+            suppressed_count = sum(
+                1
+                for r in suppressed_rows
+                if not clean_repo or str(r["repo_key"]) == clean_repo
             )
+            return {
+                "status": "ok",
+                "viewer": principal.user_id,
+                "project_id": clean_pid,
+                "repos": [],
+                "users": [],
+                "suppressed": [],
+                "summary": {
+                    "total_files": total_files_count,
+                    "substantive_files": total_substantive,
+                    "auto_noise_files": total_auto_noise,
+                    "total_repos": len(repos_map),
+                    "substantive_repos": sum(1 for g in repos_map.values() if g["substantive_count"] > 0),
+                    "overlap_files": len(total_overlap_paths),
+                    "my_files": my_file_count,
+                    "my_substantive_files": my_substantive_count,
+                    "suppressed_count": suppressed_count,
+                    "visible_repo_keys": sorted(repos_map.keys()),
+                },
+            }
 
         repos_out: list[dict[str, Any]] = []
         for rk, grp in sorted(

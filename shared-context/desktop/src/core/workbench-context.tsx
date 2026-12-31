@@ -8,6 +8,7 @@ import {
   subscribeTauriEvents,
   takeInitialNavigation,
 } from "./api";
+import { clearAllWorkbenchCaches, tabCache } from "./cache";
 import { moduleRegistry } from "./module-registry";
 import type {
   AppCapabilities,
@@ -19,9 +20,9 @@ import type {
   BootstrapSnapshot,
   InboxItem,
   PendingNotificationItem,
+  ProjectOverviewData,
   ServicesStatusSnapshot,
   TeamProjectSummary,
-  TeamWorkspaceData,
   UpdateCheckResult,
   UpdateProgressPayload,
 } from "./types";
@@ -49,17 +50,25 @@ export interface WorkbenchContextValue {
 
   projects: TeamProjectSummary[];
   activeProjectId: string;
+  activeProject: TeamProjectSummary | null;
   setActiveProjectId: (pid: string) => void;
-  workspaceData: TeamWorkspaceData | null;
-  loadingWorkspace: boolean;
-  workspaceQuery: string;
-  setWorkspaceQuery: (q: string) => void;
+  projectOverview: ProjectOverviewData | null;
+  loadingOverview: boolean;
 
-  inboxItems: InboxItem[];
-  loadingInbox: boolean;
+  /** Lightweight inbox badge + recent preview (full paginated list is loaded lazily inside InboxView) */
+  inboxUnreadCount: number;
+  inboxTotalCount: number;
+  recentInboxItems: InboxItem[];
+  setInboxCounts: (pending: number, total?: number, recent?: InboxItem[]) => void;
+
   notifications: PendingNotificationItem[];
   conflictFileCount: number;
   setConflictFileCount: (n: number) => void;
+
+  /** Monotonic version counter bumped on explicit refresh or SSE state updates */
+  dataVersion: number;
+  inboxVersion: number;
+  bumpDataVersion: (scope?: "all" | "inbox" | "docs" | "designs" | "methods" | "changes") => void;
 
   capabilities: AppCapabilities;
   badges: BadgeSnapshot;
@@ -76,11 +85,11 @@ export interface WorkbenchContextValue {
   setCommandPaletteOpen: (open: boolean) => void;
 
   refreshServices: () => Promise<ServicesStatusSnapshot | null>;
-  refreshBootstrap: () => Promise<BootstrapSnapshot | null>;
-  refreshWorkspace: (projectId?: string, query?: string) => Promise<void>;
-  refreshInbox: () => Promise<void>;
+  refreshBootstrap: (force?: boolean) => Promise<BootstrapSnapshot | null>;
+  refreshOverview: (projectId?: string, force?: boolean) => Promise<void>;
+  refreshInboxSummary: () => Promise<void>;
   refreshNotifications: () => Promise<void>;
-  refreshAll: () => Promise<void>;
+  refreshAll: (force?: boolean) => Promise<void>;
 
   toasts: ToastMessage[];
   notify: (
@@ -158,14 +167,17 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       return "";
     }
   });
-  const [workspaceData, setWorkspaceData] = useState<TeamWorkspaceData | null>(null);
-  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
-  const [workspaceQuery, setWorkspaceQuery] = useState("");
+  const [projectOverview, setProjectOverview] = useState<ProjectOverviewData | null>(null);
+  const [loadingOverview, setLoadingOverview] = useState(false);
 
-  const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
-  const [loadingInbox, setLoadingInbox] = useState(false);
+  const [inboxUnreadCount, setInboxUnreadCount] = useState(0);
+  const [inboxTotalCount, setInboxTotalCount] = useState(0);
+  const [recentInboxItems, setRecentInboxItems] = useState<InboxItem[]>([]);
   const [notifications, setNotifications] = useState<PendingNotificationItem[]>([]);
   const [conflictFileCount, setConflictFileCount] = useState(0);
+
+  const [dataVersion, setDataVersion] = useState(0);
+  const [inboxVersion, setInboxVersion] = useState(0);
 
   const [tabs, setTabs] = useState<WorkbenchTabState[]>(loadInitialTabs);
   const [activeTabId, setActiveTabId] = useState<string>(() => loadInitialTabs()[0]?.tabId || "overview");
@@ -180,8 +192,9 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
 
   const activeProjectRef = useRef(activeProjectId);
   activeProjectRef.current = activeProjectId;
-  const workspaceQueryRef = useRef(workspaceQuery);
-  workspaceQueryRef.current = workspaceQuery;
+  const overviewSeqRef = useRef(0);
+  const refreshAllInFlightRef = useRef<Promise<void> | null>(null);
+  const lastRefreshAllAtRef = useRef(0);
 
   // Apply theme class on document root & sync native Windows DWM titlebar
   useEffect(() => {
@@ -287,6 +300,29 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const setInboxCounts = useCallback((pending: number, total?: number, recent?: InboxItem[]) => {
+    setInboxUnreadCount(pending);
+    if (total !== undefined) setInboxTotalCount(total);
+    if (recent !== undefined) setRecentInboxItems(recent);
+  }, []);
+
+  const bumpDataVersion = useCallback(
+    (scope: "all" | "inbox" | "docs" | "designs" | "methods" | "changes" = "all") => {
+      if (scope === "all") {
+        clearAllWorkbenchCaches();
+        setDataVersion((v) => v + 1);
+        setInboxVersion((v) => v + 1);
+      } else if (scope === "inbox") {
+        tabCache.deletePrefix("inbox:");
+        setInboxVersion((v) => v + 1);
+      } else {
+        tabCache.deletePrefix(`${scope}:`);
+        setDataVersion((v) => v + 1);
+      }
+    },
+    [],
+  );
+
   const refreshServices = useCallback(async () => {
     try {
       const snap = await fetchServiceStatus();
@@ -300,10 +336,10 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const refreshBootstrap = useCallback(async () => {
+  const refreshBootstrap = useCallback(async (force = false) => {
     setLoadingBootstrap(true);
     try {
-      const snap = await api.bootstrap();
+      const snap = await api.bootstrap(force);
       setBootstrap(snap);
       setBootstrapError("");
       return snap;
@@ -315,43 +351,74 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const refreshWorkspace = useCallback(async (projectId?: string, query?: string) => {
-    const pid = projectId !== undefined ? projectId : activeProjectRef.current;
-    const q = query !== undefined ? query : workspaceQueryRef.current;
-    setLoadingWorkspace(true);
-    try {
-      const res = await api.teamWorkspace(pid, q);
-      if (res.status === "ok") {
-        setProjects(res.projects || []);
-        setWorkspaceData(res.current || null);
-        if (res.current && res.current.id && res.current.id !== activeProjectRef.current) {
-          setActiveProjectId(res.current.id);
+  const refreshOverview = useCallback(
+    async (projectId?: string, force = false) => {
+      const pid = projectId !== undefined ? projectId : activeProjectRef.current;
+      const reqSeq = ++overviewSeqRef.current;
+      setLoadingOverview(true);
+      try {
+        const res = await api.teamOverview(pid, force);
+        if (reqSeq !== overviewSeqRef.current) return;
+        if (res.status === "ok") {
+          setProjects(res.projects || []);
+          const current = res.current || null;
+          setProjectOverview(current);
+          if (current) {
+            setInboxUnreadCount(current.counts.inbox_pending || 0);
+            setInboxTotalCount(current.counts.inbox_total || 0);
+            setRecentInboxItems(current.recent_inbox || []);
+            setConflictFileCount(current.counts.conflict_overlaps || 0);
+            if (current.id && current.id !== activeProjectRef.current) {
+              setActiveProjectId(current.id);
+            }
+          }
+        }
+      } catch {
+        // handled gracefully by status indicators
+      } finally {
+        if (reqSeq === overviewSeqRef.current) {
+          setLoadingOverview(false);
         }
       }
-    } catch {
-      // handled gracefully by status indicators
-    } finally {
-      setLoadingWorkspace(false);
-    }
-  }, [setActiveProjectId]);
+    },
+    [setActiveProjectId],
+  );
 
-  const refreshInbox = useCallback(async () => {
-    setLoadingInbox(true);
+  const refreshInboxSummary = useCallback(async () => {
     try {
-      const res = await api.teamInbox();
+      const res = await api.teamInbox({ direction: "all", summaryOnly: true, limit: 6 });
       if (res.status === "ok") {
-        setInboxItems(res.items || []);
+        const unread = res.received_pending_count ?? res.pending_count ?? 0;
+        const totalAll = res.direction_counts?.all ?? res.total_all ?? res.total ?? 0;
+        const recTotal = res.direction_counts?.received ?? totalAll;
+        const sentTotal = res.direction_counts?.sent ?? 0;
+        setInboxUnreadCount(unread);
+        setInboxTotalCount(totalAll);
+        setRecentInboxItems(res.items || []);
+        setProjectOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                counts: {
+                  ...prev.counts,
+                  inbox_pending: unread,
+                  inbox_total: totalAll,
+                  inbox_received_total: recTotal,
+                  inbox_sent_total: sentTotal,
+                },
+                recent_inbox: res.items || [],
+              }
+            : prev,
+        );
       }
     } catch {
       // ignore
-    } finally {
-      setLoadingInbox(false);
     }
   }, []);
 
   const refreshNotifications = useCallback(async () => {
     try {
-      const res = await api.getNotifications(false) as { items?: PendingNotificationItem[] };
+      const res = (await api.getNotifications(false)) as { items?: PendingNotificationItem[] };
       if (Array.isArray(res.items)) {
         setNotifications(res.items);
       }
@@ -360,31 +427,46 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const refreshConflictCount = useCallback(async (projectId?: string) => {
-    const pid = projectId !== undefined ? projectId : activeProjectRef.current;
-    try {
-      const res = (await api.teamChanges({ project: pid, allRepos: false, includeStale: true })) as {
-        summary?: { overlap_files?: number };
-      };
-      if (res.summary && typeof res.summary.overlap_files === "number") {
-        setConflictFileCount(res.summary.overlap_files);
+  const refreshAll = useCallback(
+    async (force = false) => {
+      const now = Date.now();
+      if (!force && refreshAllInFlightRef.current) {
+        return refreshAllInFlightRef.current;
       }
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const refreshAll = useCallback(async () => {
-    const svc = await refreshServices();
-    if (svc && !svc.sidecar.running) {
-      setLoadingBootstrap(false);
-      return;
-    }
-    const boot = await refreshBootstrap();
-    if (boot?.identity.exists) {
-      await Promise.all([refreshWorkspace(), refreshInbox(), refreshNotifications(), refreshConflictCount()]);
-    }
-  }, [refreshServices, refreshBootstrap, refreshWorkspace, refreshInbox, refreshNotifications, refreshConflictCount]);
+      if (!force && now - lastRefreshAllAtRef.current < 1500) {
+        return;
+      }
+      if (force) {
+        clearAllWorkbenchCaches();
+        setDataVersion((v) => v + 1);
+        setInboxVersion((v) => v + 1);
+      }
+      const run = (async () => {
+        lastRefreshAllAtRef.current = Date.now();
+        const svc = await refreshServices();
+        if (svc && !svc.sidecar.running) {
+          setLoadingBootstrap(false);
+          return;
+        }
+        const boot = await refreshBootstrap(force);
+        if (boot?.identity.exists) {
+          await Promise.all([
+            refreshOverview(activeProjectRef.current, force),
+            refreshNotifications(),
+          ]);
+        }
+      })();
+      refreshAllInFlightRef.current = run;
+      try {
+        await run;
+      } finally {
+        if (refreshAllInFlightRef.current === run) {
+          refreshAllInFlightRef.current = null;
+        }
+      }
+    },
+    [refreshServices, refreshBootstrap, refreshOverview, refreshNotifications],
+  );
 
   const checkUpdates = useCallback(
     async (manual = false): Promise<UpdateCheckResult | null> => {
@@ -439,7 +521,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
         );
       }
       setUpdateProgress(null);
-      await Promise.all([refreshAll(), checkUpdates(false)]);
+      await Promise.all([refreshAll(true), checkUpdates(false)]);
     } catch (err) {
       notify(`热更失败：${err instanceof Error ? err.message : String(err)}`, "danger");
       setUpdateProgress(null);
@@ -452,7 +534,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     setUpdateBannerDismissed(true);
   }, []);
 
-  // Check Central Broker release feed shortly after startup and every 5 min (UI state sync; Rust handles silent auto-update every 2 min)
+  // Check Central Broker release feed shortly after startup and every 5 min
   useEffect(() => {
     const initial = window.setTimeout(() => {
       void checkUpdates(false);
@@ -466,9 +548,9 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     };
   }, [checkUpdates]);
 
-  // Initial load + cold-start CLI navigation (--module / --selected / --unity-project) + periodic gentle service heartbeat
+  // Initial load + cold-start CLI navigation + periodic gentle service heartbeat
   useEffect(() => {
-    void refreshAll();
+    void refreshAll(false);
     void takeInitialNavigation().then((nav) => {
       if (nav?.unityProject) {
         setUnityProjectHint(nav.unityProject);
@@ -477,7 +559,6 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
         openTab(nav.moduleId, nav.params);
       }
     });
-    // Allow brief startup grace while Rust autostart brings Sidecar up on fresh launch
     const startupGrace = window.setTimeout(() => {
       setInitializingServices(false);
     }, 4500);
@@ -490,13 +571,16 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     };
   }, [openTab, refreshAll, refreshServices]);
 
-  // Reload workspace & conflict count when project switcher changes
+  // Reload lightweight overview when project switcher changes
+  const lastFetchedProjectRef = useRef<string>("");
   useEffect(() => {
-    if (bootstrap?.identity.exists && activeProjectId) {
-      void refreshWorkspace(activeProjectId, workspaceQuery);
-      void refreshConflictCount(activeProjectId);
+    if (!bootstrap?.identity.exists || !activeProjectId) return;
+    if (projectOverview?.id === activeProjectId && lastFetchedProjectRef.current === activeProjectId) {
+      return;
     }
-  }, [activeProjectId, bootstrap?.identity.exists]); // eslint-disable-line react-hooks/exhaustive-deps
+    lastFetchedProjectRef.current = activeProjectId;
+    void refreshOverview(activeProjectId, false);
+  }, [activeProjectId, bootstrap?.identity.exists, projectOverview?.id, refreshOverview]);
 
   // Subscribe to Tauri SSE & Navigation events
   useEffect(() => {
@@ -508,18 +592,21 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
         setSseConnected(connected);
         void refreshServices();
         if (connected) {
-          void refreshAll();
+          // Deduplicated by refreshAll's 1.5s guard so cold startup doesn't double-fetch
+          void refreshAll(false);
         }
       },
       onSidecarEvent: ({ event, data }) => {
         if (disposed) return;
         if (event === "service_changed") {
-          void refreshAll();
+          void refreshAll(true);
           return;
         }
         if (event === "notification") {
           void refreshNotifications();
-          void refreshInbox();
+          void refreshInboxSummary();
+          tabCache.deletePrefix("inbox:");
+          setInboxVersion((v) => v + 1);
           const notif = (data.notification as Record<string, unknown>) || data;
           const et = String(notif.event_type || "");
           if (et === "work_intent_handoff") {
@@ -533,9 +620,16 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
           } else if (et === "work_intent_reply") {
             const sender = String(notif.author_display_name || notif.author_user_id || "同事");
             const summary = String(notif.summary || "收到回传");
+            const hid = String(notif.handoff_id || "");
+            const rid = String(notif.reply_id || "");
+            const navParams: Record<string, string> | undefined = hid
+              ? rid
+                ? { selected: hid, focusReply: rid }
+                : { selected: hid }
+              : undefined;
             notify(`收到回传（${sender}）：${summary.slice(0, 60)}`, "success", {
-              label: "查看",
-              onClick: () => openTab("inbox"),
+              label: "查看回传",
+              onClick: () => openTab("inbox", navParams),
             });
           } else if (et === "conflict_review_request") {
             const req = String(notif.requester_display_name || notif.requester_user_id || "同事");
@@ -547,14 +641,34 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         if (event === "state_changed") {
-          void refreshBootstrap();
           const scope = String(data.scope || "");
           if (scope === "inbox" || scope === "notifications") {
-            void refreshInbox();
+            void refreshInboxSummary();
             void refreshNotifications();
+            tabCache.deletePrefix("inbox:");
+            setInboxVersion((v) => v + 1);
+            return;
           }
+          if (scope === "methods") {
+            tabCache.deletePrefix("methods:");
+            setDataVersion((v) => v + 1);
+            void refreshOverview(activeProjectRef.current, false);
+            return;
+          }
+          if (scope === "planes") {
+            clearAllWorkbenchCaches();
+            setDataVersion((v) => v + 1);
+            void refreshOverview(activeProjectRef.current, true);
+            return;
+          }
+          void refreshBootstrap(true);
           if (scope === "host_broker") {
             void refreshServices();
+          }
+          if (scope === "workspaces" || scope === "onboarding") {
+            clearAllWorkbenchCaches();
+            setDataVersion((v) => v + 1);
+            void refreshOverview(activeProjectRef.current, true);
           }
         }
       },
@@ -582,7 +696,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
           setUpdateProgress(null);
           const bn = payload.build_number ? `Build #${payload.build_number}` : "最新版本";
           notify(`已自动静默热更本机客户端至 ${bn}`, "success");
-          void Promise.all([refreshAll(), checkUpdates(false)]);
+          void Promise.all([refreshAll(true), checkUpdates(false)]);
         } else if (payload.status === "error" || payload.status === "paused_loop_guard") {
           setUpdating(false);
           setUpdateProgress(null);
@@ -596,7 +710,17 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       disposed = true;
       cleanup?.();
     };
-  }, [checkUpdates, notify, openTab, refreshAll, refreshBootstrap, refreshInbox, refreshNotifications, refreshServices]);
+  }, [
+    checkUpdates,
+    notify,
+    openTab,
+    refreshAll,
+    refreshBootstrap,
+    refreshInboxSummary,
+    refreshNotifications,
+    refreshOverview,
+    refreshServices,
+  ]);
 
   // Global keyboard shortcuts (Ctrl+K, Ctrl+W)
   useEffect(() => {
@@ -613,6 +737,11 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeTabId, closeTab]);
 
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) || projects[0] || null,
+    [projects, activeProjectId],
+  );
+
   const capabilities = useMemo<AppCapabilities>(() => {
     const sidecarRunning = services ? services.sidecar.running : Boolean(bootstrap);
     const isBrokerHost = Boolean(services?.broker.is_host || bootstrap?.is_broker_host);
@@ -626,9 +755,8 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
   }, [services, bootstrap, activeProjectId]);
 
   const badges = useMemo<BadgeSnapshot>(() => {
-    const unreadInbox = inboxItems.filter((i) => i.recipient_status === "pending").length;
     return {
-      unreadInbox,
+      unreadInbox: inboxUnreadCount,
       pendingNotifications: notifications.length,
       conflictFiles: conflictFileCount,
       sidecarRunning: capabilities.sidecarRunning,
@@ -636,13 +764,13 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       isBrokerHost: capabilities.isBrokerHost,
       updateAvailable: Boolean(updateInfo?.update_available),
     };
-  }, [inboxItems, notifications, conflictFileCount, capabilities, services, updateInfo]);
+  }, [inboxUnreadCount, notifications.length, conflictFileCount, capabilities, services, updateInfo]);
 
   const actionContext = useMemo<WorkbenchActionContext>(
     () => ({
       openTab,
       closeTab,
-      refreshAll,
+      refreshAll: () => refreshAll(true),
       toggleTheme,
       notify: (msg, tone) => notify(msg, tone),
     }),
@@ -663,16 +791,20 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       unityProjectHint,
       projects,
       activeProjectId,
+      activeProject,
       setActiveProjectId,
-      workspaceData,
-      loadingWorkspace,
-      workspaceQuery,
-      setWorkspaceQuery,
-      inboxItems,
-      loadingInbox,
+      projectOverview,
+      loadingOverview,
+      inboxUnreadCount,
+      inboxTotalCount,
+      recentInboxItems,
+      setInboxCounts,
       notifications,
       conflictFileCount,
       setConflictFileCount,
+      dataVersion,
+      inboxVersion,
+      bumpDataVersion,
       capabilities,
       badges,
       tabs,
@@ -686,8 +818,8 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       setCommandPaletteOpen,
       refreshServices,
       refreshBootstrap,
-      refreshWorkspace,
-      refreshInbox,
+      refreshOverview,
+      refreshInboxSummary,
       refreshNotifications,
       refreshAll,
       toasts,
@@ -706,10 +838,11 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     [
       theme, toggleTheme, setTheme, services, bootstrap, loadingBootstrap, initializingServices,
       bootstrapError, sseConnected, unityProjectHint,
-      projects, activeProjectId, setActiveProjectId, workspaceData, loadingWorkspace, workspaceQuery,
-      inboxItems, loadingInbox, notifications, conflictFileCount, capabilities, badges,
-      tabs, activeTabId, openTab, closeTab, focusTab, sidebarOpen, commandPaletteOpen,
-      refreshServices, refreshBootstrap, refreshWorkspace, refreshInbox, refreshNotifications, refreshAll,
+      projects, activeProjectId, activeProject, setActiveProjectId, projectOverview, loadingOverview,
+      inboxUnreadCount, inboxTotalCount, recentInboxItems, setInboxCounts,
+      notifications, conflictFileCount, dataVersion, inboxVersion, bumpDataVersion,
+      capabilities, badges, tabs, activeTabId, openTab, closeTab, focusTab, sidebarOpen, commandPaletteOpen,
+      refreshServices, refreshBootstrap, refreshOverview, refreshInboxSummary, refreshNotifications, refreshAll,
       toasts, notify, dismissToast, actionContext,
       updateInfo, checkingUpdates, updating, updateProgress, updateBannerDismissed,
       dismissUpdateBanner, checkUpdates, runHotUpdate,

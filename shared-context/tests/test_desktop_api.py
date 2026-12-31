@@ -555,3 +555,541 @@ def test_build_module_brief_multi_token_and_playbook_anchors() -> None:
     tool_brief = build_module_brief(workspace_data, topic="ExportAudioBank")
     assert [m["id"] for m in tool_brief["methods"]] == ["pb1"]
 
+
+def test_project_workspace_queries_web_resources_once_across_multi_workspace_project() -> None:
+    from shared_context.plugin.desktop_projections import project_workspace_data
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_call(route: str, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append((route, dict(payload)))
+        if route == "/web/resources":
+            return {
+                "status": "ok",
+                "resources": [
+                    {
+                        "resource_id": "res_1",
+                        "resource_type": "rule",
+                        "title": "战斗代码规范",
+                        "owner_user_id": "gz1001",
+                        "updated_at": "2026-12-30T10:00:00+08:00",
+                        "summary": "所有战斗公式统一走配置表",
+                        "exact_selector": {"plane": "artifact", "resource_id": "res_1"},
+                        "source": {"metadata": {"project_context_role": "rule"}},
+                    }
+                ],
+                "truncated": False,
+            }
+        if route == "/playbooks/list":
+            return {"status": "ok", "playbooks": [], "total": 0}
+        raise AssertionError(f"unexpected route {route}")
+
+    record = {
+        "project_id": "proj_multi_ws",
+        "display_name": "多工作区项目",
+        "governance_state": "public",
+        "workspace_ids": [f"ws_{i}" for i in range(6)],
+        "member_user_ids": ["gz1001", "gz1002"],
+        "maintainers": [{"user_id": "gz1001"}],
+    }
+    data, _refs = project_workspace_data(fake_call, record, "gz1001")
+    web_resource_calls = [c for c in calls if c[0] == "/web/resources"]
+    pb_calls = [c for c in calls if c[0] == "/playbooks/list"]
+    assert len(web_resource_calls) == 1
+    assert len(pb_calls) == 1
+    assert pb_calls[0][1].get("include_body") is False
+    assert len(data["items"]) == 1
+
+    # Verify fallback to ws_1 if ws_0 fails
+    fallback_calls: list[str] = []
+
+    def flaky_call(route: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if route == "/web/resources":
+            ws_id = str((payload.get("workspace") or {}).get("workspace_id") or "")
+            fallback_calls.append(ws_id)
+            if ws_id == "ws_0":
+                return {"status": "error", "reason": "workspace_not_found"}
+            return {"status": "ok", "resources": [], "truncated": False}
+        return {"status": "ok", "playbooks": [], "total": 0}
+
+    project_workspace_data(flaky_call, record, "gz1001")
+    assert fallback_calls == ["ws_0", "ws_1"]
+
+
+def test_desktop_api_lazy_paginated_overview_tabs_and_lazy_playbook_body(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("QZ_MCP_HOME", str(tmp_path / "mcp-home"))
+    monkeypatch.setenv("SHARED_CONTEXT_AGENT_HOME", str(tmp_path / "agent-home"))
+
+    broker_team = tmp_path / "bt-paged"
+    broker_token = "broker-token-paged-test"
+    broker_server = make_broker_server("127.0.0.1", 0, team_home=broker_team, token=broker_token)
+    broker_url = f"http://127.0.0.1:{broker_server.server_port}"
+    _start_server_thread(broker_server)
+
+    alice_home = tmp_path / "alice-paged-home"
+    bob_home = tmp_path / "bob-paged-home"
+    ws_alice = tmp_path / "paged_proj"
+    ws_alice.mkdir()
+    ws_bob = tmp_path / "bob_ws" / "paged_proj"
+    ws_bob.mkdir(parents=True)
+
+    alice_server = make_sidecar_server(
+        "127.0.0.1", 0, home=alice_home, team_home=tmp_path / "alice-t", token="alice-paged-own-tok"
+    )
+    _start_server_thread(alice_server)
+    write_runtime_config(
+        alice_home,
+        broker_url,
+        broker_token=broker_token,
+        owner_url=f"http://127.0.0.1:{alice_server.server_port}",
+        owner_token="alice-paged-own-tok",
+    )
+
+    alice = LocalSidecar(alice_home, tmp_path / "alice-t")
+    alice.state.register_identity("gz3001", team_id="default-team", display_name="策划甲", job_title="策划")
+    alice.refresh_identity_binding()
+    assert alice._register_owner_endpoint(alice.state.require_identity())["status"] == "ok"
+    alice.setup_identity("gz3001", display_name="策划甲", job_title="策划")
+    alice.state.enable_workspace(ws_alice, workspace_id="paged_proj")
+    assert (
+        alice.team.ensure_workspace_project(
+            workspace_id="paged_proj", display_name="分页性能测试项目", aliases=[], repo_fingerprints=[]
+        )["status"]
+        == "ok"
+    )
+
+    write_runtime_config(
+        bob_home,
+        broker_url,
+        broker_token=broker_token,
+        owner_url="",
+        owner_token="bob-paged-own-tok",
+    )
+    bob_server = make_sidecar_server(
+        "127.0.0.1", 0, home=bob_home, team_home=tmp_path / "bob-t", token="bob-paged-own-tok"
+    )
+    bob_base = f"http://127.0.0.1:{bob_server.server_port}"
+    _start_server_thread(bob_server)
+    write_runtime_config(
+        bob_home,
+        broker_url,
+        broker_token=broker_token,
+        owner_url=bob_base,
+        owner_token="bob-paged-own-tok",
+    )
+
+    try:
+        assert (
+            post_json(
+                f"{bob_base}/desktop/onboarding",
+                {"user_id": "gz3002", "display_name": "程序乙", "job_title": "程序"},
+                token="bob-paged-own-tok",
+            )["status"]
+            == "ok"
+        )
+        en = post_json(
+            f"{bob_base}/desktop/workspaces",
+            {"action": "enable", "workspace_path": str(ws_bob), "display_name": "分页性能测试项目"},
+            token="bob-paged-own-tok",
+        )
+        assert en["workspace"]["workspace_id"] == "paged_proj"
+
+        # Seed 4 playbooks with real bodies via Bob's Desktop API
+        projs = get_json(f"{bob_base}/desktop/team/projects", token="bob-paged-own-tok")
+        assert projs["status"] == "ok", projs
+        assert len(projs["projects"]) >= 1, projs
+        proj_key = projs["projects"][0]["id"]
+        real_pid = projs["projects"][0]["project_id"]
+
+        for idx in range(4):
+            kind = "guardrail" if idx == 0 else "workflow"
+            res = post_json(
+                f"{bob_base}/desktop/team/methods/action",
+                {
+                    "action": "create",
+                    "playbook": {
+                        "project_id": real_pid,
+                        "kind": kind,
+                        "status": "confirmed" if idx < 2 else "draft",
+                        "visibility": "project",
+                        "title": f"实战流程 #{idx + 1} {'导表避坑' if idx == 0 else '场景验证'}",
+                        "summary": f"简要步骤 #{idx + 1}",
+                        "tools_used": [f"Tools/RunStep{idx + 1}.py"],
+                        "skills_used": [f"skills/step-{idx + 1}/SKILL.md"],
+                        "body": f"## 详细步骤 {idx + 1}\n1. 运行 `Tools/RunStep{idx + 1}.py` 完成校验。\n",
+                    },
+                },
+                token="bob-paged-own-tok",
+            )
+            assert res["status"] == "ok", res
+
+        # Seed 2 handoffs to Bob so inbox pagination & summary_only are exercised
+        for idx in range(2):
+            draft = alice.create_work_intent(
+                command_id=f"cmd-paged-draft-{idx}",
+                workspace_path=str(ws_alice),
+                intent={
+                    "intent_type": "general_intent",
+                    "collaboration_mode": "handoff",
+                    "title": f"分页测试交接 #{idx + 1}",
+                    "problem": "排查列表卡顿",
+                    "goal": "确认分页生效",
+                    "next_action": f"检查第 {idx + 1} 项",
+                },
+            )
+            assert draft["status"] == "ok", draft
+            ho = alice.handoff_work_intent(
+                command_id=f"cmd-paged-ho-{idx}",
+                intent_id=draft["intent_id"],
+                recipients=[{"kind": "user", "ref": "gz3002"}],
+                expected_revision=int(draft["revision"]),
+                confirmed_by_user=True,
+            )
+            assert ho["status"] == "ok", ho
+
+        # 1. Overview endpoint aggregates lightweight counts + previews without full bodies
+        ov = get_json(f"{bob_base}/desktop/team/overview?project={proj_key}", token="bob-paged-own-tok")
+        assert ov["status"] == "ok", ov
+        cur = ov["current"]
+        assert cur is not None
+        assert cur["counts"]["methods"] == 4
+        assert cur["counts"]["confirmed_methods"] == 2
+        assert cur["counts"]["inbox_pending"] == 2
+        assert cur["counts"]["inbox_total"] == 2
+        assert len(cur["recent_inbox"]) == 2
+        assert all("body" not in it for it in cur["recent_items"])
+
+        # 2. Methods endpoint paginates, filters server-side, and omits body until /source read
+        p1 = get_json(f"{bob_base}/desktop/team/methods?project={proj_key}&limit=2&offset=0", token="bob-paged-own-tok")
+        assert p1["status"] == "ok"
+        assert len(p1["items"]) == 2
+        assert p1["total"] == 4
+        assert p1["has_more"] is True
+        assert p1["kind_counts"].get("guardrail") == 1
+        assert p1["kind_counts"].get("workflow") == 3
+        assert all("body" not in it for it in p1["items"])
+
+        p2 = get_json(f"{bob_base}/desktop/team/methods?project={proj_key}&limit=2&offset=2", token="bob-paged-own-tok")
+        assert p2["status"] == "ok"
+        assert len(p2["items"]) == 2
+        assert p2["has_more"] is False
+        assert {it["id"] for it in p1["items"]}.isdisjoint({it["id"] for it in p2["items"]})
+
+        filtered = get_json(
+            f"{bob_base}/desktop/team/methods?project={proj_key}&q={quote('导表避坑')}&limit=10",
+            token="bob-paged-own-tok",
+        )
+        assert filtered["status"] == "ok"
+        assert filtered["total"] == 1
+        target_item = filtered["items"][0]
+
+        # Lazy read of selected playbook body via /desktop/team/source
+        src = get_json(
+            f"{bob_base}/desktop/team/source?project={proj_key}&id={target_item['id']}&playbook_id={target_item['playbook_id']}",
+            token="bob-paged-own-tok",
+        )
+        assert src["status"] == "ok"
+        assert "RunStep1.py" in src["content"]
+
+        # 3. Docs, Designs, Members paginated endpoints respond cleanly with zero warnings
+        docs_p = get_json(f"{bob_base}/desktop/team/docs?project={proj_key}&limit=10&offset=0", token="bob-paged-own-tok")
+        assert docs_p["status"] == "ok", docs_p
+        assert docs_p["limit"] == 10
+        assert docs_p.get("warnings") == [], docs_p
+
+        designs_p = get_json(f"{bob_base}/desktop/team/designs?project={proj_key}&limit=10&offset=0", token="bob-paged-own-tok")
+        assert designs_p["status"] == "ok", designs_p
+        assert designs_p["limit"] == 10
+        assert designs_p.get("warnings") == [], designs_p
+
+        members_p = get_json(
+            f"{bob_base}/desktop/team/members?project={proj_key}&user=gz3002&kind=methods&limit=2&offset=0",
+            token="bob-paged-own-tok",
+        )
+        assert members_p["status"] == "ok"
+        assert len(members_p["items"]) == 2
+        assert members_p["has_more"] is True
+
+        # 4. Inbox pagination + summary_only
+        in_p1 = get_json(f"{bob_base}/desktop/team/inbox?limit=1&offset=0", token="bob-paged-own-tok")
+        assert in_p1["status"] == "ok"
+        assert len(in_p1["items"]) == 1
+        assert in_p1["total"] == 2
+        assert in_p1["pending_count"] == 2
+        assert in_p1["has_more"] is True
+
+        in_sum = get_json(f"{bob_base}/desktop/team/inbox?summary_only=1&limit=0", token="bob-paged-own-tok")
+        assert in_sum["status"] == "ok"
+        assert in_sum["items"] == []
+        assert in_sum["pending_count"] == 2
+
+        # 5. Changes summary_only avoids sending file payload
+        ch_sum = get_json(f"{bob_base}/desktop/team/changes?project={proj_key}&summary_only=1", token="bob-paged-own-tok")
+        assert ch_sum["status"] == "ok"
+        assert ch_sum.get("repos") == []
+        assert ch_sum.get("users") == []
+        assert "summary" in ch_sum
+    finally:
+        alice_server.shutdown()
+        alice_server.server_close()
+        bob_server.shutdown()
+        bob_server.server_close()
+        broker_server.shutdown()
+        broker_server.server_close()
+
+
+def test_markdown_vault_noop_sync_skips_write_transaction(tmp_path: Path, monkeypatch: Any) -> None:
+    import shared_context.central.markdown_vault as mv
+
+    vault = mv.MarkdownVault(tmp_path / "vault", vault_name="playbooks", sync_throttle_seconds=0.0)
+    vault.put(
+        doc_id="pb_sync_noop_1",
+        rel_path="proj/gz1001/noop__pb_sync_noop_1.md",
+        frontmatter={"title": "无变更同步测试", "project_id": "proj", "owner_user_id": "gz1001"},
+        body="## 步骤\n1. 测试。\n",
+    )
+
+    tx_calls = 0
+    orig_tx = mv.runtime_sqlite_transaction
+
+    def _counting_tx(*args: Any, **kwargs: Any) -> Any:
+        nonlocal tx_calls
+        tx_calls += 1
+        return orig_tx(*args, **kwargs)
+
+    monkeypatch.setattr(mv, "runtime_sqlite_transaction", _counting_tx)
+    delta = vault.sync_index(force=True)
+    assert delta == {"added": 0, "updated": 0, "removed": 0}
+    assert tx_calls == 0
+
+
+def test_desktop_inbox_bidirectional_sent_and_chain_jumping(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("QZ_MCP_HOME", str(tmp_path / "mcp-home"))
+    monkeypatch.setenv("SHARED_CONTEXT_AGENT_HOME", str(tmp_path / "agent-home"))
+
+    broker_team = tmp_path / "bt-chain"
+    broker_token = "broker-token-chain-test"
+    broker_server = make_broker_server("127.0.0.1", 0, team_home=broker_team, token=broker_token)
+    broker_url = f"http://127.0.0.1:{broker_server.server_port}"
+    _start_server_thread(broker_server)
+
+    alice_home = tmp_path / "alice-chain-home"
+    bob_home = tmp_path / "bob-chain-home"
+    ws_alice = tmp_path / "chain_proj"
+    ws_alice.mkdir()
+    ws_bob = tmp_path / "bob_ws" / "chain_proj"
+    ws_bob.mkdir(parents=True)
+
+    write_runtime_config(
+        alice_home, broker_url, broker_token=broker_token, owner_url="", owner_token="alice-chain-own-tok"
+    )
+    alice_server = make_sidecar_server(
+        "127.0.0.1", 0, home=alice_home, team_home=tmp_path / "alice-t", token="alice-chain-own-tok"
+    )
+    alice_base = f"http://127.0.0.1:{alice_server.server_port}"
+    _start_server_thread(alice_server)
+    write_runtime_config(
+        alice_home, broker_url, broker_token=broker_token, owner_url=alice_base, owner_token="alice-chain-own-tok"
+    )
+
+    write_runtime_config(
+        bob_home, broker_url, broker_token=broker_token, owner_url="", owner_token="bob-chain-own-tok"
+    )
+    bob_server = make_sidecar_server(
+        "127.0.0.1", 0, home=bob_home, team_home=tmp_path / "bob-t", token="bob-chain-own-tok"
+    )
+    bob_base = f"http://127.0.0.1:{bob_server.server_port}"
+    _start_server_thread(bob_server)
+    write_runtime_config(
+        bob_home, broker_url, broker_token=broker_token, owner_url=bob_base, owner_token="bob-chain-own-tok"
+    )
+
+    try:
+        assert (
+            post_json(
+                f"{alice_base}/desktop/onboarding",
+                {"user_id": "gz4001", "display_name": "张永安", "job_title": "主程"},
+                token="alice-chain-own-tok",
+            )["status"]
+            == "ok"
+        )
+        assert (
+            post_json(
+                f"{alice_base}/desktop/workspaces",
+                {"action": "enable", "workspace_path": str(ws_alice), "display_name": "链式协作测试项目"},
+                token="alice-chain-own-tok",
+            )["workspace"]["workspace_id"]
+            == "chain_proj"
+        )
+
+        assert (
+            post_json(
+                f"{bob_base}/desktop/onboarding",
+                {"user_id": "gz4002", "display_name": "乐言", "job_title": "程序"},
+                token="bob-chain-own-tok",
+            )["status"]
+            == "ok"
+        )
+        assert (
+            post_json(
+                f"{bob_base}/desktop/workspaces",
+                {"action": "enable", "workspace_path": str(ws_bob), "display_name": "链式协作测试项目"},
+                token="bob-chain-own-tok",
+            )["workspace"]["workspace_id"]
+            == "chain_proj"
+        )
+
+        alice_sidecar = LocalSidecar(alice_home, tmp_path / "alice-t")
+        bob_sidecar = LocalSidecar(bob_home, tmp_path / "bob-t")
+
+        # 1. Alice sends Handoff #1 to Bob
+        d1 = alice_sidecar.create_work_intent(
+            command_id="cmd-chain-d1",
+            workspace_path=str(ws_alice),
+            intent={
+                "intent_type": "general_intent",
+                "collaboration_mode": "handoff",
+                "title": "第一环：联调战斗数值",
+                "problem": "需要确认伤害公式",
+                "goal": "同步给乐言核对",
+                "next_action": "请检查技能倍率表",
+            },
+        )
+        assert d1["status"] == "ok", d1
+        h1 = alice_sidecar.handoff_work_intent(
+            command_id="cmd-chain-h1",
+            intent_id=d1["intent_id"],
+            recipients=[{"kind": "user", "ref": "gz4002"}],
+            expected_revision=int(d1["revision"]),
+            confirmed_by_user=True,
+        )
+        assert h1["status"] == "ok", h1
+        h1_id = str(h1["handoff_id"])
+
+        # Alice sees Handoff #1 under direction=sent and direction=all, while received_pending_count stays 0!
+        alice_sent = get_json(
+            f"{alice_base}/desktop/team/inbox?direction=sent", token="alice-chain-own-tok"
+        )
+        assert alice_sent["status"] == "ok", alice_sent
+        assert alice_sent["total"] == 1
+        assert alice_sent["received_pending_count"] == 0
+        assert alice_sent["direction_counts"] == {"all": 1, "received": 0, "sent": 1}
+        sent_item = alice_sent["items"][0]
+        assert sent_item["handoff_id"] == h1_id
+        assert sent_item["direction"] == "sent"
+        assert sent_item["is_sender"] is True
+        assert sent_item["is_recipient"] is False
+        assert sent_item["recipient_status"] == "pending"
+        assert sent_item["recipient_summary"] == {"total": 1, "pending": 1, "acknowledged": 0, "resolved": 0}
+        assert sent_item["recipients"][0]["user_id"] == "gz4002"
+        assert sent_item["recipients"][0]["display_name"] == "乐言"
+        assert sent_item["latest_reply"] is None
+
+        # Alice's overview badge count must stay 0 (own outgoing handoffs never count as unread!)
+        alice_ov = get_json(f"{alice_base}/desktop/team/overview", token="alice-chain-own-tok")
+        assert alice_ov["status"] == "ok", alice_ov
+        assert alice_ov["current"]["counts"]["inbox_pending"] == 0
+        assert alice_ov["current"]["counts"]["inbox_sent_total"] == 1
+
+        # 2. Bob replies to Handoff #1 via Desktop API
+        rep1 = post_json(
+            f"{bob_base}/desktop/team/inbox/reply",
+            {"handoff_id": h1_id, "summary": "已核对倍率，发现 2 处异常", "status_hint": "replied"},
+            token="bob-chain-own-tok",
+        )
+        assert rep1["status"] == "ok", rep1
+        rep1_id = str(rep1["reply_id"])
+
+        # 3. Bob sends follow-up Handoff #2 in the SAME thread back to Alice (chain!)
+        d2 = bob_sidecar.create_work_intent(
+            command_id="cmd-chain-d2",
+            workspace_path=str(ws_bob),
+            intent={
+                "intent_type": "general_intent",
+                "collaboration_mode": "collaborate",
+                "thread_id": h1_id,
+                "title": "第二环：附修复方案请确认",
+                "problem": "已定位异常配置",
+                "goal": "请主程拍板合入",
+                "next_action": "确认后我提交修复",
+            },
+        )
+        assert d2["status"] == "ok", d2
+        h2 = bob_sidecar.handoff_work_intent(
+            command_id="cmd-chain-h2",
+            intent_id=d2["intent_id"],
+            recipients=[{"kind": "user", "ref": "gz4001"}],
+            expected_revision=int(d2["revision"]),
+            confirmed_by_user=True,
+        )
+        assert h2["status"] == "ok", h2
+        h2_id = str(h2["handoff_id"])
+
+        # Alice queries direction=all + has_replies=1
+        alice_all = get_json(
+            f"{alice_base}/desktop/team/inbox?direction=all&has_replies=1",
+            token="alice-chain-own-tok",
+        )
+        assert alice_all["status"] == "ok", alice_all
+        assert alice_all["direction_counts"] == {"all": 2, "received": 1, "sent": 1}
+        assert alice_all["received_pending_count"] == 1
+        assert alice_all["replied_count"] == 2
+        by_hid = {it["handoff_id"]: it for it in alice_all["items"]}
+        assert set(by_hid) == {h1_id, h2_id}
+        assert by_hid[h1_id]["recipient_status"] == "acknowledged"
+        assert by_hid[h1_id]["thread_handoff_count"] == 2
+        assert by_hid[h1_id]["thread_reply_count"] == 1
+        assert by_hid[h1_id]["latest_reply"]["reply_id"] == rep1_id
+        assert by_hid[h1_id]["latest_reply"]["handoff_id"] == h1_id
+        assert by_hid[h1_id]["latest_reply"]["author_display_name"] == "乐言"
+
+        # 4. Alice opens Handoff #1 detail -> receives full chain (thread_handoffs + thread_replies + recipients)
+        detail1 = get_json(
+            f"{alice_base}/desktop/team/handoff/detail?handoff_id={h1_id}",
+            token="alice-chain-own-tok",
+        )
+        assert detail1["status"] == "ok", detail1
+        assert detail1["is_sender"] is True
+        assert detail1["is_recipient"] is False
+        assert detail1["direction"] == "sent"
+        assert detail1["recipient_status"] == "acknowledged"
+        assert detail1["recipients"][0]["status"] == "acknowledged"
+        assert [n["handoff_id"] for n in detail1["thread_handoffs"]] == [h1_id, h2_id]
+        assert detail1["thread_handoffs"][0]["is_current"] is True
+        assert detail1["thread_handoffs"][1]["is_current"] is False
+        assert len(detail1["thread_replies"]) == 1
+        assert detail1["thread_replies"][0]["reply_id"] == rep1_id
+        assert detail1["thread_replies"][0]["handoff_id"] == h1_id
+
+        # 5. Alice jumps to Handoff #2 detail and posts a follow-up reply resolving it
+        rep2 = post_json(
+            f"{alice_base}/desktop/team/inbox/reply",
+            {"handoff_id": h2_id, "summary": "方案确认没问题，直接提交吧", "status_hint": "resolved"},
+            token="alice-chain-own-tok",
+        )
+        assert rep2["status"] == "ok", rep2
+
+        detail2 = get_json(
+            f"{bob_base}/desktop/team/handoff/detail?handoff_id={h2_id}",
+            token="bob-chain-own-tok",
+        )
+        assert detail2["status"] == "ok", detail2
+        assert detail2["is_sender"] is True
+        assert detail2["recipient_status"] == "resolved"
+        assert [n["handoff_id"] for n in detail2["thread_handoffs"]] == [h1_id, h2_id]
+        assert len(detail2["thread_replies"]) == 2
+        assert [r["handoff_id"] for r in detail2["thread_replies"]] == [h1_id, h2_id]
+    finally:
+        alice_server.shutdown()
+        alice_server.server_close()
+        bob_server.shutdown()
+        bob_server.server_close()
+        broker_server.shutdown()
+        broker_server.server_close()
+
+
+

@@ -38,7 +38,21 @@ def test_sdk_v2_stdio_discovers_and_calls_consumer_tools(tmp_path: Path) -> None
             assert client.server_info.version == __version__
             listing = await client.list_tools()
             assert {tool.name for tool in listing.tools} == set(CONSUMER_MCP_TOOL_NAMES)
-            assert len(listing.tools) == 9
+            assert len(listing.tools) == 10
+
+            prompts_listing = await client.list_prompts()
+            assert {"help", "brief", "roleplay", "workflows", "conflict", "handoff"} <= {
+                prompt.name for prompt in prompts_listing.prompts
+            }
+
+            help_call = await client.call_tool(
+                "shared_context_help",
+                {"action": "overview", "workspace_path": str(tmp_path)},
+            )
+            assert not help_call.is_error
+            help_payload = json.loads(help_call.content[0].text)
+            assert help_payload["status"] == "ok"
+            assert len(help_payload["capabilities"]) >= 6
 
             consult = next(tool for tool in listing.tools if tool.name == "consult_context")
             assert consult.input_schema["type"] == "object"

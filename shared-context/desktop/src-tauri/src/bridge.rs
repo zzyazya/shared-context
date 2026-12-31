@@ -3,8 +3,24 @@ use crate::runtime::{read_sidecar_endpoint, resolve_runtime};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(35))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("HTTP_CLIENT_ERROR: {e}"))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
 
 pub async fn sidecar_request(
     method: &str,
@@ -20,11 +36,7 @@ pub async fn sidecar_request(
         format!("/{path}")
     };
     let url = format!("http://127.0.0.1:{port}{clean_path}");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(35))
-        .no_proxy()
-        .build()
-        .map_err(|e| format!("HTTP_CLIENT_ERROR: {e}"))?;
+    let client = shared_http_client()?;
 
     let req = match method.trim().to_uppercase().as_str() {
         "GET" => client.get(&url),
@@ -61,11 +73,7 @@ pub async fn sidecar_media_data_url(handoff_id: &str, media_id: &str) -> Result<
         encode_query_component(handoff_id),
         encode_query_component(media_id),
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .no_proxy()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = shared_http_client()?;
     let resp = client
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))

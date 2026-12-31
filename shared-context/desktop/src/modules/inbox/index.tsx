@@ -1,13 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDownLeft,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUpRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  CornerDownRight,
   ExternalLink,
   FileArchive,
   FileDiff,
   FolderOpen,
   Image as ImageIcon,
   Inbox,
+  Link2,
   MessageSquareReply,
   PackageOpen,
   Play,
@@ -15,6 +22,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  Users,
 } from "lucide-react";
 import {
   Badge,
@@ -31,10 +39,33 @@ import { ExcelDiffTable } from "@/components/workbench/ExcelDiffTable";
 import { MarkdownReader } from "@/components/workbench/MarkdownReader";
 import { SplitWorkspace } from "@/components/workbench/SplitWorkspace";
 import { api, fetchMediaDataUrl, openLocalPath } from "@/core/api";
+import { tabCache, useDebouncedValue } from "@/core/cache";
 import type { ModuleViewProps, WorkbenchModule } from "@/core/module-types";
-import type { BundlePreviewData, BundleProbeData, HandoffDetail } from "@/core/types";
+import type {
+  BundlePreviewData,
+  BundleProbeData,
+  HandoffDetail,
+  InboxItem,
+  InboxRecipientInfo,
+  ThreadHandoffNode,
+} from "@/core/types";
 import { useWorkbench } from "@/core/workbench-context";
 import { formatBytes, shortTime } from "@/lib/utils";
+
+const PAGE_SIZE = 30;
+const HANDOFF_ID_RE = /\bwork-handoff_[a-zA-Z0-9_-]{6,}\b/g;
+
+type DirectionFilter = "all" | "received" | "sent";
+type StatusFilter = "all" | "pending" | "acknowledged" | "resolved";
+
+interface InboxCacheSnapshot {
+  items: InboxItem[];
+  total: number;
+  hasMore: boolean;
+  counts: { all: number; pending: number; acknowledged: number; resolved: number; replied: number };
+  directionCounts: { all: number; received: number; sent: number };
+  receivedPendingCount: number;
+}
 
 const STATUS_META: Record<string, { label: string; tone: "warning" | "accent" | "success" | "neutral" }> = {
   pending: { label: "待处理", tone: "warning" },
@@ -49,11 +80,49 @@ const MODE_LABELS: Record<string, string> = {
   notify: "通知留言",
 };
 
+function formatRecipientsShort(recipients?: InboxRecipientInfo[]): string {
+  const list = recipients || [];
+  if (list.length === 0) return "未指定";
+  const names = list.map((r) => r.display_name || r.user_id).filter(Boolean);
+  if (names.length <= 2) return names.join("、");
+  return `${names.slice(0, 2).join("、")} 等 ${names.length} 人`;
+}
+
+function extractMentionedHandoffIds(text: string | undefined, excludeId: string): string[] {
+  if (!text) return [];
+  const matches = text.match(HANDOFF_ID_RE) || [];
+  const unique: string[] = [];
+  for (const id of matches) {
+    if (id !== excludeId && !unique.includes(id)) {
+      unique.push(id);
+    }
+  }
+  return unique;
+}
+
 function InboxView({ tab }: ModuleViewProps) {
-  const { bootstrap, inboxItems, loadingInbox, refreshInbox, notify } = useWorkbench();
-  const [filter, setFilter] = useState<"all" | "pending" | "acknowledged" | "resolved">("all");
+  const { bootstrap, inboxVersion, setInboxCounts, refreshInboxSummary, notify } = useWorkbench();
+  const initialDirection: DirectionFilter =
+    tab.params?.direction === "received" || tab.params?.direction === "sent"
+      ? tab.params.direction
+      : "all";
+  const [direction, setDirection] = useState<DirectionFilter>(initialDirection);
+  const [filter, setFilter] = useState<StatusFilter>("all");
+  const [hasRepliesOnly, setHasRepliesOnly] = useState(false);
   const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 280);
   const [selectedId, setSelectedId] = useState<string>(tab.params?.selected || "");
+  const [jumpHistory, setJumpHistory] = useState<string[]>([]);
+
+  const [items, setItems] = useState<InboxItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [counts, setCounts] = useState({ all: 0, pending: 0, acknowledged: 0, resolved: 0, replied: 0 });
+  const [directionCounts, setDirectionCounts] = useState({ all: 0, received: 0, sent: 0 });
+  const [receivedPendingCount, setReceivedPendingCount] = useState(0);
+  const [loadingInbox, setLoadingInbox] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const reqSeqRef = useRef(0);
 
   const [detail, setDetail] = useState<HandoffDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -67,8 +136,16 @@ function InboxView({ tab }: ModuleViewProps) {
 
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
   const [replyText, setReplyText] = useState("");
+  const [resolveOnReply, setResolveOnReply] = useState(false);
   const [sendingReply, setSendingReply] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState("");
+
+  // Reply focus / highlight refs for chain jumping
+  const pendingFocusReplyRef = useRef<string>(tab.params?.focusReply || "");
+  const [highlightedReplyId, setHighlightedReplyId] = useState<string>("");
+  const [focusTrigger, setFocusTrigger] = useState(0);
+  const replyRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const highlightTimerRef = useRef<number | null>(null);
 
   // CLI Launch controls
   const [launchAgent, setLaunchAgent] = useState("codex");
@@ -78,23 +155,174 @@ function InboxView({ tab }: ModuleViewProps) {
   const [autoReply, setAutoReply] = useState(false);
   const [launching, setLaunching] = useState(false);
 
-  useEffect(() => {
-    if (tab.params?.selected) setSelectedId(tab.params.selected);
-  }, [tab.params?.selected]);
+  const triggerHighlightReply = useCallback((replyId: string) => {
+    if (!replyId) return;
+    setHighlightedReplyId(replyId);
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedReplyId((cur) => (cur === replyId ? "" : cur));
+    }, 3200);
+  }, []);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return inboxItems.filter((item) => {
-      if (filter !== "all" && item.recipient_status !== filter) return false;
-      if (!q) return true;
-      return (
-        item.title.toLowerCase().includes(q) ||
-        item.sender.toLowerCase().includes(q) ||
-        (item.sender_display_name || "").toLowerCase().includes(q) ||
-        item.next_action.toLowerCase().includes(q)
-      );
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (tab.params?.direction === "all" || tab.params?.direction === "received" || tab.params?.direction === "sent") {
+      setDirection(tab.params.direction);
+    }
+  }, [tab.params?.direction]);
+
+  useEffect(() => {
+    if (tab.params?.focusReply) {
+      pendingFocusReplyRef.current = tab.params.focusReply;
+      setDetailTab("overview");
+      setFocusTrigger((n) => n + 1);
+    }
+    if (tab.params?.selected) {
+      setSelectedId(tab.params.selected);
+    }
+  }, [tab.params?.selected, tab.params?.focusReply]);
+
+  const jumpToHandoff = useCallback(
+    (targetHandoffId: string, focusReplyId?: string, pushHistory = true) => {
+      if (!targetHandoffId) return;
+      if (focusReplyId) {
+        pendingFocusReplyRef.current = focusReplyId;
+      }
+      setDetailTab("overview");
+      if (targetHandoffId === selectedId) {
+        if (focusReplyId) {
+          setFocusTrigger((n) => n + 1);
+        }
+        return;
+      }
+      if (pushHistory && selectedId) {
+        setJumpHistory((prev) => {
+          if (prev[prev.length - 1] === selectedId) return prev;
+          return [...prev.slice(-9), selectedId];
+        });
+      }
+      setSelectedId(targetHandoffId);
+    },
+    [selectedId],
+  );
+
+  const goBackHistory = useCallback(() => {
+    setJumpHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const previousId = prev[prev.length - 1];
+      setSelectedId(previousId);
+      return prev.slice(0, -1);
     });
-  }, [inboxItems, filter, search]);
+  }, []);
+
+  const cacheKey = useMemo(
+    () => `inbox:${direction}:${filter}:r${hasRepliesOnly ? 1 : 0}:${debouncedSearch.trim()}:v${inboxVersion}`,
+    [direction, filter, hasRepliesOnly, debouncedSearch, inboxVersion],
+  );
+
+  const loadInboxPage = useCallback(
+    async (offset: number, append: boolean, bypassCache = false) => {
+      if (!append && !bypassCache) {
+        const cached = tabCache.get<InboxCacheSnapshot>(cacheKey);
+        if (cached) {
+          setItems(cached.items);
+          setTotal(cached.total);
+          setHasMore(cached.hasMore);
+          setCounts(cached.counts);
+          setDirectionCounts(cached.directionCounts);
+          setReceivedPendingCount(cached.receivedPendingCount);
+          return;
+        }
+      }
+      const seq = ++reqSeqRef.current;
+      if (append) setLoadingMore(true);
+      else setLoadingInbox(true);
+      try {
+        const res = await api.teamInbox({
+          direction,
+          status: filter,
+          hasReplies: hasRepliesOnly,
+          q: debouncedSearch.trim(),
+          offset,
+          limit: PAGE_SIZE,
+        });
+        if (seq !== reqSeqRef.current) return;
+        if (res.status === "ok") {
+          const nextItems = append ? [...items, ...(res.items || [])] : res.items || [];
+          const deduped: InboxItem[] = [];
+          const seen = new Set<string>();
+          for (const it of nextItems) {
+            if (!seen.has(it.handoff_id)) {
+              seen.add(it.handoff_id);
+              deduped.push(it);
+            }
+          }
+          const nextTotal = res.total || deduped.length;
+          const nextHasMore = Boolean(res.has_more);
+          const nextCounts = {
+            all: res.total_all ?? nextTotal,
+            pending: res.pending_count ?? 0,
+            acknowledged: res.acknowledged_count ?? 0,
+            resolved: res.resolved_count ?? 0,
+            replied: res.replied_count ?? 0,
+          };
+          const nextDirCounts = {
+            all: res.direction_counts?.all ?? nextCounts.all,
+            received: res.direction_counts?.received ?? (direction === "received" ? nextCounts.all : 0),
+            sent: res.direction_counts?.sent ?? (direction === "sent" ? nextCounts.all : 0),
+          };
+          const nextReceivedPending = res.received_pending_count ?? (direction === "received" ? nextCounts.pending : 0);
+
+          setItems(deduped);
+          setTotal(nextTotal);
+          setHasMore(nextHasMore);
+          setCounts(nextCounts);
+          setDirectionCounts(nextDirCounts);
+          setReceivedPendingCount(nextReceivedPending);
+          setInboxCounts(
+            nextReceivedPending,
+            nextDirCounts.all,
+            direction === "all" && filter === "all" && !hasRepliesOnly && !debouncedSearch.trim()
+              ? deduped.slice(0, 6)
+              : undefined,
+          );
+          tabCache.set(cacheKey, {
+            items: deduped,
+            total: nextTotal,
+            hasMore: nextHasMore,
+            counts: nextCounts,
+            directionCounts: nextDirCounts,
+            receivedPendingCount: nextReceivedPending,
+          } satisfies InboxCacheSnapshot);
+        }
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoadingInbox(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [cacheKey, direction, debouncedSearch, filter, hasRepliesOnly, items, setInboxCounts],
+  );
+
+  useEffect(() => {
+    void loadInboxPage(0, false, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheKey]);
+
+  const refreshInbox = useCallback(async () => {
+    tabCache.deletePrefix("inbox:");
+    await Promise.all([loadInboxPage(0, false, true), refreshInboxSummary()]);
+  }, [loadInboxPage, refreshInboxSummary]);
+
+  const filtered = items;
 
   useEffect(() => {
     if (!selectedId && filtered.length > 0) {
@@ -112,6 +340,7 @@ function InboxView({ tab }: ModuleViewProps) {
     setBundle(null);
     setBundleProbe(null);
     setImageUrls({});
+    setResolveOnReply(false);
     setDetailTab("overview");
     try {
       const res = await api.teamHandoffDetail(handoffId);
@@ -120,7 +349,6 @@ function InboxView({ tab }: ModuleViewProps) {
         setAutoReply(
           res.collaboration_mode === "quick_query" || res.collaboration_mode === "collaborate",
         );
-        // Auto-load Change Bundle preview when attached!
         if (res.change_bundle || res.materials.some((m) => m.kind === "bundle")) {
           setLoadingBundle(true);
           try {
@@ -130,7 +358,6 @@ function InboxView({ tab }: ModuleViewProps) {
               if (preview.patches.length > 0) setBundleTab("patches");
               else if (preview.excel_diffs.length > 0) setBundleTab("excel");
               else setBundleTab("summary");
-              // Fire zero-pollution local git merge-file probe asynchronously (never blocks Diff paint!)
               setProbingBundle(true);
               void api
                 .teamBundleProbe(handoffId)
@@ -146,7 +373,6 @@ function InboxView({ tab }: ModuleViewProps) {
             setLoadingBundle(false);
           }
         }
-        // Load inline images securely via Rust IPC (Bearer token stays in Rust!)
         for (const m of res.materials) {
           if (m.kind === "image" && m.media_id) {
             void fetchMediaDataUrl(handoffId, m.media_id)
@@ -172,6 +398,19 @@ function InboxView({ tab }: ModuleViewProps) {
     void loadDetail(selectedId);
   }, [selectedId, loadDetail]);
 
+  // Execute deferred scroll & highlight when target reply renders in the detail pane
+  useEffect(() => {
+    const targetReplyId = pendingFocusReplyRef.current;
+    if (!targetReplyId || !detail || detailTab !== "overview") return;
+    const node = replyRefs.current[targetReplyId];
+    if (!node) return;
+    pendingFocusReplyRef.current = "";
+    window.requestAnimationFrame(() => {
+      node.scrollIntoView({ behavior: "smooth", block: "center" });
+      triggerHighlightReply(targetReplyId);
+    });
+  }, [detail, detailTab, focusTrigger, triggerHighlightReply]);
+
   const handleStatus = async (nextStatus: "acknowledged" | "resolved") => {
     if (!selectedId) return;
     setUpdatingStatus(nextStatus);
@@ -192,14 +431,22 @@ function InboxView({ tab }: ModuleViewProps) {
     if (!selectedId || !replyText.trim()) return;
     setSendingReply(true);
     try {
-      const res = await api.teamInboxReply({
+      const res = (await api.teamInboxReply({
         handoff_id: selectedId,
         summary: replyText.trim(),
         details: replyText.trim(),
-      });
+        status_hint: resolveOnReply ? "resolved" : "replied",
+      })) as { status?: string; reply_id?: string; error?: string; reason?: string };
       if (res.status === "ok") {
         setReplyText("");
-        notify("回复已发送给对方", "success");
+        setResolveOnReply(false);
+        if (res.reply_id) {
+          pendingFocusReplyRef.current = res.reply_id;
+        }
+        notify(
+          detail?.is_sender && !detail?.is_recipient ? "补充消息已发送给接收人" : "回复已发送给对方",
+          "success",
+        );
         await Promise.all([refreshInbox(), loadDetail(selectedId)]);
       } else {
         notify(String(res.error || res.reason || "发送回复失败"), "danger");
@@ -234,32 +481,135 @@ function InboxView({ tab }: ModuleViewProps) {
     }
   };
 
+  const myUserId = bootstrap?.identity.user_id || "";
+
+  const threadHandoffs = useMemo<ThreadHandoffNode[]>(
+    () => detail?.thread_handoffs || [],
+    [detail?.thread_handoffs],
+  );
+
+  const handoffById = useMemo(() => {
+    const map = new Map<string, ThreadHandoffNode>();
+    for (const node of threadHandoffs) {
+      map.set(node.handoff_id, node);
+    }
+    return map;
+  }, [threadHandoffs]);
+
+  // Unified chronological chain entries (interleaving sibling handoffs + all replies when chain has >1 handoff)
+  const chainTimeline = useMemo(() => {
+    if (!detail) return [];
+    type Entry =
+      | { kind: "handoff"; ts: string; key: string; node: ThreadHandoffNode }
+      | { kind: "reply"; ts: string; key: string; reply: HandoffDetail["thread_replies"][number] };
+
+    const list: Entry[] = [];
+    if (threadHandoffs.length > 1) {
+      for (const h of threadHandoffs) {
+        list.push({
+          kind: "handoff",
+          ts: h.created_at || "",
+          key: `h:${h.handoff_id}`,
+          node: h,
+        });
+      }
+    }
+    for (let i = 0; i < detail.thread_replies.length; i += 1) {
+      const r = detail.thread_replies[i];
+      list.push({
+        kind: "reply",
+        ts: r.created_at || "",
+        key: `r:${r.reply_id || i}`,
+        reply: r,
+      });
+    }
+    list.sort((a, b) => {
+      if (a.ts !== b.ts) return a.ts.localeCompare(b.ts);
+      if (a.kind !== b.kind) return a.kind === "handoff" ? -1 : 1;
+      return a.key.localeCompare(b.key);
+    });
+    return list;
+  }, [detail, threadHandoffs]);
+
+  const mentionedInSections = useMemo(() => {
+    if (!detail) return [];
+    const found: string[] = [];
+    for (const sec of detail.sections) {
+      for (const id of extractMentionedHandoffIds(sec.content, detail.handoff_id)) {
+        if (!found.includes(id)) found.push(id);
+      }
+    }
+    return found;
+  }, [detail]);
+
   const leftPane = (
     <>
       <div className="p-3 border-b border-[var(--border)] space-y-2.5">
+        {/* Direction segmented switcher: 全部 / 同步给我 / 我发出的 */}
+        <div className="grid grid-cols-3 rounded-lg border border-[var(--border)] bg-[var(--sidebar)] p-0.5 gap-0.5">
+          {(
+            [
+              { key: "all", label: "全部", count: directionCounts.all, icon: Inbox },
+              { key: "received", label: "同步给我", count: directionCounts.received, icon: ArrowDownLeft },
+              { key: "sent", label: "我发出的", count: directionCounts.sent, icon: ArrowUpRight },
+            ] as const
+          ).map((tabItem) => {
+            const Icon = tabItem.icon;
+            const active = direction === tabItem.key;
+            return (
+              <button
+                key={tabItem.key}
+                type="button"
+                onClick={() => setDirection(tabItem.key)}
+                className={`relative flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-md text-xs cursor-pointer transition-colors ${
+                  active
+                    ? "bg-[var(--surface)] text-[var(--text)] font-medium shadow-xs"
+                    : "text-[var(--text-muted)] hover:text-[var(--text)]"
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{tabItem.label}</span>
+                <span className="font-mono text-[11px] opacity-80">({tabItem.count})</span>
+                {tabItem.key === "received" && receivedPendingCount > 0 && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0"
+                    title={`${receivedPendingCount} 条待处理`}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
         <div className="flex items-center gap-2">
           <div className="relative flex-1">
             <Search className="w-4 h-4 text-[var(--text-muted)] absolute left-2.5 top-2.5" />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索同步标题、发送人…"
+              placeholder="搜索标题、发送人、接收人、回复…"
               className="pl-9 h-8.5"
             />
           </div>
-          <Button size="xs" variant="ghost" onClick={() => void refreshInbox()} title="刷新收件箱">
+          <Button size="xs" variant="ghost" onClick={() => void refreshInbox()} title="刷新列表">
             <RefreshCw className="w-4 h-4" />
           </Button>
         </div>
-        <div className="flex items-center gap-1">
+
+        <div className="flex items-center gap-1 flex-wrap">
           {(["all", "pending", "acknowledged", "resolved"] as const).map((f) => {
-            const labels = { all: "全部", pending: "待处理", acknowledged: "已确认", resolved: "已解决" };
+            const labels = {
+              all: `全部 (${counts.all})`,
+              pending: `待处理 (${counts.pending})`,
+              acknowledged: `已确认 (${counts.acknowledged})`,
+              resolved: `已解决 (${counts.resolved})`,
+            };
             return (
               <button
                 key={f}
                 type="button"
                 onClick={() => setFilter(f)}
-                className={`px-2.5 py-1 rounded-md text-xs cursor-pointer transition-colors ${
+                className={`px-2 py-1 rounded-md text-xs cursor-pointer transition-colors ${
                   filter === f
                     ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
                     : "text-[var(--text-muted)] hover:text-[var(--text)]"
@@ -269,84 +619,249 @@ function InboxView({ tab }: ModuleViewProps) {
               </button>
             );
           })}
+          <button
+            type="button"
+            onClick={() => setHasRepliesOnly((v) => !v)}
+            className={`px-2 py-1 rounded-md text-xs cursor-pointer transition-colors inline-flex items-center gap-1 ${
+              hasRepliesOnly
+                ? "bg-emerald-500/15 text-emerald-400 font-medium"
+                : "text-[var(--text-muted)] hover:text-[var(--text)]"
+            }`}
+            title="只看有回传/回复的记录"
+          >
+            <MessageSquareReply className="w-3 h-3" />
+            有回复 ({counts.replied})
+          </button>
         </div>
       </div>
 
       <div className="flex-1 overflow-y-auto divide-y divide-[var(--border)]">
-        {loadingInbox && inboxItems.length === 0 ? (
-          <Spinner label="加载收件箱…" />
+        {loadingInbox && filtered.length === 0 ? (
+          <Spinner label="按页加载同步记录…" />
         ) : filtered.length === 0 ? (
-          <EmptyState icon={<Inbox className="w-8 h-8" />} title="暂无匹配的同步记录" />
+          <EmptyState
+            icon={<Inbox className="w-8 h-8" />}
+            title={
+              direction === "sent"
+                ? "暂无我发出的同步记录"
+                : hasRepliesOnly
+                  ? "暂无包含回复的同步记录"
+                  : "暂无匹配的同步记录"
+            }
+          />
         ) : (
-          filtered.map((item) => {
-            const active = item.handoff_id === selectedId;
-            const st = STATUS_META[item.recipient_status] || { label: item.recipient_status, tone: "neutral" as const };
-            return (
-              <button
-                key={item.handoff_id}
-                type="button"
-                onClick={() => setSelectedId(item.handoff_id)}
-                className={`relative w-full text-left px-4 py-3.5 cursor-pointer transition-colors ${
-                  active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
-                }`}
-              >
-                {active && (
-                  <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[var(--accent)]" />
-                )}
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    {item.recipient_status === "pending" && (
-                      <span className="w-2 h-2 rounded-full bg-[var(--accent)] shrink-0" />
-                    )}
-                    <span className="text-[14px] font-medium text-[var(--text)] truncate">{item.title}</span>
-                  </div>
-                  <span className="text-xs font-mono text-[var(--text-muted)] shrink-0">{item.date.slice(5)}</span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                  <Badge tone={st.tone}>{st.label}</Badge>
-                  <Badge tone="neutral">{MODE_LABELS[item.collaboration_mode] || item.collaboration_mode}</Badge>
-                  {item.has_change_bundle && (
-                    <Badge tone="accent">
-                      <FileDiff className="w-3 h-3" /> 变更包
-                    </Badge>
+          <>
+            {filtered.map((item) => {
+              const active = item.handoff_id === selectedId;
+              const isSentOnly = item.direction === "sent";
+              const isBoth = item.direction === "both";
+              const st = STATUS_META[item.recipient_status] || {
+                label: item.recipient_status,
+                tone: "neutral" as const,
+              };
+              const recSum = item.recipient_summary;
+              const handledCount = recSum ? recSum.acknowledged + recSum.resolved : 0;
+              const multiSentLabel =
+                isSentOnly && recSum && recSum.total > 1
+                  ? recSum.resolved === recSum.total
+                    ? `全部已解决 (${recSum.total}/${recSum.total})`
+                    : handledCount > 0
+                      ? `已处理 ${handledCount}/${recSum.total}`
+                      : `待处理 0/${recSum.total}`
+                  : st.label;
+
+              const replyTotal = item.thread_reply_count ?? item.reply_count ?? 0;
+              const chainNodes = item.thread_handoff_count ?? 1;
+              const activityTime = (item.last_activity_at || item.date || "")
+                .slice(5, 16)
+                .replace("T", " ");
+              const showUnreadDot = Boolean(item.is_recipient !== false && !isSentOnly && item.recipient_status === "pending");
+
+              return (
+                <div
+                  key={item.handoff_id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => jumpToHandoff(item.handoff_id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      jumpToHandoff(item.handoff_id);
+                    }
+                  }}
+                  className={`relative w-full text-left px-4 py-3.5 cursor-pointer transition-colors outline-none ${
+                    active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[var(--accent)]" />
                   )}
-                  <span className="text-xs text-[var(--text-muted)] ml-auto truncate">
-                    {item.sender_display_name || item.sender}
-                  </span>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {showUnreadDot && (
+                        <span className="w-2 h-2 rounded-full bg-[var(--accent)] shrink-0" />
+                      )}
+                      <span
+                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10.5px] font-medium shrink-0 ${
+                          isSentOnly
+                            ? "bg-sky-500/15 text-sky-400"
+                            : isBoth
+                              ? "bg-violet-500/15 text-violet-400"
+                              : "bg-emerald-500/12 text-emerald-400"
+                        }`}
+                      >
+                        {isSentOnly ? (
+                          <>
+                            <ArrowUpRight className="w-3 h-3" /> 我发出
+                          </>
+                        ) : isBoth ? (
+                          "自发自收"
+                        ) : (
+                          <>
+                            <ArrowDownLeft className="w-3 h-3" /> 收到
+                          </>
+                        )}
+                      </span>
+                      <span className="text-[14px] font-medium text-[var(--text)] truncate">
+                        {item.title}
+                      </span>
+                    </div>
+                    <span className="text-xs font-mono text-[var(--text-muted)] shrink-0">
+                      {activityTime}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                    <Badge tone={st.tone}>{multiSentLabel}</Badge>
+                    <Badge tone="neutral">
+                      {MODE_LABELS[item.collaboration_mode] || item.collaboration_mode}
+                    </Badge>
+                    {item.has_change_bundle && (
+                      <Badge tone="accent">
+                        <FileDiff className="w-3 h-3" /> 变更包
+                      </Badge>
+                    )}
+                    {chainNodes > 1 && (
+                      <Badge tone="accent">
+                        <Link2 className="w-3 h-3" /> 链 ×{chainNodes}
+                      </Badge>
+                    )}
+                    {replyTotal > 0 && (
+                      <Badge tone="success">
+                        <MessageSquareReply className="w-3 h-3" /> {replyTotal}
+                      </Badge>
+                    )}
+                    <span className="text-xs text-[var(--text-muted)] ml-auto truncate max-w-[160px]">
+                      {isSentOnly
+                        ? `发给 ${formatRecipientsShort(item.recipients)}`
+                        : `来自 ${item.sender_display_name || item.sender}`}
+                    </span>
+                  </div>
+
+                  {item.next_action && (
+                    <p
+                      className={`text-[13px] text-[var(--text-muted)] mt-1.5 leading-relaxed ${
+                        item.latest_reply ? "line-clamp-1" : "line-clamp-2"
+                      }`}
+                    >
+                      {item.next_action}
+                    </p>
+                  )}
+
+                  {item.latest_reply && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        jumpToHandoff(
+                          item.latest_reply?.handoff_id || item.handoff_id,
+                          item.latest_reply?.reply_id,
+                        );
+                      }}
+                      className="mt-2 w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)]/80 hover:border-[var(--accent)]/60 hover:bg-[var(--surface)] text-left transition-colors cursor-pointer group"
+                      title="点击直达该条回复"
+                    >
+                      <CornerDownRight className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="text-[11.5px] font-medium text-[var(--text-secondary)] shrink-0">
+                        {item.latest_reply.author_display_name || item.latest_reply.author_user_id}：
+                      </span>
+                      <span className="text-[11.5px] text-[var(--text-muted)] truncate flex-1">
+                        {item.latest_reply.summary}
+                      </span>
+                      <span className="text-[11px] text-[var(--accent)] opacity-80 group-hover:opacity-100 inline-flex items-center gap-0.5 shrink-0">
+                        跳转
+                        <ArrowUpRight className="w-3 h-3" />
+                      </span>
+                    </button>
+                  )}
                 </div>
-                {item.next_action && (
-                  <p className="text-[13px] text-[var(--text-muted)] line-clamp-2 mt-1.5 leading-relaxed">
-                    {item.next_action}
-                  </p>
-                )}
-              </button>
-            );
-          })
+              );
+            })}
+            {hasMore && (
+              <div className="p-3 flex justify-center bg-[var(--surface-subtle)]/30">
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  loading={loadingMore}
+                  onClick={() => void loadInboxPage(filtered.length, true, true)}
+                >
+                  <ChevronDown className="w-3.5 h-3.5" /> 加载更多（已显示 {filtered.length} / {total}）
+                </Button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </>
   );
 
-  const isActionable = detail && detail.collaboration_mode !== "notify";
+  const isActionable = Boolean(
+    detail && detail.collaboration_mode !== "notify" && detail.is_recipient !== false,
+  );
+  const isSentOnlyDetail = Boolean(detail && detail.is_sender && !detail.is_recipient);
+  const detailRecipients = detail?.recipients || [];
+  const latestThreadReply =
+    detail && detail.thread_replies.length > 0
+      ? detail.thread_replies[detail.thread_replies.length - 1]
+      : null;
 
   const rightPane = !selectedId ? (
     <EmptyState
       icon={<Inbox className="w-8 h-8" />}
       title="选择一条同步记录查看详情"
-      description="支持直接审阅对方打包的代码 Patch、Excel 配表差异，并一键启动本地 Agent 接手处理。"
+      description="支持查看「同步给我」与「我发出的」完整双向协作链、接收人进度、代码变更包 Diff，并可点击任意回复或节点链式跳转。"
     />
   ) : loadingDetail ? (
-    <Spinner label="加载交接详情与变更包…" />
+    <Spinner label="加载交接详情与协作链…" />
   ) : !detail ? (
     <EmptyState title="无法读取该交接记录" />
   ) : (
     <div className="h-full overflow-y-auto px-8 py-6">
       <div className="max-w-5xl mx-auto space-y-5 pb-12">
+        {/* Back button when user jumped from another handoff node */}
+        {jumpHistory.length > 0 && (
+          <div className="flex items-center justify-between gap-2">
+            <Button size="xs" variant="ghost" onClick={goBackHistory}>
+              <ArrowLeft className="w-3.5 h-3.5" /> 返回上一个交接节点
+            </Button>
+            <span className="text-[11.5px] text-[var(--text-muted)]">
+              跳转路径深度：{jumpHistory.length}
+            </span>
+          </div>
+        )}
+
         {/* Title & Status Bar */}
         <div className="space-y-2 border-b border-[var(--border)] pb-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2 mb-2">
+                <Badge tone={isSentOnlyDetail ? "accent" : "neutral"}>
+                  {isSentOnlyDetail
+                    ? "我发出"
+                    : detail.direction === "both"
+                      ? "自发自收"
+                      : "同步给我"}
+                </Badge>
                 <Badge tone={(STATUS_META[detail.recipient_status] || STATUS_META.pending).tone}>
                   {(STATUS_META[detail.recipient_status] || STATUS_META.pending).label}
                 </Badge>
@@ -357,39 +872,176 @@ function InboxView({ tab }: ModuleViewProps) {
                   {detail.handoff_id}
                 </span>
               </div>
-              <h2 className="text-[20px] font-semibold text-[var(--text)] selectable leading-snug">{detail.title}</h2>
-              <div className="text-[13px] text-[var(--text-muted)] mt-1.5">
-                发送人：<span className="text-[var(--text-secondary)] font-medium">{detail.sender_display_name || detail.sender_user_id}</span>
-                {" · "}
-                {shortTime(detail.created_at)}
+              <h2 className="text-[20px] font-semibold text-[var(--text)] selectable leading-snug">
+                {detail.title}
+              </h2>
+              <div className="text-[13px] text-[var(--text-muted)] mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span>
+                  发送人：
+                  <span className="text-[var(--text-secondary)] font-medium">
+                    {detail.sender_display_name || detail.sender_user_id}
+                  </span>
+                </span>
+                {detailRecipients.length > 0 && (
+                  <>
+                    <ArrowRight className="w-3.5 h-3.5 inline text-[var(--text-muted)]" />
+                    <span>
+                      接收人：
+                      <span className="text-[var(--text-secondary)] font-medium">
+                        {formatRecipientsShort(detailRecipients)}
+                      </span>
+                    </span>
+                  </>
+                )}
+                <span>·</span>
+                <span>{shortTime(detail.created_at)}</span>
               </div>
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {detail.recipient_status !== "acknowledged" && detail.recipient_status !== "resolved" && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  loading={updatingStatus === "acknowledged"}
-                  onClick={() => void handleStatus("acknowledged")}
-                >
-                  <Check className="w-3.5 h-3.5" /> 确认接收
-                </Button>
-              )}
-              {detail.recipient_status !== "resolved" && (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={updatingStatus === "resolved"}
-                  onClick={() => void handleStatus("resolved")}
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" /> 标记已解决
-                </Button>
-              )}
-            </div>
+
+            {detail.is_recipient !== false && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                {detail.recipient_status !== "acknowledged" &&
+                  detail.recipient_status !== "resolved" && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={updatingStatus === "acknowledged"}
+                      onClick={() => void handleStatus("acknowledged")}
+                    >
+                      <Check className="w-3.5 h-3.5" /> 确认接收
+                    </Button>
+                  )}
+                {detail.recipient_status !== "resolved" && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={updatingStatus === "resolved"}
+                    onClick={() => void handleStatus("resolved")}
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" /> 标记已解决
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* One-click CLI Launch Bar */}
+        {/* Recipient Status Tracking Card (essential for sent & multi-recipient handoffs) */}
+        {detailRecipients.length > 0 && (detail.is_sender || detailRecipients.length > 1) && (
+          <Card className="p-4 bg-[var(--surface)] space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-[var(--text)] flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5 text-sky-400" />
+                接收人处理进度 ({detailRecipients.length} 人)
+              </div>
+              {detail.recipient_summary && (
+                <div className="flex items-center gap-1.5 text-[11.5px]">
+                  <Badge tone="success">已解决 {detail.recipient_summary.resolved}</Badge>
+                  <Badge tone="accent">已确认 {detail.recipient_summary.acknowledged}</Badge>
+                  <Badge tone="warning">待处理 {detail.recipient_summary.pending}</Badge>
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {detailRecipients.map((rec) => {
+                const st = STATUS_META[rec.status] || STATUS_META.pending;
+                return (
+                  <div
+                    key={rec.user_id}
+                    className="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--sidebar)] text-xs"
+                    title={rec.note || undefined}
+                  >
+                    <span className="font-medium text-[var(--text)]">
+                      {rec.display_name || rec.user_id}
+                    </span>
+                    <Badge tone={st.tone}>{st.label}</Badge>
+                    {rec.updated_at && (
+                      <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                        {shortTime(rec.updated_at)}
+                      </span>
+                    )}
+                    {rec.note && (
+                      <span className="text-[11px] text-[var(--text-muted)] max-w-[200px] truncate">
+                        · {rec.note}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </Card>
+        )}
+
+        {/* Interactive Chain Strip (when thread has multiple handoffs or replies) */}
+        {(threadHandoffs.length > 1 || detail.thread_replies.length > 0) && (
+          <Card className="p-3.5 bg-[var(--surface)] border-[var(--accent)]/30 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text)]">
+                <Link2 className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <span>协作链</span>
+                <Badge tone="neutral">
+                  {Math.max(1, threadHandoffs.length)} 节点 · {detail.thread_replies.length} 条回传
+                </Badge>
+                <span className="text-[11px] font-mono text-[var(--text-muted)] hidden sm:inline">
+                  thread: {detail.thread_id}
+                </span>
+              </div>
+              {latestThreadReply?.reply_id && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() =>
+                    jumpToHandoff(
+                      latestThreadReply.handoff_id || detail.handoff_id,
+                      latestThreadReply.reply_id,
+                    )
+                  }
+                >
+                  <CornerDownRight className="w-3.5 h-3.5" /> 跳到最新回复
+                </Button>
+              )}
+            </div>
+
+            {threadHandoffs.length > 1 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                {threadHandoffs.map((node, idx) => {
+                  const isCurrent = node.handoff_id === detail.handoff_id;
+                  const st = STATUS_META[node.recipient_status] || STATUS_META.pending;
+                  return (
+                    <React.Fragment key={node.handoff_id}>
+                      {idx > 0 && (
+                        <ArrowRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => jumpToHandoff(node.handoff_id)}
+                        className={`shrink-0 max-w-[240px] text-left px-2.5 py-1.5 rounded-lg border text-xs transition-colors cursor-pointer ${
+                          isCurrent
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text)]"
+                            : "border-[var(--border)] bg-[var(--sidebar)] hover:border-[var(--accent)]/60 text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-[10.5px] opacity-75">#{idx + 1}</span>
+                          <span className="font-medium truncate">{node.title}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          <span className="truncate">
+                            {node.sender_display_name || node.sender_user_id} →{" "}
+                            {formatRecipientsShort(node.recipients)}
+                          </span>
+                          <span className="shrink-0">· {st.label}</span>
+                        </div>
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+        )}
+
+        {/* One-click CLI Launch Bar (only for actionable received handoffs) */}
         {isActionable && (
           <Card className="p-3.5 bg-[var(--surface)] border-[var(--accent)]/30">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -435,7 +1087,7 @@ function InboxView({ tab }: ModuleViewProps) {
           </Card>
         )}
 
-        {/* Segmented detail switcher when Bundle or Attachments exist (avoids giant multi-screen scroll) */}
+        {/* Segmented detail switcher when Bundle or Attachments exist */}
         {(() => {
           const hasBundle = Boolean(loadingBundle || bundle || detail.change_bundle);
           const extraMedia = detail.materials.filter((m) => m.kind !== "bundle");
@@ -491,7 +1143,7 @@ function InboxView({ tab }: ModuleViewProps) {
                 </div>
               )}
 
-              {/* Compact bundle callout banner on Overview tab so users notice attached diffs immediately */}
+              {/* Compact bundle callout banner on Overview tab */}
               {detailTab === "overview" && hasBundle && (
                 <Card className="px-4 py-3 border-[var(--accent)]/35 bg-[var(--accent-soft)]/35 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 text-[13.5px]">
@@ -533,7 +1185,6 @@ function InboxView({ tab }: ModuleViewProps) {
                     <Spinner label="正在下载并解包变更包（提取 Git 补丁与 Excel 差异）…" />
                   ) : bundle ? (
                     <div>
-                      {/* S2 Zero-Pollution Local Git Merge-File Dry-Run Traffic Light */}
                       <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-subtle)]/50 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -768,7 +1419,7 @@ function InboxView({ tab }: ModuleViewProps) {
                 </Card>
               )}
 
-              {/* Tab 1: Structured Sections + Thread Replies */}
+              {/* Tab 1: Structured Sections + Unified Chain & Replies Timeline */}
               {detailTab === "overview" && (
                 <>
                   <Card className="divide-y divide-[var(--border)] overflow-hidden">
@@ -786,43 +1437,241 @@ function InboxView({ tab }: ModuleViewProps) {
                         />
                       </div>
                     ))}
-                  </Card>
-
-                  <Card className="overflow-hidden">
-                    <div className="px-5 py-3 border-b border-[var(--border)] bg-[var(--surface-subtle)]/50 text-sm font-semibold flex items-center gap-2">
-                      <MessageSquareReply className="w-4 h-4 text-[var(--accent)]" />
-                      协作回传记录 ({detail.thread_replies.length})
-                    </div>
-                    {detail.thread_replies.length > 0 && (
-                      <div className="divide-y divide-[var(--border)]">
-                        {detail.thread_replies.map((r, i) => (
-                          <div key={r.reply_id || i} className="p-5 space-y-2">
-                            <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-                              <span className="font-medium text-[var(--text-secondary)]">
-                                {r.author_display_name || r.author_user_id || "成员"}
-                                {r.execution_agent ? ` · via ${r.execution_agent}` : ""}
-                              </span>
-                              <span className="font-mono">{shortTime(r.created_at)}</span>
-                            </div>
-                            <MarkdownReader
-                              content={r.details || r.summary || ""}
-                              showToc={false}
-                              showModeToggle={false}
-                              compact
-                              onCopied={() => notify("代码已复制", "success")}
-                            />
-                          </div>
+                    {mentionedInSections.length > 0 && (
+                      <div className="px-5 py-3 bg-[var(--surface-subtle)]/40 flex flex-wrap items-center gap-2 text-xs">
+                        <span className="text-[var(--text-muted)] inline-flex items-center gap-1">
+                          <Link2 className="w-3.5 h-3.5" /> 正文提及的关联交接：
+                        </span>
+                        {mentionedInSections.map((refId) => (
+                          <button
+                            key={refId}
+                            type="button"
+                            onClick={() => jumpToHandoff(refId)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)]/50 text-[var(--accent)] hover:bg-[var(--accent-soft)] font-mono cursor-pointer transition-colors"
+                          >
+                            {refId}
+                            <ArrowUpRight className="w-3 h-3" />
+                          </button>
                         ))}
                       </div>
                     )}
+                  </Card>
+
+                  {/* Chain Timeline & Replies */}
+                  <Card className="overflow-hidden">
+                    <div className="px-5 py-3 border-b border-[var(--border)] bg-[var(--surface-subtle)]/50 text-sm font-semibold flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <MessageSquareReply className="w-4 h-4 text-[var(--accent)]" />
+                        <span>
+                          {threadHandoffs.length > 1
+                            ? `协作链与回传记录 (${threadHandoffs.length} 节点 · ${detail.thread_replies.length} 回复)`
+                            : `协作回传记录 (${detail.thread_replies.length})`}
+                        </span>
+                      </div>
+                      {detail.thread_replies.length === 0 && isSentOnlyDetail && (
+                        <span className="text-xs font-normal text-[var(--text-muted)]">
+                          暂未收到对方回传
+                        </span>
+                      )}
+                    </div>
+
+                    {chainTimeline.length > 0 ? (
+                      <div className="p-5">
+                        <div className="relative pl-6 space-y-4 before:content-[''] before:absolute before:left-[9px] before:top-2 before:bottom-2 before:w-[2px] before:bg-[var(--border)]">
+                          {chainTimeline.map((entry) => {
+                            if (entry.kind === "handoff") {
+                              const node = entry.node;
+                              const isCurrent = node.handoff_id === detail.handoff_id;
+                              const st = STATUS_META[node.recipient_status] || STATUS_META.pending;
+                              return (
+                                <div key={entry.key} className="relative">
+                                  <span
+                                    className={`absolute -left-6 top-3 w-5 h-5 rounded-full border-2 flex items-center justify-center ${
+                                      isCurrent
+                                        ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                                        : "border-[var(--border-strong)] bg-[var(--surface)] text-[var(--text-muted)]"
+                                    }`}
+                                  >
+                                    <Link2 className="w-2.5 h-2.5" />
+                                  </span>
+                                  <div
+                                    className={`rounded-xl border p-3.5 transition-colors ${
+                                      isCurrent
+                                        ? "border-[var(--accent)]/60 bg-[var(--accent-soft)]/30"
+                                        : "border-[var(--border)] bg-[var(--sidebar)] hover:border-[var(--accent)]/50"
+                                    }`}
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                        <Badge tone={isCurrent ? "accent" : "neutral"}>
+                                          {isCurrent ? "当前交接" : "链上交接"}
+                                        </Badge>
+                                        <Badge tone={st.tone}>{st.label}</Badge>
+                                        {node.has_change_bundle && (
+                                          <Badge tone="accent">
+                                            <FileDiff className="w-3 h-3" /> 变更包
+                                          </Badge>
+                                        )}
+                                        <span className="text-[13px] font-medium text-[var(--text)] truncate">
+                                          {node.title}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-2 shrink-0">
+                                        <span className="text-xs font-mono text-[var(--text-muted)]">
+                                          {shortTime(node.created_at)}
+                                        </span>
+                                        {!isCurrent && (
+                                          <Button
+                                            size="xs"
+                                            variant="secondary"
+                                            onClick={() => jumpToHandoff(node.handoff_id)}
+                                          >
+                                            切换查看 <ArrowUpRight className="w-3 h-3" />
+                                          </Button>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="text-xs text-[var(--text-muted)] mt-1.5">
+                                      {node.sender_display_name || node.sender_user_id} →{" "}
+                                      {formatRecipientsShort(node.recipients)}
+                                      {node.next_action ? ` · ${node.next_action}` : ""}
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            }
+
+                            const r = entry.reply;
+                            const rid = r.reply_id || entry.key;
+                            const isHighlighted = Boolean(rid && highlightedReplyId === rid);
+                            const isOwnReply = Boolean(myUserId && r.author_user_id === myUserId);
+                            const replyHandoffId = r.handoff_id || detail.handoff_id;
+                            const belongsToOtherHandoff = replyHandoffId !== detail.handoff_id;
+                            const parentNode = handoffById.get(replyHandoffId);
+                            const mentionedIds = extractMentionedHandoffIds(
+                              `${r.summary || ""}\n${r.details || ""}`,
+                              detail.handoff_id,
+                            );
+
+                            return (
+                              <div
+                                key={entry.key}
+                                ref={(el) => {
+                                  if (r.reply_id) {
+                                    replyRefs.current[r.reply_id] = el;
+                                  }
+                                }}
+                                className="relative"
+                              >
+                                <span
+                                  className={`absolute -left-6 top-3.5 w-5 h-5 rounded-full border-2 flex items-center justify-center ${
+                                    isHighlighted
+                                      ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                                      : "border-emerald-500/60 bg-[var(--surface)] text-emerald-400"
+                                  }`}
+                                >
+                                  <MessageSquareReply className="w-2.5 h-2.5" />
+                                </span>
+                                <div
+                                  className={`rounded-xl border p-4 space-y-2 transition-all ${
+                                    isHighlighted
+                                      ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/40 bg-[var(--accent-soft)]/35"
+                                      : "border-[var(--border)] bg-[var(--surface)]"
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="font-medium text-[var(--text)]">
+                                        {r.author_display_name || r.author_user_id || "成员"}
+                                      </span>
+                                      {isOwnReply && <Badge tone="neutral">我</Badge>}
+                                      {r.execution_agent && (
+                                        <Badge tone="accent">via {r.execution_agent}</Badge>
+                                      )}
+                                      {r.status_hint === "resolved" && (
+                                        <Badge tone="success">已解决</Badge>
+                                      )}
+                                      {belongsToOtherHandoff && (
+                                        <button
+                                          type="button"
+                                          onClick={() => jumpToHandoff(replyHandoffId, r.reply_id)}
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)]/40 text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer transition-colors"
+                                          title="跳转到这条回复所属的交接单"
+                                        >
+                                          所属交接：{parentNode?.title || replyHandoffId}
+                                          <ArrowUpRight className="w-3 h-3" />
+                                        </button>
+                                      )}
+                                    </div>
+                                    <span className="font-mono">{shortTime(r.created_at)}</span>
+                                  </div>
+
+                                  <MarkdownReader
+                                    content={r.details || r.summary || ""}
+                                    showToc={false}
+                                    showModeToggle={false}
+                                    compact
+                                    onCopied={() => notify("代码已复制", "success")}
+                                  />
+
+                                  {mentionedIds.length > 0 && (
+                                    <div className="pt-1.5 border-t border-[var(--border)]/60 flex flex-wrap items-center gap-1.5 text-xs">
+                                      <span className="text-[var(--text-muted)]">提及交接：</span>
+                                      {mentionedIds.map((refId) => (
+                                        <button
+                                          key={refId}
+                                          type="button"
+                                          onClick={() => jumpToHandoff(refId)}
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)]/40 text-[var(--accent)] hover:bg-[var(--accent-soft)] font-mono cursor-pointer transition-colors"
+                                        >
+                                          {refId}
+                                          <ArrowUpRight className="w-3 h-3" />
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="px-5 py-6 text-center text-xs text-[var(--text-muted)]">
+                        {isSentOnlyDetail
+                          ? "对方暂未回传，你可以在下方继续补充说明或追问，消息将实时送达接收人。"
+                          : "暂无协作回传，可在下方直接回复对方。"}
+                      </div>
+                    )}
+
                     <div className="p-4 bg-[var(--sidebar)] border-t border-[var(--border)] space-y-2.5">
                       <Textarea
                         rows={3}
                         value={replyText}
                         onChange={(e) => setReplyText(e.target.value)}
-                        placeholder="输入审核意见或回复内容，发送后将实时通知发送人…"
+                        placeholder={
+                          isSentOnlyDetail
+                            ? "补充说明或继续追问，发送后将实时通知接收人…"
+                            : "输入审核意见或回复内容，发送后将实时通知对方…"
+                        }
                       />
-                      <div className="flex justify-end">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        {detail.is_recipient !== false && detail.recipient_status !== "resolved" ? (
+                          <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={resolveOnReply}
+                              onChange={(e) => setResolveOnReply(e.target.checked)}
+                            />
+                            <span>回复并标记已解决</span>
+                          </label>
+                        ) : (
+                          <span className="text-[11.5px] text-[var(--text-muted)]">
+                            {isSentOnlyDetail
+                              ? `将通知 ${formatRecipientsShort(detailRecipients)}`
+                              : `将通知 ${detail.sender_display_name || detail.sender_user_id}`}
+                          </span>
+                        )}
                         <Button
                           size="sm"
                           variant="primary"
@@ -830,7 +1679,8 @@ function InboxView({ tab }: ModuleViewProps) {
                           disabled={!replyText.trim()}
                           onClick={() => void handleSendReply()}
                         >
-                          <Send className="w-4 h-4" /> 发送回复
+                          <Send className="w-4 h-4" />{" "}
+                          {isSentOnlyDetail ? "发送补充" : "发送回复"}
                         </Button>
                       </div>
                     </div>
@@ -844,14 +1694,14 @@ function InboxView({ tab }: ModuleViewProps) {
     </div>
   );
 
-  return <SplitWorkspace storageKey="inbox" defaultRatio={0.34} left={leftPane} right={rightPane} />;
+  return <SplitWorkspace storageKey="inbox" defaultRatio={0.35} left={leftPane} right={rightPane} />;
 }
 
 export const inboxModule: WorkbenchModule = {
   id: "inbox",
   section: "workspace",
-  title: "同步给我",
-  description: "审阅同事发来的交接、代码变更包 Diff 与 Excel 差异，一键启动 Agent",
+  title: "同步协作",
+  description: "查看同步给我与我发出的交接、接收人进度、回复回传与完整协作链，审阅 Diff 并一键启动 Agent",
   icon: Inbox,
   order: 20,
   layout: "split",

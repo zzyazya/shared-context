@@ -603,6 +603,8 @@ class CentralArtifactRegistry:
                     ON canonical_artifact_views(canonical_resource_id, lifecycle_status, route_scope, governed_scope_ref);
                 CREATE INDEX IF NOT EXISTS central_artifact_read_grants_by_resource
                     ON artifact_read_grants(canonical_resource_id, canonical_view_id, state, scope_ref);
+                CREATE INDEX IF NOT EXISTS central_artifact_read_grants_by_view_state
+                    ON artifact_read_grants(canonical_view_id, state);
                 CREATE INDEX IF NOT EXISTS central_artifact_grant_bindings_by_endpoint
                     ON artifact_read_grant_bindings(owner_endpoint_id, installation_state);
                 CREATE INDEX IF NOT EXISTS central_changes_by_owner
@@ -2259,8 +2261,19 @@ class CentralArtifactRegistry:
         limit: int = 10,
         required_governed_scope_refs: Sequence[str] | None = None,
         separate_designs: bool = False,
+        section_filter: str = "",
+        scan_budget: int = 0,
     ) -> dict[str, Any]:
-        page_limit = max(1, min(100, int(limit)))
+        effective_budget = (
+            max(ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET, min(1024, int(scan_budget)))
+            if int(scan_budget or 0) > 0
+            else ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET
+        )
+        max_limit = effective_budget if int(scan_budget or 0) > 0 else 100
+        page_limit = max(1, min(max_limit, int(limit)))
+        clean_section_filter = str(section_filter or "").strip().casefold()
+        if clean_section_filter not in {"", "documents", "designs"}:
+            clean_section_filter = ""
         required_scope_refs = (
             None
             if required_governed_scope_refs is None
@@ -2290,8 +2303,13 @@ class CentralArtifactRegistry:
                     "SELECT COALESCE(MAX(change_cursor),0) FROM artifact_change_feed"
                 ).fetchone()[0]
             )
-            sections = ("documents", "designs") if separate_designs else ("all",)
-            section_budget = ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET // len(sections)
+            if clean_section_filter:
+                sections: tuple[str, ...] = (clean_section_filter,)
+            elif separate_designs:
+                sections = ("documents", "designs")
+            else:
+                sections = ("all",)
+            section_budget = effective_budget // len(sections)
             section_limits = {}
             indexed_candidates = []
             for section in sections:
@@ -2300,35 +2318,38 @@ class CentralArtifactRegistry:
                     empty_query=not normalized_tokens,
                     required_governed_scope_refs=required_scope_refs,
                     section=section,
+                    fetch_budget=section_budget,
                 )
                 section_limits[section] = len(recalled) > section_budget
                 indexed_candidates.extend(recalled[:section_budget])
             candidates: list[tuple[float, dict[str, Any]]] = []
-            for indexed in indexed_candidates:
-                view_scope_clause = ""
-                view_parameters: tuple[Any, ...] = (
-                    str(indexed["canonical_view_id"]),
-                )
+            ordered_vids: list[str] = [str(indexed["canonical_view_id"]) for indexed in indexed_candidates]
+            views_by_id: dict[str, sqlite3.Row] = {}
+            if ordered_vids and (required_scope_refs is None or len(required_scope_refs) > 0):
+                scope_clause_batch = ""
+                scope_params_batch: tuple[Any, ...] = ()
                 if required_scope_refs is not None:
-                    if not required_scope_refs:
-                        continue
                     scope_marks = ",".join("?" for _ in required_scope_refs)
-                    view_scope_clause = (
-                        f" AND governed_scope_ref IN ({scope_marks})"
-                    )
-                    view_parameters = (
-                        *view_parameters,
-                        *required_scope_refs,
-                    )
-                view = db.execute(
-                    """SELECT * FROM canonical_artifact_views
-                       WHERE canonical_view_id=? AND lifecycle_status='active'"""
-                    + view_scope_clause,
-                    view_parameters,
-                ).fetchone()
-                if view is None:
-                    continue
-                if not self._view_visible(db, view, principal):
+                    scope_clause_batch = f" AND governed_scope_ref IN ({scope_marks})"
+                    scope_params_batch = tuple(required_scope_refs)
+                for chunk_start in range(0, len(ordered_vids), 400):
+                    chunk = ordered_vids[chunk_start : chunk_start + 400]
+                    v_marks = ",".join("?" for _ in chunk)
+                    for v_row in db.execute(
+                        f"SELECT * FROM canonical_artifact_views "
+                        f"WHERE canonical_view_id IN ({v_marks}) AND lifecycle_status='active'"
+                        + scope_clause_batch,
+                        (*chunk, *scope_params_batch),
+                    ).fetchall():
+                        views_by_id[str(v_row["canonical_view_id"])] = v_row
+            matched_views: list[sqlite3.Row] = [
+                views_by_id[vid] for vid in ordered_vids if vid in views_by_id
+            ]
+            visible_view_ids = self._batch_visible_view_ids(db, matched_views, principal)
+            filtered_views: list[sqlite3.Row] = []
+            for view in matched_views:
+                vid = str(view["canonical_view_id"])
+                if vid not in visible_view_ids:
                     continue
                 if scope in {"project", "workspace", "team"} and str(view["visibility"]) != "project":
                     continue
@@ -2337,11 +2358,22 @@ class CentralArtifactRegistry:
                     or str(view["owner_user_id"]) != principal.user_id
                 ):
                     continue
-                row = db.execute(
-                    """SELECT * FROM canonical_artifacts
-                       WHERE canonical_resource_id=? AND lifecycle_status='active'""",
-                    (str(view["canonical_resource_id"]),),
-                ).fetchone()
+                filtered_views.append(view)
+
+            artifacts_by_id: dict[str, sqlite3.Row] = {}
+            res_ids = list(dict.fromkeys(str(v["canonical_resource_id"]) for v in filtered_views))
+            for chunk_start in range(0, len(res_ids), 400):
+                chunk = res_ids[chunk_start : chunk_start + 400]
+                r_marks = ",".join("?" for _ in chunk)
+                for a_row in db.execute(
+                    f"SELECT * FROM canonical_artifacts "
+                    f"WHERE canonical_resource_id IN ({r_marks}) AND lifecycle_status='active'",
+                    chunk,
+                ).fetchall():
+                    artifacts_by_id[str(a_row["canonical_resource_id"])] = a_row
+
+            for view in filtered_views:
+                row = artifacts_by_id.get(str(view["canonical_resource_id"]))
                 if row is None:
                     continue
                 view_manifest = json.loads(str(view["manifest_json"]))
@@ -2421,7 +2453,7 @@ class CentralArtifactRegistry:
                     str(item[1].get("resource_id", "")),
                 )
             )
-            if separate_designs:
+            if separate_designs and not clean_section_filter:
                 grouped = {"documents": [], "designs": []}
                 for _, resource in candidates:
                     design = resource["source"]["metadata"].get("route_scope") == "design_thinking"
@@ -2431,15 +2463,17 @@ class CentralArtifactRegistry:
                     section_limits[section] |= len(rows) > page_limit
                     resources.extend(rows[:page_limit])
             else:
+                if clean_section_filter:
+                    section_limits[clean_section_filter] |= len(candidates) > page_limit
                 resources = [item[1] for item in candidates[:page_limit]]
         return {
             "status": "ok",
             "resources": resources,
             "candidate_pool_size": len(candidates),
-            "candidate_scan_budget": ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET,
+            "candidate_scan_budget": effective_budget,
             "candidate_scanned": len(indexed_candidates),
             "truncated": any(section_limits.values()),
-            **({"section_limits": section_limits} if separate_designs else {}),
+            **({"section_limits": section_limits} if (separate_designs or clean_section_filter) else {}),
             "index_kind": ARTIFACT_SEARCH_INDEX_KIND,
             "search_engine": "canonical_artifact_registry",
             "catalog_version": f"artifact:{high}",
@@ -2612,8 +2646,12 @@ class CentralArtifactRegistry:
         empty_query: bool,
         required_governed_scope_refs: Sequence[str] | None = None,
         section: str = "all",
+        fetch_budget: int = 0,
     ) -> list[sqlite3.Row]:
-        fetch_limit = ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET // (1 if section == "all" else 2) + 1
+        if int(fetch_budget or 0) > 0:
+            fetch_limit = int(fetch_budget) + 1
+        else:
+            fetch_limit = ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET // (1 if section == "all" else 2) + 1
         if not partition_keys:
             return []
         required_scope_refs = (
@@ -6883,6 +6921,112 @@ class CentralArtifactRegistry:
                 continue
             return True
         return False
+
+    def _batch_visible_view_ids(
+        self,
+        db: sqlite3.Connection,
+        views: Sequence[sqlite3.Row],
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> set[str]:
+        """Batch equivalent of `_view_visible` avoiding N+1 grant table scans."""
+        visible: set[str] = set()
+        if not views:
+            return visible
+        if principal.is_admin:
+            return {str(v["canonical_view_id"]) for v in views}
+
+        views_needing_grant: dict[str, sqlite3.Row] = {}
+        for view in views:
+            vid = str(view["canonical_view_id"])
+            if (
+                str(view["visibility"]) == "private"
+                and str(view["owner_user_id"]) == principal.user_id
+            ):
+                visible.add(vid)
+            else:
+                views_needing_grant[vid] = view
+
+        if not views_needing_grant:
+            return visible
+
+        pending_vids = list(views_needing_grant.keys())
+        for chunk_start in range(0, len(pending_vids), 400):
+            chunk = pending_vids[chunk_start : chunk_start + 400]
+            marks = ",".join("?" for _ in chunk)
+            grants = db.execute(
+                f"""SELECT DISTINCT grant.canonical_view_id,
+                          grant.scope_ref,
+                          grant.principals_json,
+                          grant.canonical_view_revision,
+                          grant.canonical_record_revision,
+                          grant.full_content_digest,
+                          grant.acl_version,
+                          grant.scope_lifecycle_epoch,
+                          artifact.canonical_record_revision AS current_record_revision,
+                          artifact.full_content_digest AS current_content_digest
+                   FROM artifact_read_grants AS grant
+                   JOIN canonical_artifacts AS artifact
+                     ON artifact.canonical_resource_id=grant.canonical_resource_id
+                   JOIN artifact_read_grant_bindings AS installed
+                     ON installed.grant_id=grant.grant_id
+                   JOIN canonical_artifact_bindings AS binding
+                     ON binding.source_binding_id=installed.source_binding_id
+                   WHERE grant.canonical_view_id IN ({marks}) AND grant.state='active'
+                     AND artifact.lifecycle_status='active'
+                     AND installed.installation_state='acknowledged'
+                     AND installed.expected_source_binding_revision=
+                         binding.binding_revision
+                     AND installed.expected_local_record_revision=
+                         binding.local_record_revision
+                     AND installed.expected_full_content_digest=
+                         binding.full_content_digest
+                     AND installed.expected_artifact_view_revision>=1
+                     AND installed.acknowledgement_json<>''
+                     AND installed.owner_endpoint_id=binding.owner_endpoint_id
+                     AND binding.canonical_resource_id=
+                         grant.canonical_resource_id
+                     AND binding.binding_status='active'
+                     AND binding.full_content_digest=grant.full_content_digest""",
+                chunk,
+            ).fetchall()
+            for grant in grants:
+                vid = str(grant["canonical_view_id"])
+                if vid in visible:
+                    continue
+                view = views_needing_grant.get(vid)
+                if view is None:
+                    continue
+                scope_ref = str(grant["scope_ref"])
+                principals = {
+                    str(item)
+                    for item in json.loads(str(grant["principals_json"]))
+                }
+                if (
+                    principal.user_id not in principals
+                    and scope_ref not in principal.scope_grants
+                ):
+                    continue
+                if (
+                    int(grant["canonical_view_revision"])
+                    != int(view["view_revision"])
+                    or int(grant["canonical_record_revision"])
+                    != int(grant["current_record_revision"])
+                    or str(grant["full_content_digest"])
+                    != str(grant["current_content_digest"])
+                ):
+                    continue
+                if (
+                    int(principal.scope_acl_versions.get(scope_ref, 0) or 0)
+                    != int(grant["acl_version"])
+                    or int(
+                        principal.scope_lifecycle_epochs.get(scope_ref, 0)
+                        or 0
+                    )
+                    != int(grant["scope_lifecycle_epoch"])
+                ):
+                    continue
+                visible.add(vid)
+        return visible
 
     def _visible_views(
         self,
