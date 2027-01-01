@@ -16,13 +16,18 @@ import { api, createDesktopShortcut, isTauriRuntime } from "@/core/api";
 import { useWorkbench } from "@/core/workbench-context";
 
 const ROLE_PRESETS = ["程序-Unity客户端", "程序-Lua/逻辑", "程序-服务端", "策划", "美术", "QA"];
+const RESERVED_USER_IDS = new Set([
+  "all", "everyone", "team", "public", "private", "admin", "system", "root",
+  "guest", "null", "none", "anonymous", "default", "broadcast", "unknown",
+  "user", "member", "owner", "self", "local",
+]);
 
 function formatOnboardingError(rawReason?: string, aiMessage?: string): string {
   if (aiMessage && aiMessage.trim()) return aiMessage.trim();
   const code = String(rawReason || "").trim();
-  if (!code) return "登记未完成，请检查工号格式与本机服务状态";
+  if (!code) return "登记未完成，请检查账号格式与本机服务状态";
   if (code.includes("user_id") || code.includes("format")) {
-    return "工号格式不正确，请输入 gz 加 4 或 5 位数字（例如 gz0012）";
+    return "账号格式不正确，请输入至少 4 位字母或数字（例如 gz0001、alice、dev1024）";
   }
   if (code.includes("endpoint_revoked")) {
     return "本机设备凭据已被中央服撤销，请先在「服务与状态」或设置中清理本地缓存后重试。";
@@ -86,13 +91,13 @@ export function OnboardingGate() {
   };
 
   const cleanUid = userId.trim().toLowerCase();
-  const uidValid = /^gz\d{4,5}$/.test(cleanUid);
+  const uidValid = /^[a-z0-9]{4,32}$/.test(cleanUid) && !RESERVED_USER_IDS.has(cleanUid);
   const centralReachable = Boolean(bootstrap?.central.reachable);
   const centralConfigured = Boolean(bootstrap?.central.configured);
 
   const submit = async (confirmShared = false) => {
     if (!uidValid) {
-      setError("请输入规范工号（格式为 gz 加 4 或 5 位数字，例如 gz0012）");
+      setError("请输入规范账号 ID（至少 4 位字母或数字，最长 32 位，如 gz0001、alice、dev1024，且不能使用系统保留词）");
       return;
     }
     if (!displayName.trim()) {
@@ -205,17 +210,19 @@ export function OnboardingGate() {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                工号 <span className="text-[var(--danger)]">*</span>
+                账号 ID <span className="text-[var(--danger)]">*</span>
               </label>
               <Input
                 value={userId}
                 onChange={(e) => setUserId(e.target.value)}
-                placeholder="如 gz0008"
+                placeholder="如 gz0008 / alice / dev1024"
                 className="font-mono"
                 autoFocus
               />
               {userId.trim() && !uidValid && (
-                <div className="text-[11px] text-[var(--warning)] mt-1">需为 gz + 4~5 位数字</div>
+                <div className="text-[11px] text-[var(--warning)] mt-1">
+                  {RESERVED_USER_IDS.has(cleanUid) ? "不能使用系统保留词" : "需为至少 4 位字母或数字（最长 32 位）"}
+                </div>
               )}
             </div>
             <div>

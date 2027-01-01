@@ -1339,3 +1339,135 @@ class CentralWorkHandoffs:
         ):
             raise GovernanceConflictError("work_handoff_id_conflict")
         return {"status": "ok", "handoff_id": row["handoff_id"], "handoff_status": "delivered"}
+
+    def has_user_profile(self, user_id: str) -> bool:
+        uid = str(user_id or "").strip()
+        if not uid:
+            return False
+        with closing(open_runtime_sqlite(self.db_path)) as db:
+            row = db.execute(
+                "SELECT 1 FROM member_profiles WHERE user_id=? LIMIT 1",
+                (uid,),
+            ).fetchone()
+            return row is not None
+
+    def count_user_records(self, user_id: str) -> dict[str, int]:
+        uid = str(user_id or "").strip()
+        if not uid:
+            return {"sent_handoffs": 0, "received_handoffs": 0, "replies": 0}
+        with closing(open_runtime_sqlite(self.db_path)) as db:
+            sent = int(db.execute("SELECT COUNT(*) FROM handoffs WHERE owner_user_id=?", (uid,)).fetchone()[0])
+            rec = int(db.execute("SELECT COUNT(*) FROM handoff_recipients WHERE user_id=?", (uid,)).fetchone()[0])
+            rep = int(db.execute("SELECT COUNT(*) FROM handoff_replies WHERE author_user_id=?", (uid,)).fetchone()[0])
+        return {"sent_handoffs": sent, "received_handoffs": rec, "replies": rep}
+
+    def migrate_user(self, old_user_id: str, new_user_id: str) -> dict[str, int]:
+        old_id = str(old_user_id or "").strip()
+        new_id = str(new_user_id or "").strip()
+        if not old_id or not new_id or old_id == new_id:
+            return {"handoffs": 0, "recipients": 0, "replies": 0, "profiles": 0}
+        counts = {"handoffs": 0, "recipients": 0, "replies": 0, "profiles": 0}
+        with runtime_sqlite_transaction(self.db_path, foreign_keys=True) as db:
+            # 1. handoffs (owner_user_id + snapshot_json owner/recipient refs)
+            rows = db.execute(
+                "SELECT handoff_id, owner_user_id, snapshot_json FROM handoffs"
+            ).fetchall()
+            for row in rows:
+                hid = str(row["handoff_id"])
+                owner = str(row["owner_user_id"])
+                raw_snap = str(row["snapshot_json"])
+                changed = False
+                next_owner = new_id if owner == old_id else owner
+                if next_owner != owner:
+                    changed = True
+                next_snap_str = raw_snap
+                if old_id in raw_snap:
+                    try:
+                        snap = json.loads(raw_snap)
+                        if isinstance(snap, dict):
+                            if snap.get("owner_user_id") == old_id:
+                                snap["owner_user_id"] = new_id
+                                changed = True
+                            intent = snap.get("intent")
+                            if isinstance(intent, dict):
+                                if intent.get("owner_user_id") == old_id:
+                                    intent["owner_user_id"] = new_id
+                                    changed = True
+                                recs = intent.get("recipients")
+                                if isinstance(recs, list):
+                                    for r in recs:
+                                        if isinstance(r, dict) and r.get("kind") == "user" and r.get("ref") == old_id:
+                                            r["ref"] = new_id
+                                            changed = True
+                            next_snap_str = json.dumps(snap, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    except ValueError:
+                        pass
+                if changed:
+                    db.execute(
+                        "UPDATE handoffs SET owner_user_id=?, snapshot_json=? WHERE handoff_id=?",
+                        (next_owner, next_snap_str, hid),
+                    )
+                    counts["handoffs"] += 1
+
+            # 2. handoff_recipients
+            rec_rows = db.execute(
+                "SELECT handoff_id, team_id FROM handoff_recipients WHERE user_id=?",
+                (old_id,),
+            ).fetchall()
+            for row in rec_rows:
+                db.execute(
+                    "INSERT OR IGNORE INTO handoff_recipients(handoff_id, team_id, user_id) VALUES (?, ?, ?)",
+                    (row["handoff_id"], row["team_id"], new_id),
+                )
+                counts["recipients"] += 1
+            if rec_rows:
+                db.execute("DELETE FROM handoff_recipients WHERE user_id=?", (old_id,))
+
+            # 3. handoff_recipient_status
+            st_rows = db.execute(
+                "SELECT handoff_id, team_id, status, note, updated_at FROM handoff_recipient_status WHERE user_id=?",
+                (old_id,),
+            ).fetchall()
+            for row in st_rows:
+                db.execute(
+                    "INSERT OR REPLACE INTO handoff_recipient_status(handoff_id, team_id, user_id, status, note, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (row["handoff_id"], row["team_id"], new_id, row["status"], row["note"], row["updated_at"]),
+                )
+            if st_rows:
+                db.execute("DELETE FROM handoff_recipient_status WHERE user_id=?", (old_id,))
+
+            # 4. handoff_replies
+            cur = db.execute(
+                "UPDATE handoff_replies SET author_user_id=? WHERE author_user_id=?",
+                (new_id, old_id),
+            )
+            counts["replies"] = int(cur.rowcount or 0)
+
+            # 5. member_profiles & handoff_display_names
+            prof_rows = db.execute(
+                "SELECT team_id, display_name, job_title FROM member_profiles WHERE user_id=?",
+                (old_id,),
+            ).fetchall()
+            for row in prof_rows:
+                db.execute(
+                    "INSERT OR REPLACE INTO member_profiles(team_id, user_id, display_name, job_title) VALUES (?, ?, ?, ?)",
+                    (row["team_id"], new_id, row["display_name"], row["job_title"]),
+                )
+                counts["profiles"] += 1
+            if prof_rows:
+                db.execute("DELETE FROM member_profiles WHERE user_id=?", (old_id,))
+
+            dn_rows = db.execute(
+                "SELECT team_id, normalized_name FROM handoff_display_names WHERE user_id=?",
+                (old_id,),
+            ).fetchall()
+            for row in dn_rows:
+                db.execute(
+                    "INSERT OR REPLACE INTO handoff_display_names(team_id, user_id, normalized_name) VALUES (?, ?, ?)",
+                    (row["team_id"], new_id, row["normalized_name"]),
+                )
+            if dn_rows:
+                db.execute("DELETE FROM handoff_display_names WHERE user_id=?", (old_id,))
+
+        return counts

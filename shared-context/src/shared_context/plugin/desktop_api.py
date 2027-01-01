@@ -77,6 +77,8 @@ from ..version import __version__
 from .agent_launcher import detect_available_agents
 from .central_client import BrokerHttpError, HttpTeamBrokerClient
 from .change_bundle import extract_change_bundle, probe_extracted_change_bundle
+from .help_service import switch_or_reset_local_account
+from .state import repo_fingerprints_for_path
 from .playbooks.anchor_health import (
     evaluate_playbooks_anchor_health,
     render_playbook_as_repo_skill,
@@ -377,6 +379,10 @@ class DesktopControlApi:
             return self.host_status(include_endpoints=include_endpoints)
         if path == "/desktop/team/projects":
             return self.team_projects(force_refresh=q("refresh", "0") in {"1", "true", "yes"})
+        if path == "/desktop/team/projects/manage":
+            return self.team_projects_manage()
+        if path == "/desktop/account/users":
+            return self.account_users()
         if path == "/desktop/team/overview":
             return self.team_overview(
                 project_id=q("project"),
@@ -521,6 +527,10 @@ class DesktopControlApi:
             return self.onboarding(body)
         if path == "/desktop/profile":
             return self.update_profile(body)
+        if path == "/desktop/account/rename":
+            return self.rename_account(body)
+        if path == "/desktop/account/switch":
+            return self.switch_account(body)
         if path == "/desktop/agents":
             return self.manage_agents(body)
         if path == "/desktop/policies":
@@ -543,6 +553,8 @@ class DesktopControlApi:
             return self.team_inbox_reply(body)
         if path == "/desktop/team/inbox/launch-cli":
             return self.team_inbox_launch_cli(body)
+        if path == "/desktop/team/projects/manage":
+            return self.team_projects_manage_action(body)
         if path == "/desktop/team/changes/mutate":
             return self.team_changes_mutate(body)
         if path == "/desktop/team/conflicts/check":
@@ -946,6 +958,77 @@ class DesktopControlApi:
             "broker_synced": broker_synced,
         }
 
+    def account_users(self) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            data = call("/identity/users", {})
+        except ProjectionUnavailable as exc:
+            return {
+                "status": "unavailable",
+                "error": str(exc),
+                "viewer": self._viewer_user_id(),
+                "is_admin": False,
+                "users": [],
+            }
+        return {
+            "status": str(data.get("status") or "ok"),
+            "viewer": str(data.get("viewer") or self._viewer_user_id()),
+            "is_admin": bool(data.get("is_admin", False)),
+            "users": [u for u in (data.get("users") or []) if isinstance(u, dict)],
+        }
+
+    def rename_account(self, body: dict[str, Any]) -> dict[str, Any]:
+        new_user_id = str(body.get("new_user_id") or "").strip()
+        target_user_id = str(body.get("target_user_id") or body.get("old_user_id") or "").strip()
+        dry_run = bool(body.get("dry_run", False))
+        res = self.sidecar.rename_account(
+            new_user_id,
+            target_user_id=target_user_id,
+            dry_run=dry_run,
+        )
+        if not dry_run and res.get("status") == "ok":
+            self._invalidate_projects_cache()
+            self._invalidate_env_probe_cache()
+            self.events.publish(
+                "state_changed",
+                {
+                    "scope": "onboarding",
+                    "action": "account_renamed",
+                    "old_user_id": res.get("old_user_id", ""),
+                    "new_user_id": res.get("new_user_id", ""),
+                },
+            )
+        return res
+
+    def switch_account(self, body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "preview").strip().lower()
+        new_user_id = str(body.get("new_user_id") or "").strip()
+        new_display_name = str(body.get("new_display_name") or "").strip()
+        new_job_title = str(body.get("new_job_title") or "").strip()
+        plan_digest = str(body.get("plan_digest") or "").strip()
+        if action == "preview":
+            return switch_or_reset_local_account(
+                self.sidecar,
+                mode="switch_account",
+                new_user_id=new_user_id,
+                new_display_name=new_display_name,
+                new_job_title=new_job_title,
+                confirmed_by_user=False,
+                restart_sidecar=False,
+            )
+        if action == "apply":
+            return switch_or_reset_local_account(
+                self.sidecar,
+                mode="switch_account",
+                new_user_id=new_user_id,
+                new_display_name=new_display_name,
+                new_job_title=new_job_title,
+                confirmed_by_user=body.get("confirmed") is True,
+                plan_digest=plan_digest,
+                restart_sidecar=False,
+            )
+        return {"status": "invalid_request", "reason": "account_switch_action_invalid"}
+
     def inspect_agents(self) -> list[dict[str, Any]]:
         home = _agent_home()
         detected_cli = {
@@ -1289,6 +1372,8 @@ class DesktopControlApi:
                 opened_by_agent="desktop_workbench",
                 confirmed_by_user=True,
                 force=bool(body.get("force", False)),
+                target_project_id=str(body.get("target_project_id") or "").strip(),
+                access_mode=str(body.get("access_mode") or "").strip(),
             )
             self._invalidate_projects_cache()
             self._invalidate_env_probe_cache()
@@ -1575,6 +1660,155 @@ class DesktopControlApi:
                 for pid, rec in projects.items()
             ],
         }
+
+    def team_projects_manage(self) -> dict[str, Any]:
+        try:
+            call = self._broker_caller()
+            data = call("/projects/manage/list", {})
+        except ProjectionUnavailable as exc:
+            return {
+                "status": "unavailable",
+                "error": str(exc),
+                "viewer": self._viewer_user_id(),
+                "is_admin": False,
+                "admin_user_ids": [],
+                "projects": [],
+                "workspace_bindings": [],
+            }
+        projects = [row for row in (data.get("projects") or []) if isinstance(row, dict)]
+        active_projects = [p for p in projects if str(p.get("status") or "active") == "active"]
+        local_workspaces = self.sidecar.state.list_workspaces()
+        bindings: list[dict[str, Any]] = []
+        for ws in local_workspaces:
+            ws_fps: list[str] = []
+            try:
+                if ws.root_path and Path(ws.root_path).exists():
+                    ws_fps = repo_fingerprints_for_path(Path(ws.root_path))
+            except OSError:
+                ws_fps = []
+            matched: dict[str, Any] | None = None
+            matched_by = ""
+            for proj in active_projects:
+                pid = str(proj.get("project_id") or "")
+                wids = set(str(x) for x in (proj.get("workspace_ids") or []))
+                if ws.workspace_id == pid or ws.workspace_id in wids:
+                    matched = proj
+                    matched_by = "workspace_id"
+                    break
+            if matched is None and ws_fps:
+                fp_set = set(ws_fps)
+                for proj in active_projects:
+                    proj_fps = set(str(x) for x in (proj.get("repo_fingerprints") or []))
+                    if fp_set & proj_fps:
+                        matched = proj
+                        matched_by = "repo_fingerprint"
+                        break
+            bindings.append(
+                {
+                    "workspace_id": ws.workspace_id,
+                    "display_name": ws.display_name,
+                    "root_path": ws.root_path,
+                    "enabled": bool(ws.enabled),
+                    "matched_project_id": str(matched.get("project_id") or "") if matched else "",
+                    "matched_project_name": str(matched.get("display_name") or "") if matched else "",
+                    "matched_by": matched_by,
+                }
+            )
+        return {
+            "status": str(data.get("status") or "ok"),
+            "viewer": str(data.get("viewer") or self._viewer_user_id()),
+            "is_admin": bool(data.get("is_admin", False)),
+            "admin_user_ids": list(data.get("admin_user_ids") or []),
+            "projects": projects,
+            "workspace_bindings": bindings,
+        }
+
+    def team_projects_manage_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "").strip().lower()
+        try:
+            call = self._broker_caller()
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "reason": str(exc)}
+
+        if action == "update":
+            project_id = str(body.get("project_id") or "").strip()
+            if not project_id:
+                return {"status": "invalid_request", "reason": "project_id_required"}
+            req: dict[str, Any] = {"project_id": project_id}
+            for key in (
+                "display_name",
+                "aliases",
+                "governance_state",
+                "access_mode",
+                "allowed_user_ids",
+                "maintainer_user_ids",
+                "status",
+            ):
+                if key in body and body[key] is not None:
+                    req[key] = body[key]
+            try:
+                res = call("/projects/manage/update", req)
+            except ProjectionUnavailable as exc:
+                return {"status": "unavailable", "reason": str(exc)}
+        elif action == "merge":
+            source_id = str(body.get("source_project_id") or "").strip()
+            target_id = str(body.get("target_project_id") or "").strip()
+            if not source_id or not target_id:
+                return {"status": "invalid_request", "reason": "source_and_target_project_id_required"}
+            try:
+                res = call(
+                    "/projects/manage/merge",
+                    {
+                        "source_project_id": source_id,
+                        "target_project_id": target_id,
+                    },
+                )
+            except ProjectionUnavailable as exc:
+                return {"status": "unavailable", "reason": str(exc)}
+        elif action == "bind_workspace":
+            project_id = str(body.get("project_id") or "").strip()
+            ws_id = str(body.get("workspace_id") or "").strip()
+            ws_path = str(body.get("workspace_path") or "").strip()
+            if not project_id or (not ws_id and not ws_path):
+                return {"status": "invalid_request", "reason": "project_id_and_workspace_required"}
+            record = self.sidecar.state.find_workspace(
+                workspace_id=ws_id or None,
+                workspace_path=Path(ws_path) if ws_path else None,
+                exact=True,
+            )
+            effective_ws_id = record.workspace_id if record is not None else ws_id
+            fps: list[str] = []
+            if record is not None and record.root_path and Path(record.root_path).exists():
+                try:
+                    fps = repo_fingerprints_for_path(Path(record.root_path))
+                except OSError:
+                    fps = []
+            try:
+                res = call(
+                    "/projects/bind-workspace",
+                    {
+                        "project_id": project_id,
+                        "workspace_id": effective_ws_id,
+                        "repo_fingerprints": fps,
+                        "detach_from_project_id": str(body.get("detach_from_project_id") or "").strip(),
+                    },
+                )
+            except ProjectionUnavailable as exc:
+                return {"status": "unavailable", "reason": str(exc)}
+        else:
+            return {"status": "invalid_request", "reason": "project_manage_action_invalid"}
+
+        if res.get("status") == "ok":
+            identity = self.sidecar.state.get_identity()
+            if identity is not None:
+                try:
+                    self.sidecar.governance_sync.sync_scopes(identity)
+                except Exception:
+                    pass
+            self._invalidate_projects_cache()
+            self.events.publish("state_changed", {"scope": "projects", "action": action})
+            return {**res, "management": self.team_projects_manage()}
+        return res
 
     def team_overview(self, *, project_id: str = "", force_refresh: bool = False) -> dict[str, Any]:
         try:

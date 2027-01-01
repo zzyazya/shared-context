@@ -961,9 +961,44 @@ class CentralPlaybooksService:
             )
             fm = normalized["frontmatter"]
             body = normalized["body"]
+        elif op == "append":
+            addition = str(
+                patch.get("body")
+                if patch.get("body") is not None
+                else patch.get("text")
+                or ""
+            ).strip()
+            if not addition:
+                raise ValueError("playbook_append_content_required")
+            next_body = f"{body.rstrip()}\n\n{addition}" if body.strip() else addition
+            merged_input: dict[str, Any] = {
+                **fm,
+                "body": next_body,
+                "id": clean_id,
+            }
+            if patch.get("title"):
+                merged_input["title"] = str(patch["title"]).strip()
+            if patch.get("summary"):
+                merged_input["summary"] = str(patch["summary"]).strip()
+            if patch.get("visibility") in PLAYBOOK_VISIBILITIES:
+                merged_input["visibility"] = patch["visibility"]
+            for list_key in ("triggers", "tools_used", "skills_used", "touched_patterns", "error_signatures"):
+                if isinstance(patch.get(list_key), list):
+                    existing_vals = [str(v).strip() for v in (fm.get(list_key) or []) if str(v).strip()]
+                    extra_vals = [str(v).strip() for v in patch[list_key] if str(v).strip()]
+                    merged_input[list_key] = list(dict.fromkeys([*existing_vals, *extra_vals]))
+            normalized = normalize_playbook_payload(
+                merged_input,
+                owner_user_id=principal.user_id,
+                owner_name=str(fm.get("owner_name") or ""),
+                owner_role=str(fm.get("owner_role") or ""),
+            )
+            fm = normalized["frontmatter"]
+            body = normalized["body"]
         else:
             raise ValueError(f"playbook_action_invalid:{op}")
 
+        previous_revision = int(doc.revision)
         rel_path = self._rel_path_for(
             playbook_id=clean_id,
             owner_user_id=principal.user_id,
@@ -978,11 +1013,12 @@ class CentralPlaybooksService:
             body=body,
             expected_revision=expected_revision,
         )
-        if op == "edit":
+        if op in {"edit", "append"}:
             self._clear_anchor_reports(clean_id)
         return {
             "status": "ok",
             "action": op,
+            "previous_revision": previous_revision,
             "playbook": updated_doc.as_dict(include_body=True),
         }
 
@@ -1001,6 +1037,43 @@ class CentralPlaybooksService:
         res = self.vault.reset(project_id=project_id)
         self._ensure_anchor_health_db()
         return res
+
+    def migrate_user(self, old_user_id: str, new_user_id: str) -> dict[str, int]:
+        old_id = str(old_user_id or "").strip()
+        new_id = str(new_user_id or "").strip()
+        if not old_id or not new_id or old_id == new_id:
+            return {"playbooks": 0, "anchor_reports": 0}
+        migrated_docs = self.vault.migrate_user(old_id, new_id)
+        migrated_reports = 0
+        if self.anchor_health_db_path.is_file():
+            with runtime_sqlite_transaction(self.anchor_health_db_path) as db:
+                rows = db.execute(
+                    "SELECT playbook_id, anchor_path, is_maintainer, missing, ref_name, updated_at_epoch "
+                    "FROM playbook_anchor_reports WHERE reporter_user_id=?",
+                    (old_id,),
+                ).fetchall()
+                for row in rows:
+                    db.execute(
+                        "INSERT OR REPLACE INTO playbook_anchor_reports("
+                        "playbook_id, anchor_path, reporter_user_id, is_maintainer, missing, ref_name, updated_at_epoch"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            row["playbook_id"],
+                            row["anchor_path"],
+                            new_id,
+                            row["is_maintainer"],
+                            row["missing"],
+                            row["ref_name"],
+                            row["updated_at_epoch"],
+                        ),
+                    )
+                    migrated_reports += 1
+                if rows:
+                    db.execute(
+                        "DELETE FROM playbook_anchor_reports WHERE reporter_user_id=?",
+                        (old_id,),
+                    )
+        return {"playbooks": migrated_docs, "anchor_reports": migrated_reports}
 
 
 __all__ = [

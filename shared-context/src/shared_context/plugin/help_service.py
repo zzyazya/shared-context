@@ -296,7 +296,7 @@ def build_help_overview(
         "self_service_actions": [
             "查询详细本机目录/缓存/日志诊断：shared_context_help(action='diagnose')",
             "无损清理本地搜索与 Hook 缓存：shared_context_help(action='clear_cache')",
-            "工号填错安全换号（保留 API Key 与策略）：shared_context_help(action='switch_account', new_user_id='gz####')",
+            "账号填错安全换号（保留 API Key 与策略）：shared_context_help(action='switch_account', new_user_id='<新账号>')",
         ],
     }
     if clean_topic in {"all", "capabilities", ""}:
@@ -575,7 +575,7 @@ def switch_or_reset_local_account(
                 "status": "invalid_request",
                 "reason": str(exc),
                 "expected_format": USER_ID_FORMAT,
-                "ai_message": f"新工号格式不正确（应为 {USER_ID_FORMAT}，如 gz10001），未执行任何清理。",
+                "ai_message": f"新账号格式不正确（应为 {USER_ID_FORMAT}），未执行任何清理。",
             }
 
     paths: ContextPaths = sidecar.paths

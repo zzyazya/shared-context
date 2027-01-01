@@ -164,3 +164,23 @@ class WebAccess:
             if expires <= time.monotonic():
                 raise PermissionError("web_session_expired")
         return self.credentials.principal_for_registered_endpoint(endpoint)
+
+    def migrate_user(self, old_user_id: str, new_user_id: str) -> int:
+        old_id = str(old_user_id or "").strip()
+        new_id = str(new_user_id or "").strip()
+        if not old_id or not new_id or old_id == new_id:
+            return 0
+        with self.lock:
+            with closing(self.account_db()) as db, db:
+                row = db.execute(
+                    "SELECT team_id, endpoint_id, salt, scrypt_v1 FROM accounts WHERE user_id=?",
+                    (old_id,),
+                ).fetchone()
+                if row is None:
+                    return 0
+                db.execute(
+                    "INSERT OR REPLACE INTO accounts VALUES (?, ?, ?, ?, ?)",
+                    (new_id, row[0], row[1], row[2], row[3]),
+                )
+                db.execute("DELETE FROM accounts WHERE user_id=?", (old_id,))
+                return 1

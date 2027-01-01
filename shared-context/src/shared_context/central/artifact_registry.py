@@ -7347,6 +7347,65 @@ class CentralArtifactRegistry:
             }
         return result
 
+    def migrate_user(self, old_user_id: str, new_user_id: str) -> dict[str, int]:
+        old_id = str(old_user_id or "").strip()
+        new_id = str(new_user_id or "").strip()
+        if not old_id or not new_id or old_id == new_id:
+            return {"artifacts": 0, "views": 0, "grants": 0}
+        out = {"artifacts": 0, "views": 0, "grants": 0}
+        with self._transaction() as db:
+            out["artifacts"] = int(
+                db.execute(
+                    "UPDATE canonical_artifacts SET owner_user_id=? WHERE owner_user_id=?",
+                    (new_id, old_id),
+                ).rowcount
+                or 0
+            )
+            db.execute(
+                "UPDATE canonical_artifact_bindings SET owner_user_id=? WHERE owner_user_id=?",
+                (new_id, old_id),
+            )
+            out["views"] = int(
+                db.execute(
+                    "UPDATE canonical_artifact_views SET owner_user_id=? WHERE owner_user_id=?",
+                    (new_id, old_id),
+                ).rowcount
+                or 0
+            )
+            out["grants"] = int(
+                db.execute(
+                    "UPDATE artifact_read_grants SET owner_user_id=? WHERE owner_user_id=?",
+                    (new_id, old_id),
+                ).rowcount
+                or 0
+            )
+            db.execute(
+                "UPDATE artifact_commands SET principal_user_id=? WHERE principal_user_id=?",
+                (new_id, old_id),
+            )
+            db.execute(
+                "UPDATE artifact_change_feed SET owner_user_id=? WHERE owner_user_id=?",
+                (new_id, old_id),
+            )
+            # Update private owner search partitions (owner:<old_id> -> owner:<new_id>)
+            old_part = f"owner:{old_id}"
+            new_part = f"owner:{new_id}"
+            part_rows = db.execute(
+                "SELECT canonical_view_id FROM artifact_search_partitions WHERE partition_key=?",
+                (old_part,),
+            ).fetchall()
+            for r in part_rows:
+                db.execute(
+                    "INSERT OR IGNORE INTO artifact_search_partitions(partition_key, canonical_view_id) VALUES (?, ?)",
+                    (new_part, r["canonical_view_id"]),
+                )
+            if part_rows:
+                db.execute(
+                    "DELETE FROM artifact_search_partitions WHERE partition_key=?",
+                    (old_part,),
+                )
+        return out
+
 
 def _artifact_search_query_terms(query: Any) -> list[str]:
     try:

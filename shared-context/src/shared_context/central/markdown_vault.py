@@ -540,6 +540,139 @@ class MarkdownVault:
                 break
             current = current.parent
 
+    def migrate_project(
+        self,
+        source_project_id: str,
+        target_project_id: str,
+    ) -> int:
+        """Move all Markdown documents belonging to ``source_project_id`` into ``target_project_id``."""
+
+        src_id = str(source_project_id or "").strip()
+        dst_id = str(target_project_id or "").strip()
+        if not src_id or not dst_id or src_id == dst_id:
+            return 0
+        src_seg = safe_path_segment(src_id, fallback="project")
+        dst_seg = safe_path_segment(dst_id, fallback="project")
+        migrated = 0
+        with self._thread_lock, process_file_lock(self.lock_path):
+            self.sync_index(force=True)
+            with closing(open_runtime_sqlite(self.index_path)) as db:
+                rows = db.execute(
+                    "SELECT doc_id, rel_path FROM docs WHERE project_id=?",
+                    (src_id,),
+                ).fetchall()
+            for row in rows:
+                doc_id = str(row["doc_id"])
+                existing = self._get_locked(doc_id)
+                if existing is None:
+                    continue
+                old_rel = existing.rel_path.replace("\\", "/").strip("/")
+                parts = old_rel.split("/")
+                if parts and parts[0] in {src_seg, src_id}:
+                    new_rel = "/".join([dst_seg, *parts[1:]])
+                else:
+                    new_rel = old_rel
+                merged_fm = dict(existing.frontmatter)
+                merged_fm["project_id"] = dst_id
+                merged_fm["revision"] = existing.revision + 1
+                merged_fm["updated_at"] = now_iso()
+                rendered = render_markdown_document(merged_fm, existing.body)
+                target_path = (self.root / new_rel).resolve()
+                if not target_path.is_relative_to(self.root):
+                    continue
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(target_path, rendered.encode("utf-8"))
+                if new_rel != old_rel:
+                    old_path = (self.root / old_rel).resolve()
+                    if old_path.is_file() and old_path.is_relative_to(self.root):
+                        try:
+                            old_path.unlink()
+                        except OSError:
+                            pass
+                        self._prune_empty_parents(old_path.parent)
+                stat = target_path.stat()
+                updated_doc = self._parse_disk_file(
+                    new_rel,
+                    target_path,
+                    int(stat.st_mtime_ns),
+                    int(stat.st_size),
+                )
+                with runtime_sqlite_transaction(self.index_path, foreign_keys=True) as db:
+                    self._upsert_doc_in_tx(db, updated_doc)
+                migrated += 1
+            if migrated:
+                self._last_sync_monotonic = time.monotonic()
+        return migrated
+
+    def migrate_user(
+        self,
+        old_user_id: str,
+        new_user_id: str,
+    ) -> int:
+        """Rewrite ``owner_user_id`` and user directory segment for all Markdown docs owned by ``old_user_id``."""
+
+        old_id = str(old_user_id or "").strip()
+        new_id = str(new_user_id or "").strip()
+        if not old_id or not new_id or old_id == new_id:
+            return 0
+        old_seg = safe_path_segment(old_id, fallback="user")
+        new_seg = safe_path_segment(new_id, fallback="user")
+        migrated = 0
+        with self._thread_lock, process_file_lock(self.lock_path):
+            self.sync_index(force=True)
+            with closing(open_runtime_sqlite(self.index_path)) as db:
+                rows = db.execute(
+                    "SELECT doc_id, rel_path FROM docs WHERE owner_user_id=?",
+                    (old_id,),
+                ).fetchall()
+            for row in rows:
+                doc_id = str(row["doc_id"])
+                existing = self._get_locked(doc_id)
+                if existing is None:
+                    continue
+                old_rel = existing.rel_path.replace("\\", "/").strip("/")
+                parts = old_rel.split("/")
+                # Replace any directory segment (never the filename) matching old_seg / old_id
+                if len(parts) > 1:
+                    new_dirs = [
+                        new_seg if seg in {old_seg, old_id} else seg
+                        for seg in parts[:-1]
+                    ]
+                    new_rel = "/".join([*new_dirs, parts[-1]])
+                else:
+                    new_rel = old_rel
+                merged_fm = dict(existing.frontmatter)
+                merged_fm["owner_user_id"] = new_id
+                merged_fm["revision"] = existing.revision + 1
+                merged_fm["updated_at"] = now_iso()
+                rendered = render_markdown_document(merged_fm, existing.body)
+                target_path = (self.root / new_rel).resolve()
+                if not target_path.is_relative_to(self.root):
+                    continue
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(target_path, rendered.encode("utf-8"))
+                if new_rel != old_rel:
+                    old_path = (self.root / old_rel).resolve()
+                    if old_path.is_file() and old_path.is_relative_to(self.root):
+                        try:
+                            old_path.unlink()
+                        except OSError:
+                            pass
+                        self._prune_empty_parents(old_path.parent)
+                stat = target_path.stat()
+                updated_doc = self._parse_disk_file(
+                    new_rel,
+                    target_path,
+                    int(stat.st_mtime_ns),
+                    int(stat.st_size),
+                )
+                with runtime_sqlite_transaction(self.index_path, foreign_keys=True) as db:
+                    self._upsert_doc_in_tx(db, updated_doc)
+                migrated += 1
+            if migrated:
+                self._last_sync_monotonic = time.monotonic()
+        return migrated
+
     def _get_locked(self, doc_id: str) -> VaultDocument | None:
         with closing(open_runtime_sqlite(self.index_path)) as db:
             row = db.execute(

@@ -7,7 +7,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from .change_bundle import normalize_change_bundle_summary
-from .identity import USER_ID_PATTERN
+from .identity import IdentityError, USER_ID_PATTERN, validate_user_id
 from .selectors import validate_exact_resource_selector
 from .text_quality import require_clean_canonical_text
 from .work_media import normalize_media
@@ -239,8 +239,11 @@ def normalize_recipients(value: Any) -> list[dict[str, str]]:
         ref = _text(item.get("ref"), 160)
         if kind not in WORK_INTENT_RECIPIENT_KINDS or not ref:
             raise ValueError("work_intent_recipient_invalid")
-        if kind == "user" and not USER_ID_PATTERN.fullmatch(ref):
-            raise ValueError("work_intent_recipient_user_id_invalid")
+        if kind == "user":
+            try:
+                ref = validate_user_id(ref)
+            except IdentityError as exc:
+                raise ValueError("work_intent_recipient_user_id_invalid") from exc
         if kind == "broadcast":
             if ref.casefold() not in WORK_INTENT_BROADCAST_TOKENS:
                 raise ValueError("work_intent_recipient_broadcast_invalid")

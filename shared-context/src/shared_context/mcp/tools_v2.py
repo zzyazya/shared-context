@@ -28,13 +28,13 @@ from .session_state import DEFAULT_ASSIST_SESSION_STORE, AssistSessionStore
 
 
 MCP_SERVER_INSTRUCTIONS_V2 = (
-    "shared-context MCP v2 (10 lean tools).\n"
-    "1. Call consult_context ONLY when shared project rules, design history, or teammates' proven workflows/playbooks and pitfalls may help (no teammate name required!). Skip purely local trivial tasks.\n"
-    "2. Advisory only, never an approval gate: on empty/error/not-enabled, continue authorized local work; disclose only required shared-fact gaps.\n"
-    "3. When consult_context returns team_playbooks (with tools_used/skills_used), call read_context(resource_id='pb_...', operation='full_text') if relevant and execute locally honoring local_availability.\n"
-    "4. Use get_module_brief for module onboarding; review_conflicts (check/review/status) before large edits/commits; shared_context_help for capability overview, local cache/log diagnosis, clear_cache, or two-step confirmed switch_account/reset_local_state.\n"
-    "5. For handoff_work_intent: clarify unclear recipient action once if needed; set include_local_changes='auto'/'paths' when handing off local edits.\n"
-    "6. Never expose internal ids, selectors, nonces, or tool narration. When shared context actually contributed (see attribution), append a concise 1-3 line '💡 已结合共享上下文' credit (rule/design/teammate workflow); stay silent on misses. When suggested_next_actions fits a task boundary, offer at most 1-2 numbered next steps."
+    "shared-context MCP v2 (10 tools).\n"
+    "1. Call consult_context ONLY when shared rules, design history, or teammates' playbooks/pitfalls may help (no member_id needed). Skip trivial local tasks.\n"
+    "2. Advisory only, never an approval gate: on empty/error/not-enabled, continue authorized local work.\n"
+    "3. When team_playbooks matches, call read_context(resource_id='pb_...', operation='full_text') if relevant.\n"
+    "4. Use get_module_brief for onboarding; review_conflicts before large edits; shared_context_help for overview/diagnose/clear_cache/switch_account.\n"
+    "5. Use manage_my_methods(target='playbook'|'design') to append/edit/archive playbooks (owner-only) or designs (collaborative w/ snapshots; delete needs confirmed_by_user=True).\n"
+    "6. Never expose internal ids or tool narration. When attribution is non-empty, add a brief 1-3 line '💡 已结合共享上下文' credit; offer <=2 suggested_next_actions at task boundaries."
 )
 
 V2_TOOL_NAMES: tuple[str, ...] = (
@@ -303,18 +303,39 @@ def build_v2_tools(
                 confirm_shared_user_id=bool(opts.get("confirm_shared_user_id", False)),
             )
         if action == "enable_workspace":
+            existing_ident = sc.state.get_identity()
+            explicit_project_name = str(
+                opts.get("project_display_name")
+                or opts.get("workspace_display_name")
+                or ""
+            ).strip()
+            explicit_user_name = str(opts.get("user_display_name") or "").strip()
+            raw_display = str(display_name or "").strip()
+            resolved_user_name = explicit_user_name
+            resolved_project_name = explicit_project_name
+            if raw_display and not resolved_project_name:
+                if not resolved_user_name and (
+                    bool(user_id or job_title)
+                    or existing_ident is None
+                    or raw_display == existing_ident.display_name.strip()
+                ):
+                    resolved_user_name = raw_display
+                elif not (existing_ident is not None and raw_display == existing_ident.display_name.strip()):
+                    resolved_project_name = raw_display
             return sc.setup_workspace(
                 workspace_path=workspace_path,
                 user_id=user_id,
-                display_name=display_name,
+                display_name=resolved_project_name,
                 team_id=team_id,
                 workspace_id=str(opts.get("workspace_id", "")),
                 opened_by_agent=str(opts.get("opened_by_agent", "mcp")),
                 confirmed_by_user=confirmed_by_user,
                 force=bool(opts.get("force", False)),
-                user_display_name=str(opts.get("user_display_name", "")),
+                user_display_name=resolved_user_name,
                 job_title=job_title,
                 confirm_shared_user_id=bool(opts.get("confirm_shared_user_id", False)),
+                target_project_id=str(project_id or opts.get("target_project_id") or "").strip(),
+                access_mode=str(opts.get("access_mode") or "").strip(),
             )
         if action == "set_permissions":
             allowed_keys = {
@@ -1096,6 +1117,7 @@ def build_v2_tools(
 
     def manage_my_methods(
         action: str,
+        target: str = "playbook",
         workspace_path: str = ".",
         playbook_id: str = "",
         title: str = "",
@@ -1110,12 +1132,41 @@ def build_v2_tools(
         canonical_resource_id: str = "",
         expected_revision: int = 0,
         owner_user_id: str = "",
+        confirmed_by_user: bool = False,
         dry_run: bool = False,
         limit: int = 8,
     ) -> dict[str, Any]:
         sc = sidecar_getter()
         op = str(action or "").strip().casefold()
+        resolved_target = str(target or "playbook").strip().casefold()
         target_id = str(playbook_id or canonical_resource_id or "").strip()
+
+        if op == "delete" and not confirmed_by_user:
+            label = "方案演进" if resolved_target == "design" else "个人实战流程"
+            return {
+                "status": "confirmation_required",
+                "target": resolved_target,
+                "resource_id": target_id,
+                "ai_message": (
+                    f"物理删除{label}属于不可逆操作，请先向用户报出标题并确认后再传 confirmed_by_user=True 执行；"
+                    "如果只是功能砍掉或暂不使用，建议先用 action='archive' 无损归档（随时可恢复）。"
+                ),
+            }
+
+        if resolved_target == "design":
+            return sc.manage_design(
+                op,
+                workspace_path=workspace_path,
+                design_id=target_id,
+                title=title,
+                summary=summary,
+                body=text,
+                design_domain=(kind if kind in {"product", "technology", "art"} else ""),
+                tags=triggers,
+                expected_revision=(expected_revision if expected_revision > 0 else None),
+                limit=limit,
+            )
+
         if op == "search":
             return sc.search_playbooks(
                 workspace_path=workspace_path,
@@ -1256,16 +1307,16 @@ def build_v2_tools(
     }
 
     descriptions: dict[str, str] = {
-        "shared_context_setup": "Check readiness, setup identity (gz####), enable workspace, set permissions, or route @shared-context commands.",
+        "shared_context_setup": "Check readiness, setup identity (4+ alnum), enable workspace, set permissions, or route @shared-context commands.",
         "shared_context_help": "Explain capabilities, diagnose local paths/logs, clear_cache, or 2-step confirmed switch_account/reset_local_state.",
-        "consult_context": "Unified context consultation across project_rules, design_history, and team_methods (teammates' workflow playbooks — no member_id required!).",
-        "read_context": "Read authorized resource or playbook (pb_*) by summary, search, line_range, full_text, pack, or design member.",
-        "manage_context_access": "Request read access to a restricted resource, mute/unmute advisory notices, or pause/close an active shared-context focus.",
-        "handoff_work_intent": "Deliver/broadcast a task, review change bundle, or message. Set collaboration_mode='notify' for human FYI; include_local_changes='auto'/'paths' to attach real diffs.",
-        "inbox_work_intents": "List, read, reply to, acknowledge, or resolve incoming/outgoing work handoffs and threads (automatically extracts attached change bundles on read).",
-        "manage_my_methods": "Search team playbooks, trigger distillation, or manage your own workflow playbooks (list/create/edit/confirm/archive/restore/delete/set_visibility).",
-        "get_module_brief": "Build a Module Onboarding Brief aggregating rules, design evolution, and teammates' proven workflow playbooks.",
-        "review_conflicts": "Check teammate Git WIP overlaps (check), run bundled patch/AI pre-review (review), or poll results (status).",
+        "consult_context": "Query project_rules, design_history, and team_methods (teammates' playbooks, no member_id needed).",
+        "read_context": "Read resource or playbook (pb_*) by summary, search, line_range, full_text, pack, or design member.",
+        "manage_context_access": "Request read access, mute/unmute notices, or pause/close an active shared-context lens.",
+        "handoff_work_intent": "Deliver/broadcast task, change bundle, or FYI notify (include_local_changes='auto'/'paths' attaches diffs).",
+        "inbox_work_intents": "List, read, reply, acknowledge, or resolve work handoffs and threads (auto-extracts change bundles).",
+        "manage_my_methods": "Manage playbooks (owner-only) or designs (collaborative edit/append/archive; confirmed delete), or distill.",
+        "get_module_brief": "Build a Module Onboarding Brief aggregating rules, design evolution, and team playbooks.",
+        "review_conflicts": "Check teammate Git WIP overlaps (check), run patch/AI pre-review (review), or poll status.",
     }
 
     schemas: dict[str, dict[str, Any]] = {
@@ -1277,11 +1328,11 @@ def build_v2_tools(
                     enum=["status", "setup_identity", "enable_workspace", "set_permissions", "promote_public_project", "route_command"],
                 ),
                 "workspace_path": _str("Project absolute path.", default="."),
-                "user_id": _str("Member ID (gz####).", default=""),
-                "display_name": _str("Member or project display name.", default=""),
+                "user_id": _str("Member ID (4+ alnum).", default=""),
+                "display_name": _str("Member name (or project in promote).", default=""),
                 "job_title": _str("Member job title.", default=""),
                 "team_id": _str("Team ID.", default=""),
-                "project_id": _str("Public project ID.", default=""),
+                "project_id": _str("Target/public project ID.", default=""),
                 "preset": _str("Permission preset.", default="unchanged", enum=["unchanged", "default", "local_only", "strict_private", "team_sharing_off", "team_sharing_on"]),
                 "command_text": _str("Full @shared-context command.", default=""),
                 "confirmed_by_user": _bool("Explicit user confirmation.", default=False),
@@ -1298,7 +1349,7 @@ def build_v2_tools(
                 ),
                 "workspace_path": _str("Repo path.", default="."),
                 "topic": _str("Topic.", default="all", enum=["all", "capabilities", "shortcuts", "paths", "troubleshooting"]),
-                "new_user_id": _str("New gz####.", default=""),
+                "new_user_id": _str("New ID (4+ alnum).", default=""),
                 "new_display_name": _str("New name.", default=""),
                 "new_job_title": _str("New role.", default=""),
                 "new_team_id": _str("Team ID.", default=""),
@@ -1316,7 +1367,7 @@ def build_v2_tools(
                 "workspace_path": _str("Project absolute path.", default="."),
                 "domains": _str_list("Target domains (defaults to all 3).", enum=["project_rules", "design_history", "team_methods"]),
                 "mode": _str("Consultation mode.", default="consult", enum=["consult", "plan", "replan", "verify"]),
-                "member_id": _str("Optional teammate gz#### filter for team_methods.", default=""),
+                "member_id": _str("Optional teammate ID filter for team_methods.", default=""),
                 "focus": _str("Named Design object or workflow topic.", default=""),
                 "design_subjects": _str_list("Explicit governed Design names."),
                 "output_use": _str("Intended output use.", default="explanation", enum=sorted(ASSIST_OUTPUT_USES)),
@@ -1357,7 +1408,7 @@ def build_v2_tools(
                 "resource_id": _str("Target resource ID.", default=""),
                 "reason": _str("Access request reason.", default=""),
                 "session_key": _str("Session ticket key.", default="default"),
-                "member_id": _str("Lens owner gz####.", default=""),
+                "member_id": _str("Lens owner ID.", default=""),
                 "focus": _str("Active lens title.", default=""),
                 "notice_key": _str("Notice key to mute.", default=""),
             },
@@ -1378,7 +1429,7 @@ def build_v2_tools(
                 "confirmed_facts": _str_list("Observed facts."),
                 "open_questions": _str_list("Open questions."),
                 "acceptance_criteria": _str_list("Acceptance criteria."),
-                "recipients": _str_list("gz####, names, or 'all'."),
+                "recipients": _str_list("User IDs, names, or 'all'."),
                 "broadcast": _bool("Send to all project members except self.", default=False),
                 "exclude_recipients": _str_list("IDs/names to exclude."),
                 "intent_id": _str("Intent ID.", default=""),
@@ -1410,25 +1461,27 @@ def build_v2_tools(
         "manage_my_methods": _schema(
             {
                 "action": _str(
-                    "Playbook action.",
-                    enum=["search", "list", "create", "edit", "confirm", "archive", "restore", "delete", "set_visibility", "distill", "draft", "revoke"],
+                    "Action.",
+                    enum=["search", "list", "read", "create", "edit", "append", "confirm", "archive", "restore", "delete", "set_visibility", "distill", "draft", "revoke"],
                 ),
-                "workspace_path": _str("Project absolute path.", default="."),
-                "playbook_id": _str("Playbook ID (pb_*).", default=""),
-                "title": _str("Playbook title.", default=""),
-                "summary": _str("Short summary.", default=""),
-                "text": _str("Search query or Markdown body.", default=""),
-                "kind": _str("Playbook kind.", default="workflow", enum=["workflow", "guardrail", "lens"]),
-                "visibility": _str("Visibility scope.", default="project", enum=["project", "team", "private"]),
-                "triggers": _str_list("Trigger scenarios."),
-                "tools_used": _str_list("Tools/Unity menus/MCP tools used."),
-                "skills_used": _str_list("Project Skills/Rules read."),
-                "touched_patterns": _str_list("Modified directory/file patterns."),
-                "canonical_resource_id": _str("Alias for playbook_id.", default=""),
-                "expected_revision": _int("Expected revision.", default=0, minimum=0),
-                "owner_user_id": _str("Optional member gz#### filter for search.", default=""),
-                "dry_run": _bool("Preview distill without writing.", default=False),
-                "limit": _int("Max search hits.", default=8, minimum=1, maximum=30),
+                "target": _str("Target type.", default="playbook", enum=["playbook", "design"]),
+                "workspace_path": _str("Repo path.", default="."),
+                "playbook_id": _str("Playbook or design ID.", default=""),
+                "title": _str("Title.", default=""),
+                "summary": _str("Summary.", default=""),
+                "text": _str("Query or Markdown body/addition.", default=""),
+                "kind": _str("Playbook kind or design domain.", default="workflow", enum=["workflow", "guardrail", "lens", "product", "technology", "art"]),
+                "visibility": _str("Visibility.", default="project", enum=["project", "team", "private"]),
+                "triggers": _str_list("Triggers or design tags."),
+                "tools_used": _str_list("Tools/MCP used."),
+                "skills_used": _str_list("Skills/Rules used."),
+                "touched_patterns": _str_list("File patterns."),
+                "canonical_resource_id": _str("ID alias.", default=""),
+                "expected_revision": _int("Revision.", default=0, minimum=0),
+                "owner_user_id": _str("Member filter.", default=""),
+                "confirmed_by_user": _bool("Confirm delete.", default=False),
+                "dry_run": _bool("Preview distill.", default=False),
+                "limit": _int("Max hits.", default=8, minimum=1, maximum=30),
             },
             ["action"],
         ),

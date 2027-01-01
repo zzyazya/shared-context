@@ -444,3 +444,61 @@ class CentralFeedbackStore:
             "archived": int(curation["archived"]) if curation else 0,
             "pinned": int(curation["pinned"]) if curation else 0,
         }
+
+    def migrate_user(self, old_user_id: str, new_user_id: str) -> dict[str, int]:
+        old_id = str(old_user_id or "").strip()
+        new_id = str(new_user_id or "").strip()
+        if not old_id or not new_id or old_id == new_id:
+            return {"votes": 0, "curations": 0, "reuses": 0}
+        out = {"votes": 0, "curations": 0, "reuses": 0}
+        with runtime_sqlite_transaction(self.db_path) as db:
+            v_rows = db.execute(
+                "SELECT resource_id, team_id, vote, note, updated_at FROM resource_feedback WHERE user_id=?",
+                (old_id,),
+            ).fetchall()
+            for r in v_rows:
+                db.execute(
+                    "INSERT OR REPLACE INTO resource_feedback(resource_id, team_id, user_id, vote, note, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (r["resource_id"], r["team_id"], new_id, r["vote"], r["note"], r["updated_at"]),
+                )
+                out["votes"] += 1
+            if v_rows:
+                db.execute("DELETE FROM resource_feedback WHERE user_id=?", (old_id,))
+
+            c_cur = db.execute(
+                "UPDATE resource_curation SET updated_by=? WHERE updated_by=?",
+                (new_id, old_id),
+            )
+            out["curations"] = int(c_cur.rowcount or 0)
+
+            o_cur = db.execute(
+                "UPDATE resource_reuse_actors SET owner_user_id=? WHERE owner_user_id=?",
+                (new_id, old_id),
+            )
+            out["reuses"] += int(o_cur.rowcount or 0)
+            r_rows = db.execute(
+                "SELECT resource_id, team_id, owner_user_id, title, resource_kind, reuse_count, last_used_at "
+                "FROM resource_reuse_actors WHERE consumer_user_id=?",
+                (old_id,),
+            ).fetchall()
+            for r in r_rows:
+                db.execute(
+                    "INSERT OR REPLACE INTO resource_reuse_actors("
+                    "resource_id, team_id, owner_user_id, consumer_user_id, title, resource_kind, reuse_count, last_used_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        r["resource_id"],
+                        r["team_id"],
+                        r["owner_user_id"],
+                        new_id,
+                        r["title"],
+                        r["resource_kind"],
+                        r["reuse_count"],
+                        r["last_used_at"],
+                    ),
+                )
+                out["reuses"] += 1
+            if r_rows:
+                db.execute("DELETE FROM resource_reuse_actors WHERE consumer_user_id=?", (old_id,))
+        return out

@@ -101,7 +101,15 @@ function extractMentionedHandoffIds(text: string | undefined, excludeId: string)
 }
 
 function InboxView({ tab }: ModuleViewProps) {
-  const { bootstrap, inboxVersion, setInboxCounts, refreshInboxSummary, notify } = useWorkbench();
+  const {
+    bootstrap,
+    inboxVersion,
+    notifications,
+    setInboxCounts,
+    refreshInboxSummary,
+    refreshNotifications,
+    notify,
+  } = useWorkbench();
   const initialDirection: DirectionFilter =
     tab.params?.direction === "received" || tab.params?.direction === "sent"
       ? tab.params.direction
@@ -186,6 +194,9 @@ function InboxView({ tab }: ModuleViewProps) {
     }
     if (tab.params?.selected) {
       setSelectedId(tab.params.selected);
+      setDirection("all");
+      setFilter("all");
+      setHasRepliesOnly(false);
     }
   }, [tab.params?.selected, tab.params?.focusReply]);
 
@@ -411,6 +422,46 @@ function InboxView({ tab }: ModuleViewProps) {
     });
   }, [detail, detailTab, focusTrigger, triggerHighlightReply]);
 
+  // Clear matching local pending reply notifications once the user opens that handoff
+  useEffect(() => {
+    if (!selectedId || notifications.length === 0) return;
+    const matchingReplies = notifications.filter((item) => {
+      const n = item.notification || {};
+      return (
+        String(n.event_type || "") === "work_intent_reply" &&
+        String(n.handoff_id || "") === selectedId
+      );
+    });
+    if (matchingReplies.length === 0) return;
+    void Promise.all(
+      matchingReplies.map((item) =>
+        api.notificationAction({
+          action: "acknowledge",
+          event_key: item.event_key,
+          event_type: "work_intent_reply",
+          handoff_id: selectedId,
+        }),
+      ),
+    ).then(() => refreshNotifications());
+  }, [selectedId, notifications, refreshNotifications]);
+
+  const dismissHandoffNotifications = useCallback(
+    async (handoffId: string) => {
+      const keys = notifications
+        .filter((item) => String(item.notification?.handoff_id || "") === handoffId)
+        .map((item) => item.event_key)
+        .filter(Boolean);
+      if (keys.length === 0) return;
+      try {
+        await api.notificationAction({ action: "dismiss", event_keys: keys, handoff_id: handoffId });
+        await refreshNotifications();
+      } catch {
+        // ignore
+      }
+    },
+    [notifications, refreshNotifications],
+  );
+
   const handleStatus = async (nextStatus: "acknowledged" | "resolved") => {
     if (!selectedId) return;
     setUpdatingStatus(nextStatus);
@@ -418,7 +469,7 @@ function InboxView({ tab }: ModuleViewProps) {
       const res = await api.teamInboxStatus({ handoff_id: selectedId, status: nextStatus });
       if (res.status === "ok") {
         notify(nextStatus === "resolved" ? "已标记为已解决" : "已确认接收", "success");
-        await Promise.all([refreshInbox(), loadDetail(selectedId)]);
+        await Promise.all([refreshInbox(), loadDetail(selectedId), dismissHandoffNotifications(selectedId)]);
       } else {
         notify(String(res.error || "更新状态失败"), "danger");
       }
@@ -447,7 +498,7 @@ function InboxView({ tab }: ModuleViewProps) {
           detail?.is_sender && !detail?.is_recipient ? "补充消息已发送给接收人" : "回复已发送给对方",
           "success",
         );
-        await Promise.all([refreshInbox(), loadDetail(selectedId)]);
+        await Promise.all([refreshInbox(), loadDetail(selectedId), dismissHandoffNotifications(selectedId)]);
       } else {
         notify(String(res.error || res.reason || "发送回复失败"), "danger");
       }
@@ -604,13 +655,17 @@ function InboxView({ tab }: ModuleViewProps) {
               acknowledged: `已确认 (${counts.acknowledged})`,
               resolved: `已解决 (${counts.resolved})`,
             };
+            const isActive = !hasRepliesOnly && filter === f;
             return (
               <button
                 key={f}
                 type="button"
-                onClick={() => setFilter(f)}
+                onClick={() => {
+                  setHasRepliesOnly(false);
+                  setFilter(f);
+                }}
                 className={`px-2 py-1 rounded-md text-xs cursor-pointer transition-colors ${
-                  filter === f
+                  isActive
                     ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
                     : "text-[var(--text-muted)] hover:text-[var(--text)]"
                 }`}
@@ -621,7 +676,14 @@ function InboxView({ tab }: ModuleViewProps) {
           })}
           <button
             type="button"
-            onClick={() => setHasRepliesOnly((v) => !v)}
+            onClick={() => {
+              if (hasRepliesOnly) {
+                setHasRepliesOnly(false);
+              } else {
+                setFilter("all");
+                setHasRepliesOnly(true);
+              }
+            }}
             className={`px-2 py-1 rounded-md text-xs cursor-pointer transition-colors inline-flex items-center gap-1 ${
               hasRepliesOnly
                 ? "bg-emerald-500/15 text-emerald-400 font-medium"
@@ -642,11 +704,28 @@ function InboxView({ tab }: ModuleViewProps) {
           <EmptyState
             icon={<Inbox className="w-8 h-8" />}
             title={
-              direction === "sent"
+              direction === "sent" && filter === "all" && !hasRepliesOnly && !search.trim()
                 ? "暂无我发出的同步记录"
                 : hasRepliesOnly
                   ? "暂无包含回复的同步记录"
-                  : "暂无匹配的同步记录"
+                  : filter === "pending"
+                    ? "当前没有待处理的同步记录"
+                    : "暂无匹配的同步记录"
+            }
+            action={
+              filter !== "all" || hasRepliesOnly || search.trim() ? (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => {
+                    setFilter("all");
+                    setHasRepliesOnly(false);
+                    setSearch("");
+                  }}
+                >
+                  显示全部记录
+                </Button>
+              ) : undefined
             }
           />
         ) : (

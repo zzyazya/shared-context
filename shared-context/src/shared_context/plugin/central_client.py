@@ -197,7 +197,7 @@ class HttpTeamBrokerClient:
                 "owner_user_id",
                 "team_id",
             }
-            if set(refreshed) != expected_fields:
+            if set(refreshed) not in (expected_fields, expected_fields | {"previous_user_id"}):
                 return {
                     "status": "endpoint_registration_failed",
                     "reason": "endpoint_status_binding_contract_invalid",
@@ -206,9 +206,18 @@ class HttpTeamBrokerClient:
             if (
                 refreshed.get("status") != "ok"
                 or refreshed.get("endpoint_id") != endpoint_id
-                or refreshed.get("owner_user_id") != owner_user_id
                 or refreshed.get("team_id") != team_id
             ):
+                return {
+                    "status": "endpoint_registration_failed",
+                    "reason": "endpoint_registration_conflict",
+                    "endpoint_id": endpoint_id,
+                }
+            if refreshed.get("owner_user_id") != owner_user_id:
+                canonical = str(refreshed.get("owner_user_id") or "").strip()
+                if canonical and str(refreshed.get("previous_user_id") or "").strip() == owner_user_id:
+                    self.bind_endpoint_principal(endpoint_id, token, canonical, team_id)
+                    return {**refreshed, "canonical_user_id": canonical}
                 return {
                     "status": "endpoint_registration_failed",
                     "reason": "endpoint_registration_conflict",
@@ -450,16 +459,23 @@ class HttpTeamBrokerClient:
         display_name: str,
         aliases: list[str],
         repo_fingerprints: list[str],
+        target_project_id: str = "",
+        access_mode: str = "",
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "workspace_id": workspace_id,
+            "display_name": display_name,
+            "aliases": aliases,
+            "repo_fingerprints": repo_fingerprints,
+        }
+        if target_project_id:
+            body["target_project_id"] = target_project_id
+        if access_mode:
+            body["access_mode"] = access_mode
         try:
             return self._authenticated_post(
                 self.base_url + "/projects/ensure-workspace",
-                {
-                    "workspace_id": workspace_id,
-                    "display_name": display_name,
-                    "aliases": aliases,
-                    "repo_fingerprints": repo_fingerprints,
-                },
+                body,
                 token=self.token,
             )
         except Exception as exc:
@@ -467,6 +483,148 @@ class HttpTeamBrokerClient:
                 "status": "broker_unavailable",
                 "reason": f"{type(exc).__name__}:{exc}",
                 "project_id": workspace_id,
+            }
+
+    def list_managed_projects(self) -> dict[str, Any]:
+        try:
+            return self._authenticated_post(
+                self.base_url + "/projects/manage/list",
+                {},
+                token=self.token,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "projects": [],
+            }
+
+    def update_project(
+        self,
+        project_id: str,
+        *,
+        display_name: str | None = None,
+        aliases: list[str] | None = None,
+        governance_state: str | None = None,
+        access_mode: str | None = None,
+        allowed_user_ids: list[str] | None = None,
+        maintainer_user_ids: list[str] | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"project_id": project_id}
+        if display_name is not None:
+            body["display_name"] = display_name
+        if aliases is not None:
+            body["aliases"] = aliases
+        if governance_state is not None:
+            body["governance_state"] = governance_state
+        if access_mode is not None:
+            body["access_mode"] = access_mode
+        if allowed_user_ids is not None:
+            body["allowed_user_ids"] = allowed_user_ids
+        if maintainer_user_ids is not None:
+            body["maintainer_user_ids"] = maintainer_user_ids
+        if status is not None:
+            body["status"] = status
+        try:
+            return self._authenticated_post(
+                self.base_url + "/projects/manage/update",
+                body,
+                token=self.token,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "project_id": project_id,
+            }
+
+    def merge_projects(
+        self,
+        source_project_id: str,
+        target_project_id: str,
+    ) -> dict[str, Any]:
+        try:
+            return self._authenticated_post(
+                self.base_url + "/projects/manage/merge",
+                {
+                    "source_project_id": source_project_id,
+                    "target_project_id": target_project_id,
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "source_project_id": source_project_id,
+                "target_project_id": target_project_id,
+            }
+
+    def bind_workspace_to_project(
+        self,
+        *,
+        project_id: str,
+        workspace_id: str,
+        repo_fingerprints: list[str] | None = None,
+        detach_from_project_id: str = "",
+    ) -> dict[str, Any]:
+        try:
+            return self._authenticated_post(
+                self.base_url + "/projects/bind-workspace",
+                {
+                    "project_id": project_id,
+                    "workspace_id": workspace_id,
+                    "repo_fingerprints": list(repo_fingerprints or []),
+                    "detach_from_project_id": detach_from_project_id,
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "project_id": project_id,
+                "workspace_id": workspace_id,
+            }
+
+    def list_central_users(self) -> dict[str, Any]:
+        try:
+            return self._authenticated_post(
+                self.base_url + "/identity/users",
+                {},
+                token=self.token,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "users": [],
+            }
+
+    def rename_user_account(
+        self,
+        old_user_id: str,
+        new_user_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return self._authenticated_post(
+                self.base_url + "/identity/rename",
+                {
+                    "old_user_id": old_user_id,
+                    "new_user_id": new_user_id,
+                    "dry_run": bool(dry_run),
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "old_user_id": old_user_id,
+                "new_user_id": new_user_id,
             }
 
     def list_projects(self) -> list[ProjectRecord]:
@@ -1452,6 +1610,28 @@ class HttpTeamBrokerClient:
             },
         )
 
+    def search_designs_v4(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/designs/search",
+            {"query": str(query or ""), "limit": max(1, min(int(limit or 10), 30))},
+        )
+
+    def read_design_v4(
+        self,
+        design_id: str,
+        *,
+        operation: str = "full_text",
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/designs/read",
+            {"design_id": str(design_id or ""), "operation": str(operation or "full_text")},
+        )
+
     def upsert_design(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._authenticated_post(
             self.base_url + "/designs/upsert",
@@ -1596,6 +1776,43 @@ class DisabledTeamClient:
     def list_projects(self) -> list[ProjectRecord]:
         return []
 
+    def list_managed_projects(self) -> dict[str, Any]:
+        return {
+            "status": "central_not_configured",
+            "reason": "central_broker_url_required",
+            "projects": [],
+        }
+
+    def update_project(self, project_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"status": "central_not_configured", "reason": "central_broker_url_required", "project_id": project_id}
+
+    def merge_projects(self, source_project_id: str, target_project_id: str) -> dict[str, Any]:
+        return {
+            "status": "central_not_configured",
+            "reason": "central_broker_url_required",
+            "source_project_id": source_project_id,
+            "target_project_id": target_project_id,
+        }
+
+    def bind_workspace_to_project(self, *, project_id: str, workspace_id: str, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "status": "central_not_configured",
+            "reason": "central_broker_url_required",
+            "project_id": project_id,
+            "workspace_id": workspace_id,
+        }
+
+    def list_central_users(self) -> dict[str, Any]:
+        return {"status": "central_not_configured", "reason": "central_broker_url_required", "users": []}
+
+    def rename_user_account(self, old_user_id: str, new_user_id: str, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "status": "central_not_configured",
+            "reason": "central_broker_url_required",
+            "old_user_id": old_user_id,
+            "new_user_id": new_user_id,
+        }
+
     def set_project_maintainers(self, project_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "project_id": project_id}
 
@@ -1730,6 +1947,8 @@ class DisabledTeamClient:
     playbook_action = submit_generated_proposal
     delete_playbook = submit_generated_proposal
     list_designs_v4 = submit_generated_proposal
+    search_designs_v4 = submit_generated_proposal
+    read_design_v4 = submit_generated_proposal
     upsert_design = submit_generated_proposal
     design_action_v4 = submit_generated_proposal
     admin_planes_status = submit_generated_proposal

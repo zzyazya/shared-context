@@ -903,22 +903,33 @@ class EndpointCredentialRegistry:
             if current:
                 if current.get("status") == "revoked":
                     raise EndpointCredentialError("endpoint_revoked_reset_required")
+                secret_matches = hmac.compare_digest(
+                    str(current.get("secret_digest", "")),
+                    incoming_secret_digest,
+                )
+                team_matches = current.get("team_id") == team_id
                 exact_binding = (
                     current.get("user_id") == normalized_user_id
-                    and current.get("team_id") == team_id
-                    and hmac.compare_digest(
-                        str(current.get("secret_digest", "")),
-                        incoming_secret_digest,
-                    )
+                    and team_matches
+                    and secret_matches
                 )
-                if not exact_binding:
+                renamed_binding = (
+                    not exact_binding
+                    and team_matches
+                    and secret_matches
+                    and current.get("previous_user_id") == normalized_user_id
+                    and bool(str(current.get("user_id") or "").strip())
+                )
+                if not exact_binding and not renamed_binding:
                     raise EndpointCredentialError("endpoint_registration_conflict")
                 if current.get("status") != "active":
                     raise EndpointCredentialError("endpoint_not_registered_or_inactive")
+                resolved_user_id = str(current["user_id"])
             else:
+                resolved_user_id = normalized_user_id
                 endpoints[endpoint_id] = {
                     "endpoint_id": endpoint_id,
-                    "user_id": normalized_user_id,
+                    "user_id": resolved_user_id,
                     "team_id": team_id,
                     "roles": sorted(set(roles) | {"member"}),
                     "secret_digest": incoming_secret_digest,
@@ -936,7 +947,7 @@ class EndpointCredentialRegistry:
                     },
                 )
         return AuthenticatedPrincipal(
-            user_id=normalized_user_id,
+            user_id=resolved_user_id,
             endpoint_id=endpoint_id,
             team_id=team_id,
             roles=tuple(endpoints[endpoint_id]["roles"]),
@@ -1105,6 +1116,56 @@ class EndpointCredentialRegistry:
             if value.get("user_id") == user_id
             and (include_revoked or value.get("status") != "revoked")
         )
+
+    def rename_user(
+        self,
+        old_user_id: str,
+        new_user_id: str,
+        *,
+        already_locked: bool = False,
+    ) -> dict[str, Any]:
+        old_id = validate_user_id(old_user_id)
+        new_id = validate_user_id(new_user_id)
+        if old_id == new_id:
+            return {"status": "unchanged", "updated_endpoints": 0, "endpoint_ids": []}
+        if not already_locked:
+            with self.store.lock():
+                return self.rename_user(old_id, new_id, already_locked=True)
+        data = self._read_state()
+        endpoints = dict(data.get("endpoints", {}))
+        for ep_id, value in endpoints.items():
+            if (
+                isinstance(value, dict)
+                and value.get("status") == "active"
+                and value.get("user_id") == new_id
+            ):
+                raise EndpointCredentialError("target_user_id_already_exists")
+        stamp = now_iso()
+        updated_ids: list[str] = []
+        for ep_id, value in list(endpoints.items()):
+            if not isinstance(value, dict):
+                continue
+            if value.get("user_id") == old_id:
+                next_entry = dict(value)
+                next_entry["user_id"] = new_id
+                next_entry["previous_user_id"] = old_id
+                next_entry["updated_at"] = stamp
+                endpoints[ep_id] = next_entry
+                updated_ids.append(str(ep_id))
+        if updated_ids:
+            self.store.write_json(
+                self.path,
+                {
+                    "schema": self.SCHEMA,
+                    "revision": int(data.get("revision", 0) or 0) + 1,
+                    "endpoints": endpoints,
+                },
+            )
+        return {
+            "status": "ok",
+            "updated_endpoints": len(updated_ids),
+            "endpoint_ids": sorted(updated_ids),
+        }
 
 
 def endpoint_secret_digest(endpoint_id: str, endpoint_secret: str) -> str:

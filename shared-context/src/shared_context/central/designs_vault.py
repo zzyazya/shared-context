@@ -32,6 +32,7 @@ from ..contracts.governance import (
 from ..contracts.paths import ContextPaths
 from ..contracts.playbooks import (
     DESIGN_VAULT_SCHEMA_VERSION,
+    render_markdown_document,
     safe_doc_slug,
     safe_path_segment,
     validate_doc_id,
@@ -213,6 +214,42 @@ def _json_clone(value: Any) -> Any:
     return json.loads(json.dumps(value, ensure_ascii=False))
 
 
+def _deduplicate_artifact_members(members: Any) -> list[dict[str, Any]]:
+    """Keep only the latest entry per linked artifact identity."""
+    if not isinstance(members, list):
+        return []
+    ordered_keys: list[tuple[str, str]] = []
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in members:
+        if not isinstance(item, Mapping):
+            continue
+        ref = item.get("artifact_ref")
+        ref_map = ref if isinstance(ref, Mapping) else {}
+        view_id = str(
+            item.get("canonical_view_id")
+            or ref_map.get("artifact_view_id")
+            or ""
+        ).strip()
+        resource_id = str(
+            item.get("canonical_resource_id")
+            or ref_map.get("artifact_id")
+            or ""
+        ).strip()
+        binding = str(item.get("binding_display") or "").strip().replace("\\", "/")
+        if view_id:
+            key = ("view", view_id)
+        elif resource_id:
+            key = ("resource", resource_id)
+        elif binding:
+            key = ("binding", binding.casefold())
+        else:
+            continue
+        if key not in by_key:
+            ordered_keys.append(key)
+        by_key[key] = _json_clone(dict(item))
+    return [by_key[key] for key in ordered_keys][-50:]
+
+
 def _slice_text_operation(
     content: str,
     *,
@@ -388,8 +425,11 @@ class CentralDesignVaultRepository:
         fm = dict(doc.frontmatter)
         cid = str(fm.get("canonical_resource_id") or doc.doc_id)
         scope_ref = str(fm.get("governed_scope_ref") or "")
-        scope_type = str(fm.get("governed_scope_type") or ("project" if scope_ref else "owner_private_professional"))
         project_id = str(fm.get("project_id") or fm.get("governed_scope_id") or "")
+        scope_type = str(
+            fm.get("governed_scope_type")
+            or ("project" if (scope_ref or project_id) else "owner_private_professional")
+        )
         owner = str(fm.get("owner_user_id") or "")
         partition = (
             dict(fm["acl_partition"])
@@ -400,6 +440,10 @@ class CentralDesignVaultRepository:
                 else {"kind": "owner_private", "owner_user_id": owner}
             )
         )
+        if isinstance(fm.get("artifact_members"), list):
+            fm["artifact_members"] = _deduplicate_artifact_members(
+                fm.get("artifact_members")
+            )
         return {
             **fm,
             "id": cid,
@@ -542,6 +586,10 @@ class CentralDesignVaultRepository:
         fm["resource_type"] = str(fm.get("resource_type") or "design_evolution")
         fm["lifecycle_status"] = str(fm.get("lifecycle_status") or "active")
         fm["lifecycle_epoch"] = int(fm.get("lifecycle_epoch") or 1)
+        if isinstance(fm.get("artifact_members"), list):
+            fm["artifact_members"] = _deduplicate_artifact_members(
+                fm.get("artifact_members")
+            )
         if not fm.get("project_id") and fm.get("governed_scope_id"):
             fm["project_id"] = str(fm["governed_scope_id"])
         rel_path = self._rel_path_for(cid, fm)
@@ -683,6 +731,9 @@ class CentralDesignVaultRepository:
             "scope_ref": scope_ref,
             "grant_id": grant_id,
         }
+        deduped_members = _deduplicate_artifact_members(
+            meta.get("artifact_members") or []
+        )
         return {
             "resource_id": cid,
             "resource_type": str(meta.get("resource_type") or "design_evolution"),
@@ -720,8 +771,8 @@ class CentralDesignVaultRepository:
                     "canonical_name": str(meta.get("canonical_name") or title),
                     "object_aliases": [str(x) for x in (meta.get("object_aliases") or [])],
                     "module_terms": [str(x) for x in (meta.get("module_terms") or [])],
-                    "artifact_members": _json_clone(meta.get("artifact_members") or []),
-                    "artifact_member_count": len(meta.get("artifact_members") or []),
+                    "artifact_members": deduped_members,
+                    "artifact_member_count": len(deduped_members),
                     "artifact_members_truncated": False,
                     "evolution_excerpt": str(meta.get("evolution_excerpt") or ""),
                     "governed_scope_ref": scope_ref,
@@ -903,15 +954,11 @@ class CentralDesignVaultRepository:
             validated["content_digest"]
         ) != doc.content_sha256:
             raise GeneratedAssetConflictError("design_member_parent_selector_stale")
-        members = [
-            dict(m)
-            for m in (manifest.get("artifact_members") or [])
-            if isinstance(m, Mapping)
-        ]
+        members = _deduplicate_artifact_members(manifest.get("artifact_members") or [])
         matched = next(
             (
                 m
-                for m in members
+                for m in reversed(members)
                 if str(m.get("canonical_view_id") or "") == member_canonical_view_id
                 or str(dict(m.get("artifact_ref") or {}).get("artifact_view_id") or "")
                 == member_canonical_view_id
@@ -1078,6 +1125,114 @@ class CentralDesignVaultRepository:
         items = self.vault.list_docs(filter_fn=_pred, include_body=include_body)
         return {"status": "ok", "count": len(items), "designs": items}
 
+    def _save_revision_snapshot(
+        self,
+        doc: VaultDocument,
+        *,
+        max_snapshots: int = 5,
+    ) -> str:
+        """Persist a lightweight pre-mutation snapshot under ``designs/.history/<id>/``."""
+
+        try:
+            doc_dir = (
+                self.vault.root
+                / ".history"
+                / safe_path_segment(doc.doc_id, fallback="design")
+            )
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            snap_name = f"rev_{int(doc.revision):04d}.md"
+            snap_path = doc_dir / snap_name
+            rendered = render_markdown_document(doc.frontmatter, doc.body)
+            atomic_write_bytes(snap_path, rendered.encode("utf-8"))
+            existing_snaps = sorted(doc_dir.glob("rev_*.md"))
+            if len(existing_snaps) > max_snapshots:
+                for stale in existing_snaps[:-max_snapshots]:
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+            return snap_path.relative_to(self.vault.root).as_posix()
+        except OSError:
+            return ""
+
+    def list_revision_snapshots(self, design_id: str) -> list[str]:
+        clean = safe_path_segment(str(design_id or "").strip(), fallback="design")
+        doc_dir = self.vault.root / ".history" / clean
+        if not doc_dir.is_dir():
+            return []
+        return [p.name for p in sorted(doc_dir.glob("rev_*.md"))]
+
+    def upsert_design_by_member(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        design_id: str = "",
+        manifest: Mapping[str, Any],
+        content: str,
+        expected_revision: int | None = None,
+    ) -> VaultDocument:
+        """Project-authorized collaborative create/update with history snapshot & contributor tracking."""
+
+        self._require_principal(principal)
+        cid = (
+            validate_doc_id(design_id, field_name="design_id")
+            if str(design_id or "").strip()
+            else self.allocate_canonical_resource_id()
+        )
+        authorized_scopes = self._authorized_scope_refs(principal, "read")
+        authorized_projects = self._authorized_project_ids(principal, "read")
+        existing = self.vault.get(cid)
+        if existing is not None:
+            existing_manifest = self._doc_to_manifest(existing)
+            if not self._can_access_manifest(
+                principal, existing_manifest, authorized_scopes, authorized_projects, allow_archived=True
+            ):
+                raise GeneratedAssetAuthorizationError("design_action_forbidden")
+            self._save_revision_snapshot(existing)
+            fm = {**existing.frontmatter, **dict(manifest)}
+            # Preserve original creator
+            fm["owner_user_id"] = str(existing.frontmatter.get("owner_user_id") or principal.user_id)
+        else:
+            fm = dict(manifest)
+            target_proj = str(fm.get("project_id") or "").strip()
+            if target_proj and authorized_projects and target_proj not in authorized_projects:
+                raise GeneratedAssetAuthorizationError("design_project_forbidden")
+            if target_proj:
+                fm.setdefault("governed_scope_type", "project")
+                fm.setdefault("governed_scope_id", target_proj)
+                if not str(fm.get("governed_scope_ref") or "").strip():
+                    for item in self._authorized_scope_items(principal, "read"):
+                        st = str(item.get("scope_type") or "") if isinstance(item, Mapping) else str(getattr(item, "scope_type", "") or "")
+                        pid = str(item.get("subject_id") or item.get("scope_id") or "") if isinstance(item, Mapping) else str(getattr(item, "subject_id", "") or getattr(item, "scope_id", "") or "")
+                        sref = str(item.get("scope_ref") or "") if isinstance(item, Mapping) else str(getattr(item, "scope_ref", "") or "")
+                        if st == "project" and pid == target_proj and sref:
+                            fm["governed_scope_ref"] = sref
+                            break
+            fm.setdefault("owner_user_id", principal.user_id)
+
+        contributors = [
+            str(u).strip()
+            for u in (fm.get("contributors") or [])
+            if str(u).strip()
+        ]
+        owner_uid = str(fm.get("owner_user_id") or "").strip()
+        if owner_uid and owner_uid not in contributors:
+            contributors.insert(0, owner_uid)
+        if principal.user_id not in contributors:
+            contributors.append(principal.user_id)
+        fm["contributors"] = contributors
+        fm["last_edited_by"] = principal.user_id
+        if manifest.get("summary") is not None and manifest.get("description") is None:
+            fm["description"] = str(fm.get("summary") or "")
+        elif manifest.get("description") is not None and manifest.get("summary") is None:
+            fm["summary"] = str(fm.get("description") or "")
+        return self.commit_design_document(
+            canonical_resource_id=cid,
+            manifest=fm,
+            content=content,
+            expected_revision=expected_revision,
+        )
+
     def apply_design_action(
         self,
         principal: AuthenticatedPrincipal,
@@ -1086,6 +1241,7 @@ class CentralDesignVaultRepository:
         *,
         updates: Mapping[str, Any] | None = None,
         expected_revision: int | None = None,
+        is_maintainer_or_admin: bool = False,
     ) -> dict[str, Any]:
         self._require_principal(principal)
         doc = self.vault.get(design_id)
@@ -1098,32 +1254,97 @@ class CentralDesignVaultRepository:
             principal, manifest, authorized_scopes, authorized_projects, allow_archived=True
         ):
             raise GeneratedAssetAuthorizationError("design_action_forbidden")
+
         op = str(action or "").strip().casefold()
+        owner_uid = str(doc.frontmatter.get("owner_user_id") or "").strip()
+        is_owner = (not owner_uid) or (owner_uid == principal.user_id)
+        previous_revision = int(doc.revision)
+
         if op == "delete":
+            if not is_owner and not is_maintainer_or_admin:
+                raise GeneratedAssetAuthorizationError("design_delete_owner_or_maintainer_required")
+            snapshot_rel = self._save_revision_snapshot(doc)
             deleted = self.vault.delete(design_id)
-            return {"status": "ok", "action": "deleted", "design_id": design_id, "deleted": deleted}
+            return {
+                "status": "ok",
+                "action": "deleted",
+                "design_id": design_id,
+                "deleted": deleted,
+                "previous_revision": previous_revision,
+                "snapshot": snapshot_rel,
+            }
+
         fm = dict(doc.frontmatter)
         body = doc.body
         patch = dict(updates or {})
         if op == "archive":
             fm["lifecycle_status"] = "archived"
+            fm["archived_by"] = principal.user_id
         elif op in {"restore", "unarchive"}:
             fm["lifecycle_status"] = "active"
+            fm.pop("archived_by", None)
         elif op == "edit":
             for key in ("title", "summary", "description", "design_domain", "tags", "intents", "module_terms"):
-                if key in patch:
+                if key in patch and patch[key] is not None:
                     fm[key] = patch[key]
+            if patch.get("summary") is not None and patch.get("description") is None:
+                fm["description"] = str(fm.get("summary") or "")
+            elif patch.get("description") is not None and patch.get("summary") is None:
+                fm["summary"] = str(fm.get("description") or "")
             if "body" in patch or "content" in patch:
                 body = str(patch.get("body") if "body" in patch else patch.get("content") or "")
+        elif op == "append":
+            addition = str(
+                patch.get("body")
+                if patch.get("body") is not None
+                else patch.get("content")
+                if patch.get("content") is not None
+                else patch.get("text")
+                or ""
+            ).strip()
+            if not addition:
+                raise ValueError("design_append_content_required")
+            body = f"{body.rstrip()}\n\n{addition}" if body.strip() else addition
+            if patch.get("summary"):
+                fm["summary"] = str(patch["summary"]).strip()
+                if patch.get("description") is None:
+                    fm["description"] = fm["summary"]
+            elif patch.get("description"):
+                fm["description"] = str(patch["description"]).strip()
+                fm["summary"] = fm["description"]
+            if patch.get("title"):
+                fm["title"] = str(patch["title"]).strip()
+            for list_key in ("tags", "intents", "module_terms"):
+                if isinstance(patch.get(list_key), list):
+                    existing_vals = [str(v).strip() for v in (fm.get(list_key) or []) if str(v).strip()]
+                    new_vals = [str(v).strip() for v in patch[list_key] if str(v).strip()]
+                    fm[list_key] = list(dict.fromkeys([*existing_vals, *new_vals]))
         else:
             raise ValueError(f"design_action_invalid:{op}")
+
+        # Save previous revision snapshot & track collaborative contributors
+        snapshot_rel = self._save_revision_snapshot(doc)
+        contributors = [str(u).strip() for u in (fm.get("contributors") or []) if str(u).strip()]
+        if owner_uid and owner_uid not in contributors:
+            contributors.insert(0, owner_uid)
+        if principal.user_id not in contributors:
+            contributors.append(principal.user_id)
+        fm["contributors"] = contributors
+        fm["last_edited_by"] = principal.user_id
+
         updated = self.commit_design_document(
             canonical_resource_id=design_id,
             manifest=fm,
             content=body,
             expected_revision=expected_revision,
         )
-        return {"status": "ok", "action": op, "design": updated.as_dict(include_body=True)}
+        return {
+            "status": "ok",
+            "action": op,
+            "previous_revision": previous_revision,
+            "snapshot": snapshot_rel,
+            "design": updated.as_dict(include_body=True),
+        }
 
     def storage_status(self, route_scopes: Sequence[str] = ("design_thinking",)) -> dict[str, Any]:
         del route_scopes

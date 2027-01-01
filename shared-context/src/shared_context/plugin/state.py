@@ -6,6 +6,7 @@ from pathlib import Path
 import secrets
 from typing import Any
 
+from ..contracts.conflict_review import normalize_git_origin_url
 from ..contracts.identity import normalize_identity_profile, validate_user_id
 from ..contracts.models import (
     AccessPolicy,
@@ -141,6 +142,83 @@ class LocalState:
             self.store.write_json(self.paths.identity, identity)
             self.store.write_json(self.paths.device, device)
         return identity
+
+    def rename_local_identity(
+        self,
+        old_user_id: str,
+        new_user_id: str,
+    ) -> Identity:
+        old_id = validate_user_id(old_user_id)
+        new_id = validate_user_id(new_user_id)
+        with self.store.lock():
+            raw_existing = self.store.read_json(self.paths.identity, None)
+            if not raw_existing:
+                raise RuntimeError("identity_required")
+            existing = identity_from_dict(raw_existing)
+            if existing.user_id != old_id:
+                raise ValueError("local_identity_owner_mismatch")
+            stamp = now_iso()
+            updated = Identity(
+                user_id=new_id,
+                display_name=existing.display_name,
+                job_title=existing.job_title,
+                team_id=existing.team_id,
+                local_device_id=existing.local_device_id,
+                created_at=existing.created_at,
+                updated_at=stamp,
+            )
+            raw_device = self.store.read_json(self.paths.device, None)
+            if raw_device:
+                dev = device_from_dict(raw_device)
+                updated_dev = Device(
+                    local_device_id=dev.local_device_id,
+                    owner_user_id=new_id,
+                    endpoint_id=dev.endpoint_id,
+                    created_at=dev.created_at,
+                    updated_at=stamp,
+                )
+            else:
+                updated_dev = Device(
+                    local_device_id=updated.local_device_id,
+                    owner_user_id=new_id,
+                    endpoint_id=updated.local_device_id,
+                    created_at=updated.created_at,
+                    updated_at=stamp,
+                )
+            self.store.write_json(self.paths.identity, updated)
+            self.store.write_json(self.paths.device, updated_dev)
+
+            # Rewrite owner_user_id and user:<old_id> principals in local resources.json
+            raw_res = self.store.read_json(self.paths.resources, {"resources": []})
+            if isinstance(raw_res, dict) and isinstance(raw_res.get("resources"), list):
+                res_changed = False
+                next_resources: list[Any] = []
+                for item in raw_res["resources"]:
+                    if not isinstance(item, dict):
+                        next_resources.append(item)
+                        continue
+                    copied = dict(item)
+                    if copied.get("owner_user_id") == old_id:
+                        copied["owner_user_id"] = new_id
+                        res_changed = True
+                    access = copied.get("access")
+                    if isinstance(access, dict):
+                        next_access = dict(access)
+                        for key in ("discover", "read"):
+                            vals = next_access.get(key)
+                            if isinstance(vals, list) and f"user:{old_id}" in vals:
+                                next_access[key] = list(
+                                    dict.fromkeys(
+                                        f"user:{new_id}" if v == f"user:{old_id}" else v
+                                        for v in vals
+                                    )
+                                )
+                                res_changed = True
+                        copied["access"] = next_access
+                    next_resources.append(copied)
+                if res_changed:
+                    self.store.write_json(self.paths.resources, {"resources": next_resources})
+        return updated
 
     def require_identity(self) -> Identity:
         identity = self.get_identity()
@@ -895,9 +973,23 @@ def find_vcs_root(path: Path) -> Path | None:
     return None
 
 
-def repo_fingerprint_for_path(path: Path) -> str:
+def repo_fingerprints_for_path(path: Path) -> list[str]:
     root = find_vcs_root(path) or path.resolve()
-    return stable_id("repo", git_origin_url(root) or svn_identity(root) or str(root))
+    raw_origin = git_origin_url(root)
+    if raw_origin:
+        fingerprints: list[str] = []
+        normalized = normalize_git_origin_url(raw_origin)
+        if normalized:
+            fingerprints.append(stable_id("repo", normalized))
+        legacy = stable_id("repo", raw_origin)
+        if legacy not in fingerprints:
+            fingerprints.append(legacy)
+        return fingerprints
+    return [stable_id("repo", svn_identity(root) or str(root))]
+
+
+def repo_fingerprint_for_path(path: Path) -> str:
+    return repo_fingerprints_for_path(path)[0]
 
 
 def git_origin_url(root: Path) -> str:

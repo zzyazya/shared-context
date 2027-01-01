@@ -1,12 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AccountRenameResponse,
   AutoUpdateEventPayload,
   BootstrapSnapshot,
   BundlePreviewData,
   BundleProbeData,
+  CentralUserEntry,
   HandoffDetail,
   LocalStorageStats,
+  ManagedProjectsResponse,
   PagedDesignsResponse,
   PagedDocsResponse,
   PagedInboxResponse,
@@ -211,6 +214,20 @@ export const api = {
     sidecarPost<{ status: string; bootstrap?: BootstrapSnapshot; reason?: string; ai_message?: string; existing_devices?: Array<Record<string, unknown>> }>("/desktop/onboarding", body),
   updateProfile: (body: { display_name?: string; job_title?: string }) =>
     sidecarPost("/desktop/profile", body),
+  accountUsers: () =>
+    sidecarGet<{ status: string; viewer: string; is_admin: boolean; users: CentralUserEntry[]; error?: string }>(
+      "/desktop/account/users",
+    ),
+  renameAccount: (body: { new_user_id: string; target_user_id?: string; dry_run?: boolean }) =>
+    sidecarPost<AccountRenameResponse>("/desktop/account/rename", body),
+  switchAccount: (body: {
+    action: "preview" | "apply";
+    new_user_id?: string;
+    new_display_name?: string;
+    new_job_title?: string;
+    plan_digest?: string;
+    confirmed?: boolean;
+  }) => sidecarPost<Record<string, unknown>>("/desktop/account/switch", body),
   listAgents: () => sidecarGet("/desktop/agents"),
   manageAgents: (body: { target: string; action: "install" | "uninstall" | "repair"; workspace_path?: string }) =>
     sidecarPost("/desktop/agents", body),
@@ -227,6 +244,13 @@ export const api = {
   teamProjects: (refresh = false) =>
     sidecarGet<{ status: string; projects: TeamProjectSummary[]; error?: string }>(
       `/desktop/team/projects${refresh ? "?refresh=1" : ""}`,
+    ),
+  teamProjectsManage: () =>
+    sidecarGet<ManagedProjectsResponse>("/desktop/team/projects/manage"),
+  teamProjectsManageAction: (body: Record<string, unknown>) =>
+    sidecarPost<{ status: string; reason?: string; management?: ManagedProjectsResponse; migrated?: Record<string, number> }>(
+      "/desktop/team/projects/manage",
+      body,
     ),
   teamOverview: (projectId = "", refresh = false) =>
     sidecarGet<{ status: string; viewer: string; projects: TeamProjectSummary[]; current: ProjectOverviewData | null; error?: string }>(

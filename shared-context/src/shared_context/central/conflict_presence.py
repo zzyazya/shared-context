@@ -2096,3 +2096,78 @@ class CentralConflictPresenceService:
                 "added": added,
                 "added_count": len(added),
             }
+
+    def migrate_user(self, old_user_id: str, new_user_id: str) -> dict[str, int]:
+        old_id = str(old_user_id or "").strip()
+        new_id = str(new_user_id or "").strip()
+        if not old_id or not new_id or old_id == new_id:
+            return {"slots": 0, "files": 0, "reviews": 0, "suppressed": 0}
+        out = {"slots": 0, "files": 0, "reviews": 0, "suppressed": 0}
+        with runtime_sqlite_transaction(self.db_path) as db:
+            out["slots"] = int(
+                db.execute(
+                    "UPDATE presence_slots SET user_id=? WHERE user_id=?",
+                    (new_id, old_id),
+                ).rowcount
+                or 0
+            )
+            out["files"] = int(
+                db.execute(
+                    "UPDATE presence_files SET user_id=? WHERE user_id=?",
+                    (new_id, old_id),
+                ).rowcount
+                or 0
+            )
+            out["reviews"] += int(
+                db.execute(
+                    "UPDATE conflict_reviews SET requester_user_id=? WHERE requester_user_id=?",
+                    (new_id, old_id),
+                ).rowcount
+                or 0
+            )
+            p_rows = db.execute(
+                "SELECT * FROM conflict_review_peers WHERE peer_user_id=?",
+                (old_id,),
+            ).fetchall()
+            for r in p_rows:
+                db.execute(
+                    """INSERT OR REPLACE INTO conflict_review_peers(
+                        review_id, peer_user_id, peer_display_name, peer_endpoint_id,
+                        files_json, recommended_mode, status, response_mode,
+                        peer_branch, peer_head_sha, summary_text, note,
+                        payload_key, payload_bytes, payload_expires_at_epoch,
+                        responded_at_epoch, updated_at_epoch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        r["review_id"], new_id, r["peer_display_name"], r["peer_endpoint_id"],
+                        r["files_json"], r["recommended_mode"], r["status"], r["response_mode"],
+                        r["peer_branch"], r["peer_head_sha"], r["summary_text"], r["note"],
+                        r["payload_key"], r["payload_bytes"], r["payload_expires_at_epoch"],
+                        r["responded_at_epoch"], r["updated_at_epoch"],
+                    ),
+                )
+                out["reviews"] += 1
+            if p_rows:
+                db.execute("DELETE FROM conflict_review_peers WHERE peer_user_id=?", (old_id,))
+
+            s_rows = db.execute(
+                "SELECT * FROM suppressed_files WHERE user_id=?",
+                (old_id,),
+            ).fetchall()
+            for r in s_rows:
+                db.execute(
+                    """INSERT OR REPLACE INTO suppressed_files(
+                        team_id, user_id, repo_key, path_key, rel_path,
+                        repo_name, repo_root, suppressed_diff_hash,
+                        suppressed_mtime_epoch, created_at_epoch, expires_at_epoch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        r["team_id"], new_id, r["repo_key"], r["path_key"], r["rel_path"],
+                        r["repo_name"], r["repo_root"], r["suppressed_diff_hash"],
+                        r["suppressed_mtime_epoch"], r["created_at_epoch"], r["expires_at_epoch"],
+                    ),
+                )
+                out["suppressed"] += 1
+            if s_rows:
+                db.execute("DELETE FROM suppressed_files WHERE user_id=?", (old_id,))
+        return out

@@ -665,7 +665,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
           if (scope === "host_broker") {
             void refreshServices();
           }
-          if (scope === "workspaces" || scope === "onboarding") {
+          if (scope === "workspaces" || scope === "onboarding" || scope === "projects") {
             clearAllWorkbenchCaches();
             setDataVersion((v) => v + 1);
             void refreshOverview(activeProjectRef.current, true);

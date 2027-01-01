@@ -82,6 +82,7 @@ from ..contracts.service_control import (
     validate_shutdown_response,
 )
 from ..contracts.utils import now_iso, sha256_text, to_plain
+from .account_migration import list_central_users, migrate_central_user_account
 from .broker import TeamBroker, is_artifact_registry_resource_id
 from .feedback_store import CentralFeedbackStore
 from .web_mutations import (
@@ -637,17 +638,21 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             )
             broker.register_owner_endpoint(
                 endpoint_id=payload["endpoint_id"],
-                owner_user_id=payload["owner_user_id"],
+                owner_user_id=registered_principal.user_id,
                 status=payload.get("status", "online"),
                 url=payload.get("url", ""),
                 token=payload.get("token", ""),
             )
-            return {
+            response: dict[str, Any] = {
                 "status": "ok",
                 "endpoint_id": payload["endpoint_id"],
+                "canonical_user_id": registered_principal.user_id,
                 "owner_private_scope": to_plain(owner_scope),
                 "owner_team_handbook_scope": to_plain(team_handbook_scope),
             }
+            if registered_principal.user_id != owner_user_id:
+                response["account_renamed_from"] = owner_user_id
+            return response
         if path == CONTROL_SHUTDOWN_PATH:
             service_pid = os.getpid()
             validate_shutdown_request(
@@ -1080,12 +1085,17 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             # closed response with its immutable local Identity before it can
             # treat the endpoint as registered.  Request-body owner/team
             # claims are deliberately absent from this authenticated route.
-            return {
+            status_resp: dict[str, Any] = {
                 "status": "ok",
                 "endpoint_id": principal.endpoint_id,
                 "owner_user_id": principal.user_id,
                 "team_id": principal.team_id,
             }
+            ep_entry = endpoint_credentials._read_state().get("endpoints", {}).get(principal.endpoint_id, {})
+            prev_uid = str(ep_entry.get("previous_user_id") or "").strip() if isinstance(ep_entry, dict) else ""
+            if prev_uid and prev_uid != principal.user_id:
+                status_resp["previous_user_id"] = prev_uid
+            return status_resp
         if path == "/user-distillation/route-permission/set":
             supplied = set(payload).difference(
                 {"_authenticated_principal", "actor_user_id"}
@@ -1180,23 +1190,38 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             )
             exp_rev = payload.get("expected_revision")
             try:
-                return governance.playbooks.apply_action(
+                res = governance.playbooks.apply_action(
                     principal,
                     pb_id,
                     op,
                     updates=updates,
                     expected_revision=(int(exp_rev) if exp_rev is not None else None),
                 )
+                broker._audit(
+                    "playbook_action",
+                    principal.user_id,
+                    pb_id,
+                    "allow",
+                    f"playbook_{op}",
+                    {
+                        "action": op,
+                        "previous_revision": res.get("previous_revision"),
+                    },
+                )
+                return res
             except VaultNotFoundError:
                 return {"status": "not_found"}
             except PlaybookAuthorizationError as exc:
+                broker._audit("playbook_action", principal.user_id, pb_id, "deny", str(exc), {"action": op})
                 raise PermissionError(str(exc)) from exc
             except VaultConflictError as exc:
                 raise HttpConflictError(str(exc)) from exc
         if path == PLAYBOOKS_DELETE_PATH:
             pb_id = str(payload.get("playbook_id") or payload.get("id") or "")
             try:
-                return governance.playbooks.apply_action(principal, pb_id, "delete")
+                res = governance.playbooks.apply_action(principal, pb_id, "delete")
+                broker._audit("playbook_action", principal.user_id, pb_id, "allow", "playbook_delete", {"action": "delete"})
+                return res
             except VaultNotFoundError:
                 return {"status": "not_found"}
             except PlaybookAuthorizationError as exc:
@@ -1293,34 +1318,90 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             design_id = str(
                 payload.get("design_id")
                 or payload.get("canonical_resource_id")
-                or governance.designs.allocate_canonical_resource_id()
-            )
+                or ""
+            ).strip()
             manifest_in = dict(payload.get("manifest") or {})
             for k in ("title", "summary", "description", "design_domain", "project_id", "governed_scope_ref", "tags", "intents", "module_terms"):
                 if k in payload and k not in manifest_in:
                     manifest_in[k] = payload[k]
-            manifest_in.setdefault("owner_user_id", principal.user_id)
-            doc = governance.designs.commit_design_document(
-                canonical_resource_id=design_id,
-                manifest=manifest_in,
-                content=str(payload.get("body") or payload.get("content") or ""),
+            exp_rev = payload.get("expected_revision")
+            try:
+                doc = governance.designs.upsert_design_by_member(
+                    principal,
+                    design_id=design_id,
+                    manifest=manifest_in,
+                    content=str(payload.get("body") or payload.get("content") or ""),
+                    expected_revision=(int(exp_rev) if exp_rev is not None else None),
+                )
+            except GeneratedAssetAuthorizationError as exc:
+                broker._audit("design_upsert", principal.user_id, design_id or "new", "deny", str(exc))
+                raise PermissionError(str(exc)) from exc
+            except VaultConflictError as exc:
+                raise HttpConflictError(str(exc)) from exc
+            broker._audit(
+                "design_upsert",
+                principal.user_id,
+                doc.doc_id,
+                "allow",
+                "design_upserted",
+                {"project_id": str(doc.frontmatter.get("project_id") or ""), "revision": doc.revision},
             )
             return {"status": "ok", "design": doc.as_dict(include_body=True)}
         if path == DESIGNS_ACTION_PATH:
             design_id = str(payload.get("design_id") or payload.get("canonical_resource_id") or "")
             op = str(payload.get("action") or "")
-            updates = dict(payload.get("updates") or payload)
+            updates = (
+                dict(payload.get("updates"))
+                if isinstance(payload.get("updates"), Mapping)
+                else {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in {"design_id", "canonical_resource_id", "action", "expected_revision", "_authenticated_principal", "actor_user_id"}
+                }
+            )
             exp_rev = payload.get("expected_revision")
+            # Determine whether caller is host/team admin OR project maintainer for this design's project
+            is_admin = broker.project_service.is_admin_user(principal.user_id, roles=principal.roles)
+            is_maintainer_or_admin = is_admin
+            if not is_maintainer_or_admin:
+                existing_design = governance.designs.vault.get(design_id)
+                proj_id = (
+                    str(existing_design.frontmatter.get("project_id") or "").strip()
+                    if existing_design is not None
+                    else ""
+                )
+                proj = broker.registry.find_project(proj_id) if proj_id else None
+                if proj is not None and broker.project_service.can_manage_project(
+                    proj, principal.user_id, roles=principal.roles
+                ):
+                    is_maintainer_or_admin = True
             try:
-                return governance.designs.apply_design_action(
+                res = governance.designs.apply_design_action(
                     principal,
                     design_id,
                     op,
                     updates=updates,
                     expected_revision=(int(exp_rev) if exp_rev is not None else None),
+                    is_maintainer_or_admin=is_maintainer_or_admin,
                 )
+                broker._audit(
+                    "design_action",
+                    principal.user_id,
+                    design_id,
+                    "allow",
+                    f"design_{op}",
+                    {
+                        "action": op,
+                        "previous_revision": res.get("previous_revision"),
+                        "snapshot": res.get("snapshot", ""),
+                    },
+                )
+                return res
             except VaultNotFoundError:
                 return {"status": "not_found"}
+            except GeneratedAssetAuthorizationError as exc:
+                broker._audit("design_action", principal.user_id, design_id, "deny", str(exc), {"action": op})
+                raise PermissionError(str(exc)) from exc
             except VaultConflictError as exc:
                 raise HttpConflictError(str(exc)) from exc
 
@@ -1948,7 +2029,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 # primary system entry with its sub-docs in design_artifact_members,
                 # so the UI never displays 5 duplicate-titled rows for one system.
                 designs: list[dict[str, Any]] = []
-                deferred_member_expansions: list[tuple[dict[str, Any], str, str, list[str], list[dict[str, Any]], set[str], Any]] = []
+                deferred_member_expansions: list[tuple[dict[str, Any], str, str, list[str], list[dict[str, Any]], set[str], Any, set[str]]] = []
                 if web_section in {"all", "designs", "summary"} and raw_designs:
                     grouped_designs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
                     ungrouped_designs: list[dict[str, Any]] = []
@@ -2053,15 +2134,37 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
 
                         normalizer = _make_normalizer(primary_sref, primary_plane)
 
-                        def _add_member(entry: Mapping[str, Any], members_out: list[dict[str, Any]] = folded_members, seen_ids: set[str] = seen_view_ids, norm_fn: Any = normalizer) -> None:
+                        def _add_member(
+                            entry: Mapping[str, Any],
+                            members_out: list[dict[str, Any]] = folded_members,
+                            seen_ids: set[str] = seen_view_ids,
+                            norm_fn: Any = normalizer,
+                            *,
+                            prefer_newer: bool = False,
+                        ) -> None:
                             normalized = norm_fn(entry)
                             vid = str(normalized.get("canonical_view_id") or "")
                             if vid and vid in seen_ids:
+                                if prefer_newer:
+                                    for idx, existing_item in enumerate(members_out):
+                                        if str(existing_item.get("canonical_view_id") or "") == vid:
+                                            merged_item = dict(existing_item)
+                                            if normalized.get("full_version_digest"):
+                                                merged_item["full_version_digest"] = normalized["full_version_digest"]
+                                            if normalized.get("summary") and not merged_item.get("summary"):
+                                                merged_item["summary"] = normalized["summary"]
+                                            if normalized.get("exact_selector"):
+                                                merged_item["exact_selector"] = normalized["exact_selector"]
+                                            if normalized.get("allowed_read_operations"):
+                                                merged_item["allowed_read_operations"] = normalized["allowed_read_operations"]
+                                            members_out[idx] = merged_item
+                                            break
                                 return
                             if vid:
                                 seen_ids.add(vid)
                             members_out.append(normalized)
 
+                        live_refreshed_vids: set[str] = set()
                         for sib in group_items[1:]:
                             sib_sel = sib.get("exact_selector") or {}
                             if sib_sel.get("plane") != "artifact":
@@ -2072,6 +2175,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                             sib_vid = str(sib_sel.get("canonical_view_id") or sib_meta.get("canonical_view_id") or "")
                             if sib_vid:
                                 parent_view_ids.add(sib_vid)
+                                live_refreshed_vids.add(sib_vid)
                             summary_txt = str(sib.get("summary") or sib.get("description") or "")
                             _add_member(
                                 {
@@ -2089,6 +2193,9 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                             )
                             for sib_child in sib.get("design_artifact_members") or []:
                                 if isinstance(sib_child, Mapping):
+                                    child_vid = str(sib_child.get("canonical_view_id") or "")
+                                    if child_vid:
+                                        live_refreshed_vids.add(child_vid)
                                     _add_member(sib_child)
 
                         existing_members = list(primary.get("design_artifact_members") or [])
@@ -2103,13 +2210,18 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                                 existing_members.append(dict(m))
                         for m in existing_members:
                             if isinstance(m, Mapping):
-                                _add_member(m)
+                                m_ref = dict(m.get("artifact_ref") or {})
+                                m_vid = str(m.get("canonical_view_id") or m_ref.get("artifact_view_id") or "")
+                                _add_member(
+                                    m,
+                                    prefer_newer=(bool(m_vid) and m_vid not in live_refreshed_vids),
+                                )
 
                         if folded_members:
                             primary["design_artifact_members"] = folded_members
                         if web_section != "summary" and primary_sref and (primary_obj_key or parent_view_ids):
                             deferred_member_expansions.append(
-                                (primary, primary_sref, primary_obj_key, sorted(parent_view_ids), folded_members, seen_view_ids, normalizer)
+                                (primary, primary_sref, primary_obj_key, sorted(parent_view_ids), folded_members, seen_view_ids, normalizer, live_refreshed_vids)
                             )
                         designs.append(primary)
                     designs.extend(ungrouped_designs)
@@ -2132,7 +2244,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     if not deferred_member_expansions:
                         return
                     selected_ids = {id(item) for item in selected_items}
-                    for primary, p_sref, p_obj_key, p_vids, folded_members, seen_ids, norm_fn in deferred_member_expansions:
+                    for primary, p_sref, p_obj_key, p_vids, folded_members, seen_ids, norm_fn, refreshed_vids in deferred_member_expansions:
                         if id(primary) not in selected_ids:
                             continue
                         try:
@@ -2151,11 +2263,52 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                                 continue
                             normalized = norm_fn(child)
                             vid = str(normalized.get("canonical_view_id") or "")
+                            if vid:
+                                refreshed_vids.add(vid)
                             if vid and vid in seen_ids:
+                                for idx, existing_item in enumerate(folded_members):
+                                    if str(existing_item.get("canonical_view_id") or "") == vid:
+                                        merged_item = dict(existing_item)
+                                        if normalized.get("full_version_digest"):
+                                            merged_item["full_version_digest"] = normalized["full_version_digest"]
+                                        if normalized.get("summary") and not merged_item.get("summary"):
+                                            merged_item["summary"] = normalized["summary"]
+                                        folded_members[idx] = merged_item
+                                        break
                                 continue
                             if vid:
                                 seen_ids.add(vid)
                             folded_members.append(normalized)
+                        # Sync remaining generated artifact_members to their live
+                        # authorized artifact_registry digest so linked docs remain
+                        # immediately readable after local edits.
+                        if (primary.get("exact_selector") or {}).get("plane") == "generated":
+                            for idx, member_item in enumerate(folded_members):
+                                vid = str(member_item.get("canonical_view_id") or "")
+                                if not vid or vid in refreshed_vids:
+                                    continue
+                                try:
+                                    live_proj = governance.artifact_registry.get_visible_resource(
+                                        vid,
+                                        artifact_search_principal,
+                                        canonical_view_id=vid,
+                                    )
+                                except Exception:
+                                    live_proj = None
+                                if not isinstance(live_proj, Mapping):
+                                    continue
+                                live_meta = dict((live_proj.get("source") or {}).get("metadata") or {})
+                                live_digest = str(live_meta.get("full_content_digest") or "")
+                                if (
+                                    live_digest
+                                    and str(live_meta.get("route_scope") or "") == "design_thinking"
+                                    and str(live_meta.get("canonical_resource_id") or "") == str(member_item.get("canonical_resource_id") or "")
+                                    and str(live_meta.get("governed_scope_ref") or "") == str(member_item.get("governed_scope_ref") or "")
+                                ):
+                                    updated_item = dict(member_item)
+                                    updated_item["full_version_digest"] = live_digest
+                                    folded_members[idx] = updated_item
+                                    refreshed_vids.add(vid)
                         if folded_members:
                             def _member_sort_key(item: Mapping[str, Any]) -> tuple[int, str, str]:
                                 bdisp = str(item.get("binding_display") or "").replace("\\", "/")
@@ -2795,6 +2948,8 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 display_name=str(payload.get("display_name", "")),
                 aliases=payload.get("aliases", []),
                 repo_fingerprints=payload.get("repo_fingerprints", []),
+                target_project_id=str(payload.get("target_project_id", "")),
+                access_mode=str(payload.get("access_mode", "")),
             )
         if path == "/projects/upsert":
             return broker.upsert_project(
@@ -2809,6 +2964,88 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     for item in broker.project_service.list_authorized(principal)
                 ],
             }
+        if path == "/projects/manage/list":
+            return broker.project_service.list_for_management(principal)
+        if path == "/projects/manage/update":
+            return broker.update_project(
+                str(payload.get("project_id", "")),
+                identity_for_principal(principal),
+                roles=tuple(principal.roles),
+                display_name=payload["display_name"] if "display_name" in payload else None,
+                aliases=list(payload["aliases"]) if "aliases" in payload and payload["aliases"] is not None else None,
+                governance_state=payload["governance_state"] if "governance_state" in payload else None,
+                access_mode=payload["access_mode"] if "access_mode" in payload else None,
+                allowed_user_ids=(
+                    list(payload["allowed_user_ids"])
+                    if "allowed_user_ids" in payload and payload["allowed_user_ids"] is not None
+                    else None
+                ),
+                maintainer_user_ids=(
+                    list(payload["maintainer_user_ids"])
+                    if "maintainer_user_ids" in payload and payload["maintainer_user_ids"] is not None
+                    else None
+                ),
+                status=payload["status"] if "status" in payload else None,
+            )
+        if path == "/projects/manage/merge":
+            def _migrate_vaults(src_pid: str, dst_pid: str) -> dict[str, int]:
+                pb_count = 0
+                ds_count = 0
+                try:
+                    pb_count = governance.playbooks.vault.migrate_project(src_pid, dst_pid)
+                except Exception:
+                    pb_count = 0
+                try:
+                    ds_count = governance.designs.vault.migrate_project(src_pid, dst_pid)
+                except Exception:
+                    ds_count = 0
+                return {"playbooks": pb_count, "designs": ds_count}
+
+            return broker.merge_projects(
+                str(payload.get("source_project_id", "")),
+                str(payload.get("target_project_id", "")),
+                identity_for_principal(principal),
+                roles=tuple(principal.roles),
+                vault_migrator=_migrate_vaults,
+            )
+        if path == "/projects/bind-workspace":
+            return broker.bind_workspace_to_project(
+                principal,
+                project_id=str(payload.get("project_id", "")),
+                workspace_id=str(payload.get("workspace_id", "")),
+                repo_fingerprints=list(payload.get("repo_fingerprints") or []),
+                detach_from_project_id=str(payload.get("detach_from_project_id", "")),
+            )
+        if path == "/identity/users":
+            is_admin = broker.project_service.is_admin_user(
+                principal.user_id, roles=principal.roles
+            )
+            return {
+                "status": "ok",
+                "viewer": principal.user_id,
+                "is_admin": is_admin,
+                "users": list_central_users(
+                    broker,
+                    endpoint_credentials,
+                    work_handoffs=work_handoff_service(),
+                ),
+            }
+        if path == "/identity/rename":
+            old_uid = str(payload.get("old_user_id") or principal.user_id).strip()
+            new_uid = str(payload.get("new_user_id") or "").strip()
+            return migrate_central_user_account(
+                broker,
+                governance,
+                endpoint_credentials,
+                principal,
+                old_user_id=old_uid,
+                new_user_id=new_uid,
+                dry_run=bool(payload.get("dry_run", False)),
+                work_handoffs=work_handoff_service(),
+                feedback_store=feedback_store(),
+                conflict_presence=conflict_presence_service(),
+                web_access=web_access,
+            )
         if path == "/projects/maintainers/set":
             return broker.set_project_maintainers(
                 payload["project_id"],

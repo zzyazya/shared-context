@@ -525,3 +525,291 @@ def test_plan_a_prompts_include_domain_kind_contract_and_framework_distinction(
     assert "Built-On-Framework" in artifact_call["system"]
     assert "domain_kind_contract" in artifact_call["rules"]
     assert "product 只能配 product 或 feature" in artifact_call["rules"]["domain_kind_contract"]
+
+
+def test_design_artifact_members_dedup_latest_and_follow_live_registry_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Editing a linked design Markdown doc must never trap Workbench in '资料版本已变化'."""
+    from shared_context.central.design_canonical import _unique_artifact_members
+    from shared_context.plugin.desktop_projections import (
+        fetch_source_content,
+        project_designs_page,
+    )
+
+    # 1. _unique_artifact_members must replace older digests for the same artifact view
+    merged = _unique_artifact_members(
+        [
+            {
+                "artifact_ref": {"identity_kind": "canonical_artifact", "artifact_id": "cart_1", "artifact_view_id": "cview_1"},
+                "canonical_resource_id": "cart_1",
+                "canonical_view_id": "cview_1",
+                "full_version_digest": sha256_text("v1"),
+                "binding_display": "docs/plan.md",
+            },
+            {
+                "artifact_ref": {"identity_kind": "canonical_artifact", "artifact_id": "cart_1", "artifact_view_id": "cview_1"},
+                "canonical_resource_id": "cart_1",
+                "canonical_view_id": "cview_1",
+                "full_version_digest": sha256_text("v2"),
+                "binding_display": "docs/plan.md",
+            },
+        ],
+        [
+            {
+                "artifact_ref": {"identity_kind": "canonical_artifact", "artifact_id": "cart_1", "artifact_view_id": "cview_1"},
+                "canonical_resource_id": "cart_1",
+                "canonical_view_id": "cview_1",
+                "full_version_digest": sha256_text("v3"),
+                "binding_display": "docs/plan.md",
+            },
+        ],
+    )
+    assert len(merged) == 1
+    assert merged[0]["full_version_digest"] == sha256_text("v3")
+
+    # 2. Full Broker round-trip: legacy duplicate artifact_members + live artifact update v3 -> v4
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS", "60")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS", "60")
+    server = start_broker(tmp_path / "team")
+    try:
+        governance = server.governance_control_plane
+        client = HttpTeamBrokerClient(
+            f"http://127.0.0.1:{server.server_port}",
+            token="broker-token",
+        )
+        assert client.register_owner_endpoint(
+            "e1", "gz1001", "team", url="http://127.0.0.1:9", token="endpoint-secret"
+        )["status"] == "ok"
+        principal = governance.endpoint_credentials.principal_for_registered_endpoint("e1")
+        created_proj = governance.project_service.ensure_workspace_project(
+            principal, workspace_id="ws_qz", display_name="qz_luaworkspace"
+        )
+        project_id = str(created_proj["project"]["project_id"])
+        scope = governance.scope_directory.resolve_workspace_project_scope(principal, "ws_qz")
+        scope_ref = scope.scope_ref
+        artifact_principal = governance.artifact_principal(principal)
+
+        v1_digest = sha256_text("# Plan v1\n")
+        v2_digest = sha256_text("# Plan v2\n")
+        v3_digest = sha256_text("# Plan v3\n")
+        v4_text = "# Plan v4\n\nLatest edited design spec.\n"
+        v4_digest = sha256_text(v4_text)
+
+        # Publish initial artifact at v3
+        payload_v3 = publish_payload(
+            user="gz1001",
+            endpoint="e1",
+            local_id="lart_special_room",
+            local_binding_id="bind_special_room",
+            digest=v3_digest,
+            visibility="project",
+            scope=scope_ref,
+            route_scope="design_thinking",
+            view_scope_ref=scope_ref,
+            key="special_room_base",
+            title="特殊房玩法公共底座",
+            read_operations=("summary", "search", "line_range", "full_text"),
+        )
+        payload_v3["manifest"].update(
+            {
+                "artifact_role": "design_artifact",
+                "binding_display": "docs/地下停车场/01-公共底座.md",
+                "governed_scope_type": "project",
+                "governed_scope_id": project_id,
+                "governed_scope_ref": scope_ref,
+                "scope_acl_version": scope.acl_version,
+                "scope_lifecycle_epoch": scope.lifecycle_epoch,
+                "design_domain": "technology",
+                "object_kind": "system",
+                "object_level": "system",
+                "design_object_key": "special_room_base",
+                "canonical_name": "特殊房玩法公共底座",
+                "summary": "底座方案",
+                "document_role": "current_spec",
+                "lifecycle_state": "current",
+                "full_version_digest": v3_digest,
+                "does_not_include_raw_text": True,
+            }
+        )
+        receipt = submit_inline(
+            governance.artifact_registry,
+            "pub-special-v3",
+            payload_v3,
+            artifact_principal,
+        )
+        acknowledge_publish_grant(
+            governance.artifact_registry,
+            artifact_principal,
+            canonical_view_id=receipt["canonical_view_id"],
+        )
+        cid = receipt["canonical_resource_id"]
+        cview = receipt["canonical_view_id"]
+
+        # Write a legacy design doc directly to vault containing 3 duplicate entries [v1, v2, v3]
+        legacy_members = [
+            {
+                "artifact_ref": {"identity_kind": "canonical_artifact", "artifact_id": cid, "artifact_view_id": cview},
+                "canonical_resource_id": cid,
+                "canonical_view_id": cview,
+                "full_version_digest": d,
+                "governed_scope_ref": scope_ref,
+                "binding_display": "docs/地下停车场/01-公共底座.md",
+                "title": "特殊房玩法公共底座",
+                "document_role": "current_spec",
+            }
+            for d in (v1_digest, v2_digest, v3_digest)
+        ]
+        governance.generated_repository.vault.put(
+            doc_id="canonical_special_room",
+            rel_path=f"{project_id}/special_room__canonical_special_room.md",
+            frontmatter={
+                "id": "canonical_special_room",
+                "canonical_resource_id": "canonical_special_room",
+                "route_scope": "design_thinking",
+                "resource_type": "design_evolution",
+                "title": "特殊房玩法公共底座",
+                "canonical_name": "特殊房玩法公共底座",
+                "summary": "公共底座摘要",
+                "design_domain": "technology",
+                "object_kind": "system",
+                "object_level": "system",
+                "standalone_value": "high",
+                "design_object_key": "special_room_base",
+                "owner_user_id": "gz1001",
+                "project_id": project_id,
+                "governed_scope_type": "project",
+                "governed_scope_id": project_id,
+                "governed_scope_ref": scope_ref,
+                "scope_acl_version": scope.acl_version,
+                "scope_lifecycle_epoch": scope.lifecycle_epoch,
+                "lifecycle_status": "active",
+                "artifact_members": legacy_members,
+            },
+            body="# 特殊房玩法公共底座\n\n当前方案正文。\n",
+        )
+
+        # Now update the linked local file to v4 in artifact_registry WITHOUT touching the design doc
+        payload_v4 = publish_payload(
+            user="gz1001",
+            endpoint="e1",
+            local_id="lart_special_room",
+            local_binding_id="bind_special_room",
+            local_record_revision=2,
+            digest=v4_digest,
+            canonical_id=cid,
+            base_revision=receipt["accepted_canonical_record_revision"],
+            base_digest=v3_digest,
+            visibility="project",
+            scope=scope_ref,
+            route_scope="design_thinking",
+            view_scope_ref=scope_ref,
+            artifact_view_revision=2,
+            key="special_room_base",
+            title="特殊房玩法公共底座",
+            read_operations=("summary", "search", "line_range", "full_text"),
+        )
+        payload_v4["manifest"].update(
+            {
+                **payload_v3["manifest"],
+                "full_version_digest": v4_digest,
+            }
+        )
+        receipt_v4 = submit_inline(
+            governance.artifact_registry,
+            "pub-special-v4",
+            payload_v4,
+            artifact_principal,
+        )
+        assert receipt_v4["accepted_full_content_digest"] == v4_digest, receipt_v4
+        acknowledge_publish_grant(
+            governance.artifact_registry,
+            artifact_principal,
+            canonical_view_id=receipt_v4["canonical_view_id"],
+        )
+
+        # Mock owner read-through returning v4 content
+        def fake_owner_read(binding, _requester, *, operation: str, **_kwargs):
+            lines = v4_text.splitlines()
+            return {
+                "status": "readable_now",
+                "resource_id": binding["canonical_view_id"],
+                "operation": operation,
+                "loaded_mode": operation,
+                "content": v4_text,
+                "content_hash": v4_digest,
+                "source_boundary": "owner_side_read_through",
+                "start_line": 1,
+                "end_line": len(lines),
+                "total_lines": len(lines),
+                "next_start_line": 0,
+                "at_source_end": True,
+                "truncated": False,
+                "source_complete": True,
+                "content_complete": True,
+                "continuation_required": False,
+                "must_not_infer_source_end": False,
+                "returned_bytes": len(v4_text.encode("utf-8")),
+                "source_total_bytes": len(v4_text.encode("utf-8")),
+            }
+
+        monkeypatch.setattr(
+            governance.broker, "read_authorized_artifact_binding", fake_owner_read
+        )
+
+        record = {
+            "project_id": project_id,
+            "display_name": "qz_luaworkspace",
+            "workspace_ids": ["ws_qz"],
+            "member_user_ids": ["gz1001"],
+            "maintainers": [],
+        }
+        page, refs = project_designs_page(
+            lambda route, body: client.post_route(route, body),
+            record,
+            "gz1001",
+        )
+        assert len(page["items"]) == 1
+        docs = page["items"][0]["documents"]
+        assert len(docs) == 1
+        doc_ref = refs[docs[0]["id"]]
+        assert doc_ref[0] == "design_member"
+        assert doc_ref[2]["full_version_digest"] == v4_digest
+
+        # Clicking the linked doc in Workbench must succeed and return v4 content!
+        content = fetch_source_content(
+            lambda route, body: client.post_route(route, body),
+            doc_ref,
+        )
+        assert "Latest edited design spec." in content
+
+        # Stale parent selector still fails closed with stale
+        stale_parent = dict(doc_ref[1])
+        stale_parent["content_digest"] = sha256_text("wrong-parent")
+        stale_resp = client.resolve_design_artifact_member(
+            {
+                "parent_exact_selector": stale_parent,
+                "member_canonical_view_id": cview,
+                "operation": "availability",
+            }
+        )
+        assert stale_resp["status"] == "stale"
+
+        # Withdrawing grant still fails closed with permission_required
+        with sqlite3.connect(governance.artifact_registry.db_path) as db:
+            db.execute(
+                "UPDATE artifact_read_grants SET state='withdrawn' WHERE canonical_view_id=?",
+                (cview,),
+            )
+            db.commit()
+        denied = client.resolve_design_artifact_member(
+            {
+                "parent_exact_selector": doc_ref[1],
+                "member_canonical_view_id": cview,
+                "operation": "full_text",
+            }
+        )
+        assert denied["result"]["availability_state"] == "permission_required"
+    finally:
+        stop_server(server)

@@ -50,6 +50,7 @@ OWNER_READ_CAPABILITY_SCHEMA = "owner_read_capability.v3"
 OWNER_READ_CAPABILITY_TTL_SECONDS = 30
 OWNER_READ_OPERATIONS = {"summary", "search", "line_range", "full_text"}
 ARTIFACT_CANONICAL_RESOURCE_PREFIXES = ("cart_", "cview_")
+DEFAULT_HOST_ADMIN_USER_ID = "gz0001"
 
 
 def is_artifact_registry_resource_id(resource_id: str) -> bool:
@@ -74,6 +75,7 @@ class TeamBroker:
             self.registry,
             self.scope_directory,
             team_admin_user_ids=self.team_admin_user_ids,
+            effective_admin_user_ids=self.effective_admin_user_ids,
         )
         self.project_service.rebuild()
 
@@ -614,6 +616,130 @@ class TeamBroker:
             except ValueError:
                 continue
         return sorted(set(normalized))
+
+    def effective_admin_user_ids(self) -> list[str]:
+        configured = self.team_admin_user_ids()
+        if configured:
+            return configured
+        defaults = [DEFAULT_HOST_ADMIN_USER_ID]
+        try:
+            if self.paths.identity.is_file():
+                host_ident = json.loads(self.paths.identity.read_text(encoding="utf-8-sig"))
+                host_uid = str(host_ident.get("user_id") or "").strip()
+                if host_uid:
+                    defaults.append(validate_user_id(host_uid))
+        except (OSError, ValueError):
+            pass
+        return sorted(set(defaults))
+
+    def update_project(
+        self,
+        project_id: str,
+        actor: Identity,
+        *,
+        roles: tuple[str, ...] = (),
+        display_name: str | None = None,
+        aliases: list[str] | None = None,
+        governance_state: str | None = None,
+        access_mode: str | None = None,
+        allowed_user_ids: list[str] | None = None,
+        maintainer_user_ids: list[str] | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        result = self.project_service.update_project(
+            project_id,
+            actor,
+            roles=roles,
+            display_name=display_name,
+            aliases=aliases,
+            governance_state=governance_state,
+            access_mode=access_mode,
+            allowed_user_ids=allowed_user_ids,
+            maintainer_user_ids=maintainer_user_ids,
+            status=status,
+        )
+        allowed = result.get("status") == "ok"
+        self._audit(
+            "update_project",
+            actor.user_id,
+            project_id,
+            "allow" if allowed else "deny",
+            "project_updated"
+            if allowed
+            else str(result.get("reason", "project_update_denied")),
+            {
+                "display_name": display_name,
+                "governance_state": governance_state,
+                "access_mode": access_mode,
+                "status": status,
+            },
+        )
+        return result
+
+    def merge_projects(
+        self,
+        source_project_id: str,
+        target_project_id: str,
+        actor: Identity,
+        *,
+        roles: tuple[str, ...] = (),
+        vault_migrator: Any = None,
+    ) -> dict[str, Any]:
+        result = self.project_service.merge_projects(
+            source_project_id,
+            target_project_id,
+            actor,
+            roles=roles,
+            vault_migrator=vault_migrator,
+        )
+        allowed = result.get("status") == "ok"
+        self._audit(
+            "merge_projects",
+            actor.user_id,
+            f"{source_project_id}->{target_project_id}",
+            "allow" if allowed else "deny",
+            "projects_merged"
+            if allowed
+            else str(result.get("reason", "project_merge_denied")),
+            {
+                "source_project_id": source_project_id,
+                "target_project_id": target_project_id,
+                "migrated": result.get("migrated", {}),
+            },
+        )
+        return result
+
+    def bind_workspace_to_project(
+        self,
+        principal: Any,
+        *,
+        project_id: str,
+        workspace_id: str,
+        repo_fingerprints: list[str] | None = None,
+        detach_from_project_id: str = "",
+    ) -> dict[str, Any]:
+        result = self.project_service.bind_workspace(
+            principal,
+            project_id=project_id,
+            workspace_id=workspace_id,
+            repo_fingerprints=repo_fingerprints or [],
+            detach_from_project_id=detach_from_project_id,
+        )
+        allowed = result.get("status") == "ok"
+        self._audit(
+            "bind_workspace_to_project",
+            principal.user_id,
+            project_id,
+            "allow" if allowed else "deny",
+            "workspace_bound_to_project"
+            if allowed
+            else str(result.get("reason", "workspace_bind_denied")),
+            {
+                "workspace_id": workspace_id,
+                "detached_from": result.get("detached_from", []),
+            },
+        )
+        return result
 
     def add_project_official_resource(self, project_id: str, resource_id: str, actor: Identity) -> dict[str, Any]:
         result = self.project_service.add_official_resource(

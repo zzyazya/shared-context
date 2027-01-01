@@ -230,10 +230,17 @@ class CentralRegistry:
             return None
         return project_from_dict(self.store.read_json(path, {}))
 
-    def find_project_for_workspace(self, workspace_id: str) -> ProjectRecord | None:
+    def find_project_for_workspace(
+        self,
+        workspace_id: str,
+        *,
+        active_only: bool = False,
+    ) -> ProjectRecord | None:
         if not workspace_id:
             return None
         for project in sort_projects_for_matching(self.list_projects()):
+            if active_only and project.status != "active":
+                continue
             if workspace_id == project.project_id or workspace_id in project.workspace_ids:
                 return project
         return None
@@ -6021,6 +6028,7 @@ def sort_projects_for_matching(projects: list[ProjectRecord]) -> list[ProjectRec
     return sorted(
         projects,
         key=lambda item: (
+            item.status != "active",
             item.governance_state != "public",
             item.updated_at,
         ),
@@ -6028,10 +6036,17 @@ def sort_projects_for_matching(projects: list[ProjectRecord]) -> list[ProjectRec
     )
 
 
-def project_for_repo_from_projects(repo_fingerprint: str, projects: list[ProjectRecord]) -> ProjectRecord | None:
+def project_for_repo_from_projects(
+    repo_fingerprint: str,
+    projects: list[ProjectRecord],
+    *,
+    active_only: bool = False,
+) -> ProjectRecord | None:
     if not repo_fingerprint:
         return None
     for project in sort_projects_for_matching(projects):
+        if active_only and project.status != "active":
+            continue
         if repo_fingerprint in project.repo_fingerprints:
             return project
     return None

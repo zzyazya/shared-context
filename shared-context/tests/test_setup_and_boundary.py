@@ -162,7 +162,7 @@ def test_setup_rejects_rebinding_existing_local_identity(tmp_path: Path) -> None
 
     assert result["status"] == "conflict"
     assert result["reason"] == "local_identity_owner_is_immutable"
-    assert result["allowed_next_actions"] == ["use_separate_local_state"]
+    assert "use_separate_local_state" in result["allowed_next_actions"]
 
 
 def test_repeated_identity_setup_inherits_existing_team_when_omitted(

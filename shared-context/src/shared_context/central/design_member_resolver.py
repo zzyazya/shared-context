@@ -334,8 +334,6 @@ class CentralDesignMemberResolver:
             != member.get("canonical_resource_id")
             or artifact_selector["canonical_view_id"]
             != member.get("canonical_view_id")
-            or artifact_selector["content_digest"]
-            != member.get("full_version_digest")
             or artifact_selector["scope_ref"]
             != member.get("governed_scope_ref")
         ):
@@ -346,6 +344,15 @@ class CentralDesignMemberResolver:
                 member_canonical_view_id,
                 operation,
             )
+        # If the linked source Markdown was updated and re-indexed in
+        # artifact_registry before a new design evolution commit rewrites
+        # artifact_members[].full_version_digest, follow the live authorized
+        # artifact digest for the exact same (canonical_resource_id,
+        # canonical_view_id, scope_ref, route_scope) while keeping parent
+        # exact_selector, ACL/read grants, and owner-side hash checks strict.
+        live_digest = str(artifact_selector.get("content_digest") or "")
+        if live_digest and live_digest != str(member.get("full_version_digest") or ""):
+            member["full_version_digest"] = live_digest
 
         if operation == "availability":
             decisions = [

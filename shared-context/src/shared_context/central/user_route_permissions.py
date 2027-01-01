@@ -125,6 +125,48 @@ class UserDistillationRoutePermissionStore:
         if not principal.user_id or not principal.endpoint_id or not principal.team_id:
             raise PermissionError("authenticated_principal_required")
 
+    def migrate_user(self, old_user_id: str, new_user_id: str) -> int:
+        old_id = str(old_user_id or "").strip()
+        new_id = str(new_user_id or "").strip()
+        if not old_id or not new_id or old_id == new_id:
+            return 0
+        with self.store.lock():
+            catalog = self.store.read_json(
+                self.path,
+                {
+                    "schema_version": USER_DISTILLATION_ROUTE_PERMISSION_SCHEMA,
+                    "revision": 0,
+                    "permissions": [],
+                },
+            )
+            rows: list[dict[str, Any]] = []
+            migrated = 0
+            for item in catalog.get("permissions", []):
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                if entry.get("owner_user_id") == old_id:
+                    entry["owner_user_id"] = new_id
+                    entry["updated_at"] = now_iso()
+                    migrated += 1
+                rows.append(entry)
+            if migrated:
+                rows.sort(
+                    key=lambda item: (
+                        str(item.get("team_id", "")),
+                        str(item.get("owner_user_id", "")),
+                    )
+                )
+                self.store.write_json(
+                    self.path,
+                    {
+                        "schema_version": USER_DISTILLATION_ROUTE_PERMISSION_SCHEMA,
+                        "revision": int(catalog.get("revision", 0) or 0) + 1,
+                        "permissions": rows,
+                    },
+                )
+            return migrated
+
 
 __all__ = [
     "USER_DISTILLATION_ROUTE_PERMISSION_SCHEMA",

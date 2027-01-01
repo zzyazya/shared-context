@@ -17,8 +17,28 @@ import {
   Users,
 } from "lucide-react";
 import { Badge, Button, Card, EmptyState, Spinner } from "@/components/ui/primitives";
+import { api } from "@/core/api";
 import type { WorkbenchModule } from "@/core/module-types";
+import type { PendingNotificationItem } from "@/core/types";
 import { useWorkbench } from "@/core/workbench-context";
+
+function describeNotification(item: PendingNotificationItem): { label: string; detail: string } {
+  const n = item.notification || {};
+  const et = String(n.event_type || "");
+  if (et === "work_intent_reply") {
+    const who = String(n.author_display_name || n.author_user_id || "同事");
+    const summary = String(n.summary || n.handoff_title || "收到新回传");
+    return { label: "新回传", detail: `${who}：${summary}` };
+  }
+  if (et === "conflict_review_request") {
+    const who = String(n.requester_display_name || n.requester_user_id || "同事");
+    const goal = String(n.goal || "请求改动冲突预审");
+    return { label: "冲突预审", detail: `${who}：${goal}` };
+  }
+  const who = String(n.sender_display_name || n.sender_user_id || "同事");
+  const title = String(n.title || "新的协作交接");
+  return { label: "新交接", detail: `${who}：${title}` };
+}
 
 function OverviewView() {
   const {
@@ -32,7 +52,56 @@ function OverviewView() {
     notifications,
     openTab,
     refreshAll,
+    refreshNotifications,
+    notify,
   } = useWorkbench();
+
+  const openLatestNotification = async () => {
+    const latest = notifications[0];
+    if (!latest) {
+      openTab("inbox");
+      return;
+    }
+    const n = latest.notification || {};
+    const et = String(n.event_type || "");
+    const hid = String(n.handoff_id || "");
+    const rid = String(n.reply_id || "");
+    if (et === "conflict_review_request") {
+      openTab("changes");
+      return;
+    }
+    if (et === "work_intent_reply") {
+      try {
+        await api.notificationAction({
+          action: "acknowledge",
+          event_key: latest.event_key,
+          event_type: "work_intent_reply",
+          handoff_id: hid,
+        });
+        await refreshNotifications();
+      } catch {
+        // ignore
+      }
+      openTab(
+        "inbox",
+        hid ? (rid ? { selected: hid, focusReply: rid } : { selected: hid }) : undefined,
+      );
+      return;
+    }
+    openTab("inbox", hid ? { selected: hid } : undefined);
+  };
+
+  const dismissAllNotifications = async () => {
+    const keys = notifications.map((item) => item.event_key).filter(Boolean);
+    if (keys.length === 0) return;
+    try {
+      await api.notificationAction({ action: "dismiss", event_keys: keys });
+      await refreshNotifications();
+      notify("已清空未读实时通知", "info");
+    } catch {
+      notify("清空通知失败，请稍后重试", "warning");
+    }
+  };
 
   const counts = projectOverview?.counts;
   const designCount = counts?.designs ?? 0;
@@ -130,19 +199,35 @@ function OverviewView() {
         </div>
 
         {/* Pending notification highlight */}
-        {notifications.length > 0 && (
-          <Card className="px-5 py-4 border-[var(--accent)]/40 bg-[var(--accent-soft)] flex items-center justify-between gap-4">
-            <div className="flex items-center gap-3 min-w-0">
-              <Inbox className="w-5 h-5 text-[var(--accent)] shrink-0" />
-              <div className="text-sm text-[var(--text)] truncate">
-                你有 <span className="font-semibold">{notifications.length}</span> 条未处理的实时协作通知（交接单 / 回传 / 冲突预审）
+        {notifications.length > 0 && (() => {
+          const latestDesc = describeNotification(notifications[0]);
+          return (
+            <Card className="px-5 py-4 border-[var(--accent)]/40 bg-[var(--accent-soft)] flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <Inbox className="w-5 h-5 text-[var(--accent)] shrink-0" />
+                <div className="min-w-0 text-sm text-[var(--text)]">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Badge tone="accent">{latestDesc.label}</Badge>
+                    <span className="truncate font-medium">{latestDesc.detail}</span>
+                    {notifications.length > 1 && (
+                      <span className="text-xs text-[var(--text-muted)]">
+                        （共 {notifications.length} 条未读实时通知）
+                      </span>
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
-            <Button size="sm" variant="primary" onClick={() => openTab("inbox")}>
-              立即查看
-            </Button>
-          </Card>
-        )}
+              <div className="flex items-center gap-2 shrink-0">
+                <Button size="sm" variant="ghost" onClick={() => void dismissAllNotifications()}>
+                  标为已读
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => void openLatestNotification()}>
+                  立即查看
+                </Button>
+              </div>
+            </Card>
+          );
+        })()}
 
         {/* Metric grid */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">

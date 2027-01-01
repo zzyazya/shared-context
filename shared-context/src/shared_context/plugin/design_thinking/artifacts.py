@@ -371,6 +371,16 @@ class DesignArtifactIndexer:
                     "classification_status": "security_rejected",
                 }
                 continue
+            draft_reason = is_draft_or_temp_design_document(relative, text)
+            if draft_reason:
+                precomputed[observation_id] = {
+                    "is_design_artifact": False,
+                    "artifact_disposition": "reject",
+                    "reason": draft_reason,
+                    "confidence": 1.0,
+                    "classification_status": "draft_skipped",
+                }
+                continue
             prepared.append(
                 {
                     "observation_id": observation_id,
@@ -1213,6 +1223,56 @@ class DesignArtifactIndexer:
                 "raw_file_content_stored": False,
             }
             self.state.store.write_json(self.negative_cache_path, {"updated_at": now_iso(), "items": items})
+
+
+def is_draft_or_temp_design_document(relative_path: str, text: str) -> str:
+    """Return a skip reason if a Markdown document is explicitly marked draft/WIP/temp."""
+
+    rel_norm = str(relative_path or "").replace("\\", "/").strip().casefold()
+    parts = [p for p in rel_norm.split("/") if p]
+    if any(p in {"tmp", "temp", "draft", "drafts", "wip", "临时", "草稿"} for p in parts[:-1]):
+        return "document_in_temp_or_draft_directory"
+    filename = parts[-1] if parts else ""
+    if any(
+        token in filename
+        for token in ("[wip]", "[临时]", "[草稿]", "[draft]", "_wip.", "wip_", "_draft.", "draft_", "_temp.", "temp_")
+    ):
+        return "document_filename_marked_draft_or_wip"
+
+    header_lines = str(text or "").splitlines()[:20]
+    header_block = "\n".join(header_lines).casefold()
+    if any(
+        marker in header_block
+        for marker in (
+            "shared-context: ignore",
+            "shared-context: skip",
+            "shared_context: ignore",
+            "shared_context: skip",
+        )
+    ):
+        return "document_explicitly_ignored_by_marker"
+
+    # Check YAML frontmatter status: draft / wip / temp
+    if header_lines and header_lines[0].strip() == "---":
+        for line in header_lines[1:]:
+            stripped = line.strip()
+            if stripped == "---":
+                break
+            low = stripped.casefold()
+            if low.startswith("status:"):
+                val = low.split(":", 1)[1].strip().strip("\"'")
+                if val in {"draft", "wip", "temp", "temporary", "scratch", "临时", "草稿"}:
+                    return "document_frontmatter_status_draft"
+
+    # Check first H1 heading for explicit [WIP] / [临时] / [草稿] / [DRAFT]
+    for line in header_lines:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            low_h1 = stripped.casefold()
+            if any(tag in low_h1 for tag in ("[wip]", "【wip】", "[临时]", "【临时】", "[草稿]", "【草稿】", "[draft]", "【draft】")):
+                return "document_heading_marked_draft_or_wip"
+            break
+    return ""
 
 
 def artifact_classification_failure_is_transient(reason: str) -> bool:

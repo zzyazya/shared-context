@@ -47,7 +47,15 @@ from ..contracts.design_subject_resolution import (
 from ..contracts.generated_read import (
     validate_canonical_generated_exact_read_response,
 )
-from ..contracts.identity import USER_ID_BODY, USER_ID_FORMAT, USER_ID_PATTERN, normalize_user_id
+from ..contracts.identity import (
+    IdentityError,
+    RESERVED_USER_IDS,
+    USER_ID_BODY,
+    USER_ID_FORMAT,
+    USER_ID_PATTERN,
+    normalize_user_id,
+    validate_user_id,
+)
 from ..contracts.work_intent import (
     normalize_cli_permission_mode,
     normalize_recipients,
@@ -101,7 +109,7 @@ from .source_reader import (
     discover_context_inventory,
     progressive_line_page,
 )
-from .state import LocalState, find_vcs_root, infer_workspace_id, repo_fingerprint_for_path
+from .state import LocalState, find_vcs_root, infer_workspace_id, repo_fingerprint_for_path, repo_fingerprints_for_path
 from .central_client import (
     DisabledTeamClient,
     HttpTeamBrokerClient,
@@ -864,7 +872,7 @@ class LocalSidecar:
             if playbook_id:
                 payload["id"] = playbook_id
             return self.team.upsert_playbook(payload)
-        if op in {"confirm", "archive", "revoke", "restore", "delete", "set_visibility", "edit", "correct"}:
+        if op in {"confirm", "archive", "revoke", "restore", "delete", "set_visibility", "edit", "correct", "append"}:
             if not playbook_id:
                 return {"status": "invalid_request", "reason": "playbook_id_required"}
             mapped_op = "edit" if op == "correct" else op
@@ -875,9 +883,9 @@ class LocalSidecar:
                 updates["summary"] = summary
             if body:
                 updates["body"] = body
-            if kind:
+            if kind and mapped_op != "append":
                 updates["kind"] = kind
-            if visibility:
+            if visibility and mapped_op != "append":
                 updates["visibility"] = visibility
             if triggers is not None:
                 updates["triggers"] = list(triggers)
@@ -887,13 +895,125 @@ class LocalSidecar:
                 updates["skills_used"] = list(skills_used)
             if touched_patterns is not None:
                 updates["touched_patterns"] = list(touched_patterns)
-            return self.team.playbook_action(
-                playbook_id,
-                mapped_op,
-                updates=updates or None,
-                expected_revision=expected_revision,
-            )
+            try:
+                return self.team.playbook_action(
+                    playbook_id,
+                    mapped_op,
+                    updates=updates or None,
+                    expected_revision=expected_revision,
+                )
+            except HTTPError as exc:
+                reason = http_error_reason(exc)
+                code = getattr(exc, "code", 0)
+                return {
+                    "status": "conflict" if code == 409 else "forbidden" if code in {401, 403} else "error",
+                    "reason": reason or f"http_{code}",
+                    "playbook_id": playbook_id,
+                }
         return {"status": "invalid_request", "reason": f"unknown_playbook_action:{op}"}
+
+    def manage_design(
+        self,
+        action: str,
+        *,
+        workspace_path: str = ".",
+        design_id: str = "",
+        title: str = "",
+        summary: str = "",
+        body: str = "",
+        design_domain: str = "",
+        tags: list[str] | None = None,
+        expected_revision: int | None = None,
+        include_archived: bool = True,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """List, search, read, create, collaboratively edit/append, archive, restore, or delete Designs."""
+
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "reason": "shared_context_identity_required"}
+        self.refresh_identity_binding()
+        op = str(action or "").strip().casefold()
+        ws = self.state.find_workspace(workspace_path=Path(workspace_path))
+        project_id = self._resolve_project_id_for_workspace(ws) if ws is not None else ""
+
+        if op in {"list", "status"}:
+            return self.team.list_designs_v4(
+                project_id=project_id,
+                domain=(design_domain if design_domain in {"product", "technology", "art"} else ""),
+                include_archived=include_archived,
+                include_body=(op == "status"),
+            )
+        if op == "search":
+            return self.team.search_designs_v4(
+                query=(body or title or summary),
+                limit=limit,
+            )
+        if op == "read":
+            if not design_id:
+                return {"status": "invalid_request", "reason": "design_id_required"}
+            return self.team.read_design_v4(design_id, operation="full_text")
+        if op in {"create", "teach", "draft"}:
+            if not title and not body:
+                return {"status": "invalid_request", "reason": "design_title_or_body_required"}
+            payload: dict[str, Any] = {
+                "project_id": project_id,
+                "title": title or (body.splitlines()[0].lstrip("# ").strip()[:80] if body else "未命名方案"),
+                "summary": summary,
+                "body": body,
+                "design_domain": design_domain if design_domain in {"product", "technology", "art"} else "product",
+                "tags": list(tags or []),
+            }
+            if design_id:
+                payload["design_id"] = design_id
+            if expected_revision is not None:
+                payload["expected_revision"] = expected_revision
+            try:
+                return self.team.upsert_design(payload)
+            except HTTPError as exc:
+                reason = http_error_reason(exc)
+                code = getattr(exc, "code", 0)
+                return {
+                    "status": "conflict" if code == 409 else "forbidden" if code in {401, 403} else "error",
+                    "reason": reason or f"http_{code}",
+                    "design_id": design_id,
+                }
+        if op in {"edit", "correct", "append", "archive", "revoke", "restore", "unarchive", "delete"}:
+            if not design_id:
+                return {"status": "invalid_request", "reason": "design_id_required"}
+            mapped_op = (
+                "edit" if op == "correct"
+                else "archive" if op == "revoke"
+                else "restore" if op == "unarchive"
+                else op
+            )
+            updates: dict[str, Any] = {}
+            if title:
+                updates["title"] = title
+            if summary:
+                updates["summary"] = summary
+            if body:
+                updates["body"] = body
+            if design_domain in {"product", "technology", "art"}:
+                updates["design_domain"] = design_domain
+            if tags is not None:
+                updates["tags"] = list(tags)
+            try:
+                return self.team.design_action_v4(
+                    design_id,
+                    mapped_op,
+                    updates=updates or None,
+                    expected_revision=expected_revision,
+                )
+            except HTTPError as exc:
+                reason = http_error_reason(exc)
+                code = getattr(exc, "code", 0)
+                return {
+                    "status": "conflict" if code == 409 else "forbidden" if code in {401, 403} else "error",
+                    "reason": reason or f"http_{code}",
+                    "design_id": design_id,
+                }
+        return {"status": "invalid_request", "reason": f"unknown_design_action:{op}"}
 
     def distill_playbooks_now(
         self,
@@ -1425,7 +1545,7 @@ class LocalSidecar:
                 f"工号 {user_id} 已绑定在其他活跃设备上（{devices_text}）。"
                 "请先向用户展示上述设备信息并明确询问：这台设备是否也是用户本人的电脑？"
                 "如果用户明确回复是本人设备，请携带 options={'confirm_shared_user_id': true} 重新调用以确认多设备绑定；"
-                "如果用户回复不是本人设备，严禁绑定，请让用户更换新的工号（gz####）重新注册。"
+                "如果用户回复不是本人设备，严禁绑定，请让用户更换新的账号 ID（至少 4 位字母或数字）重新注册。"
             ),
             "allowed_next_actions": ["confirm_shared_user_id", "ask_new_user_id"],
         }
@@ -1582,6 +1702,126 @@ class LocalSidecar:
             ],
         }
 
+    def rename_account(
+        self,
+        new_user_id: str,
+        *,
+        target_user_id: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Rename current user's (or admin-targeted colleague's) account ID across central & local stores."""
+
+        identity = self.state.get_identity()
+        if identity is None:
+            return {
+                "status": "identity_required",
+                "reason": "local_identity_missing",
+                "ai_message": "请先完成本机身份登记后再修改账号 ID。",
+            }
+        try:
+            clean_new = validate_user_id(new_user_id)
+        except IdentityError as exc:
+            return {
+                "status": "invalid_request",
+                "reason": str(exc),
+                "expected_format": USER_ID_FORMAT,
+                "ai_message": str(exc),
+            }
+        raw_target = str(target_user_id or "").strip()
+        if raw_target:
+            try:
+                clean_old = validate_user_id(raw_target)
+            except IdentityError as exc:
+                return {"status": "invalid_request", "reason": str(exc), "ai_message": str(exc)}
+        else:
+            clean_old = identity.user_id
+        if clean_old == clean_new:
+            return {
+                "status": "invalid_request",
+                "reason": "new_user_id_must_differ",
+                "ai_message": f"新账号与当前账号相同（{clean_old}），无需修改。",
+            }
+        is_self = clean_old == identity.user_id
+        central_configured = (
+            not isinstance(self.team, DisabledTeamClient)
+            and self.state.get_policies().team_broker_enabled
+        )
+        if not is_self and not central_configured:
+            return {
+                "status": "unavailable",
+                "reason": "central_broker_required_for_other_user_rename",
+                "ai_message": "修改他人账号需要连接中央服。",
+            }
+
+        central_result: dict[str, Any] = {"status": "skipped", "mode": "local_only"}
+        if central_configured:
+            self.refresh_identity_binding()
+            central_result = self.team.rename_user_account(
+                clean_old,
+                clean_new,
+                dry_run=bool(dry_run),
+            )
+            if central_result.get("status") != "ok":
+                return central_result
+            if dry_run:
+                return central_result
+        elif dry_run:
+            return {
+                "status": "ok",
+                "dry_run": True,
+                "old_user_id": clean_old,
+                "new_user_id": clean_new,
+                "is_self": True,
+                "preview": {
+                    "projects": len(self.state.list_workspaces()),
+                    "playbooks": 0,
+                    "designs": 0,
+                    "handoffs_sent": 0,
+                    "handoffs_received": 0,
+                    "active_endpoints": 1,
+                },
+                "ai_message": f"本机模式：将把本机账号从 {clean_old} 修改为 {clean_new}。",
+            }
+
+        updated_identity = identity
+        if is_self:
+            updated_identity = self.state.rename_local_identity(clean_old, clean_new)
+            self.refresh_identity_binding()
+            self._member_profile_synced = None
+            if central_configured:
+                try:
+                    self._register_owner_endpoint(updated_identity)
+                    self.governance_sync.sync_scopes(updated_identity)
+                except Exception:
+                    pass
+            try:
+                cache_dir = self.paths.central_search_results_cache
+                if cache_dir.is_dir():
+                    for p in cache_dir.glob("*.json"):
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+        self.audit.record(
+            "rename_account",
+            updated_identity.user_id,
+            "rename_account",
+            "allow",
+            "account_renamed",
+            payload={"old_user_id": clean_old, "new_user_id": clean_new, "is_self": is_self},
+        )
+        return {
+            **central_result,
+            "status": "ok",
+            "old_user_id": clean_old,
+            "new_user_id": clean_new,
+            "is_self": is_self,
+            "identity": identity_payload(updated_identity),
+        }
+
     def setup_workspace(
         self,
         workspace_path: str = ".",
@@ -1596,6 +1836,8 @@ class LocalSidecar:
         user_display_name: str = "",
         job_title: str = "",
         confirm_shared_user_id: bool = False,
+        target_project_id: str = "",
+        access_mode: str = "",
     ) -> dict[str, Any]:
         probe = self.probe_workspace(workspace_path)
         if probe["status"] != "ok":
@@ -1648,12 +1890,31 @@ class LocalSidecar:
                 existing,
                 source="workspace_setup_recovery",
             )
-            return self._workspace_setup_ready_response(
+            project_binding: dict[str, Any] | None = None
+            if (target_project_id or access_mode) and not isinstance(self.team, DisabledTeamClient) and self.state.get_policies().team_broker_enabled:
+                try:
+                    reg = self._register_owner_endpoint(identity)
+                    if reg.get("status") == "ok":
+                        project_binding = self._ensure_project_scope(
+                            identity,
+                            existing,
+                            central_ready=True,
+                            target_project_id=target_project_id,
+                            access_mode=access_mode,
+                        )
+                        if project_binding.get("status") == "ok":
+                            self._sync_scopes_after_registration(identity, central_ready=True)
+                except Exception:
+                    project_binding = None
+            resp = self._workspace_setup_ready_response(
                 identity,
                 existing,
                 publication,
                 already_enabled=True,
             )
+            if project_binding is not None:
+                resp["project_binding"] = project_binding
+            return resp
         requested_workspace_id = (
             workspace_id
             or (
@@ -1765,11 +2026,20 @@ class LocalSidecar:
                     else ["setup_workspace"] if reason.startswith("identity_profile_") else ["ask_user_id"]
                 ),
             }
+        suggested_ws_name = str(probe.get("suggested_display_name") or "").strip()
+        effective_ws_display_name = str(display_name or "").strip()
+        if (
+            effective_ws_display_name
+            and identity.display_name
+            and effective_ws_display_name == identity.display_name.strip()
+            and effective_ws_display_name.casefold() != suggested_ws_name.casefold()
+        ):
+            effective_ws_display_name = ""
         try:
             workspace = self.state.enable_workspace(
                 Path(probe["workspace_root"]),
                 workspace_id=requested_workspace_id,
-                display_name=display_name or probe["suggested_display_name"],
+                display_name=effective_ws_display_name or suggested_ws_name,
                 opened_by_agent=opened_by_agent,
             )
         except ValueError as exc:
@@ -1811,13 +2081,32 @@ class LocalSidecar:
             workspace,
             source="workspace_setup",
         )
+        project_binding: dict[str, Any] | None = None
+        if (target_project_id or access_mode) and not isinstance(self.team, DisabledTeamClient) and self.state.get_policies().team_broker_enabled:
+            try:
+                reg = self._register_owner_endpoint(identity)
+                if reg.get("status") == "ok":
+                    project_binding = self._ensure_project_scope(
+                        identity,
+                        workspace,
+                        central_ready=True,
+                        target_project_id=target_project_id,
+                        access_mode=access_mode,
+                    )
+                    if project_binding.get("status") == "ok":
+                        self._sync_scopes_after_registration(identity, central_ready=True)
+            except Exception:
+                project_binding = None
         self.audit.record("setup_workspace", identity.user_id, "setup_workspace", "allow", "workspace_enabled", payload={"workspace_id": workspace.workspace_id})
-        return self._workspace_setup_ready_response(
+        resp = self._workspace_setup_ready_response(
             identity,
             workspace,
             publication,
             already_enabled=False,
         )
+        if project_binding is not None:
+            resp["project_binding"] = project_binding
+        return resp
 
     def _publish_workspace_enabled_event(
         self,
@@ -2137,11 +2426,14 @@ class LocalSidecar:
         workspace: Any,
         *,
         central_ready: bool,
+        target_project_id: str = "",
+        access_mode: str = "",
     ) -> dict[str, Any]:
-        """Materialize an enabled workspace as a team-accessible project.
+        """Materialize an enabled workspace as a governed project scope.
 
         The private/public value is only a governance state. Access is an
-        independent project policy and defaults to the authenticated team.
+        independent project policy and defaults to the authenticated team
+        unless explicitly narrowed (e.g. ``owner_only``).
         """
 
         if not central_ready:
@@ -2154,14 +2446,28 @@ class LocalSidecar:
                 "status": "not_run",
                 "reason": "central_not_configured",
             }
-        return self.team.ensure_workspace_project(
-            workspace_id=workspace.workspace_id,
-            display_name=workspace.display_name or workspace.workspace_id,
-            aliases=[workspace.display_name] if workspace.display_name else [],
-            repo_fingerprints=[
-                repo_fingerprint_for_path(Path(workspace.root_path))
-            ],
-        )
+        ws_root = Path(workspace.root_path)
+        folder_name = ws_root.name or workspace.workspace_id
+        ws_display = str(workspace.display_name or "").strip()
+        if (
+            ws_display
+            and identity.display_name
+            and ws_display == identity.display_name.strip()
+            and ws_display.casefold() != folder_name.casefold()
+        ):
+            ws_display = folder_name
+        safe_display = ws_display or workspace.workspace_id
+        kwargs: dict[str, Any] = {
+            "workspace_id": workspace.workspace_id,
+            "display_name": safe_display,
+            "aliases": [safe_display] if safe_display else [],
+            "repo_fingerprints": repo_fingerprints_for_path(ws_root),
+        }
+        if str(target_project_id or "").strip():
+            kwargs["target_project_id"] = str(target_project_id).strip()
+        if str(access_mode or "").strip():
+            kwargs["access_mode"] = str(access_mode).strip()
+        return self.team.ensure_workspace_project(**kwargs)
 
     def _sync_scopes_after_registration(
         self,
@@ -5107,6 +5413,14 @@ class LocalSidecar:
         )
         if registration.get("status") != "ok":
             return registration
+        canonical_uid = str(registration.get("canonical_user_id") or "").strip()
+        if canonical_uid and canonical_uid != identity.user_id:
+            try:
+                identity = self.state.rename_local_identity(identity.user_id, canonical_uid)
+                self.refresh_identity_binding()
+                self._member_profile_synced = None
+            except Exception:
+                pass
         profile_sync = None
         profile = (identity.display_name, identity.job_title)
         if (
@@ -13241,13 +13555,36 @@ def user_context_query_target(query: str) -> str:
     normalized = query.strip().lower()
     if not normalized:
         return ""
-    match = re.search(rf"\b{USER_ID_BODY}\b", normalized)
-    if not match:
-        return ""
-    has_user_marker = any(marker in normalized for marker in ["用户", "同事", "成员", "user"])
+    has_user_marker = any(marker in normalized for marker in ["用户", "同事", "成员", "账号", "user"])
     has_context_marker = any(marker in normalized for marker in ["项目", "资源", "能力", "工作区", "上下文", "有什么", "有哪些", "看一下", "查一下"])
-    if has_user_marker and has_context_marker:
-        return match.group(0)
+    if not (has_user_marker and has_context_marker):
+        return ""
+    # Prefer legacy gz#### anywhere in the sentence for backwards compatibility.
+    legacy = re.search(r"\bgz[0-9]{4,5}\b", normalized)
+    if legacy:
+        return legacy.group(0)
+    # Otherwise look for a concrete 4+ alphanumeric account ID right after a member marker.
+    after_marker = re.search(
+        rf"(?:用户|同事|成员|账号|user)\s*[:：]?\s*({USER_ID_BODY})\b",
+        normalized,
+    )
+    if after_marker:
+        cand = after_marker.group(1)
+        if cand not in RESERVED_USER_IDS and cand not in {
+            "project",
+            "projects",
+            "context",
+            "resource",
+            "resources",
+            "workspace",
+            "info",
+            "list",
+            "show",
+            "check",
+            "help",
+            "status",
+        }:
+            return cand
     return ""
 
 

@@ -768,3 +768,76 @@ export interface QuickLaunchResponse {
   reason?: string;
   error?: string;
 }
+
+export interface ManagedProjectRecord {
+  project_id: string;
+  display_name: string;
+  aliases: string[];
+  workspace_ids: string[];
+  repo_fingerprints: string[];
+  governance_state: "public" | "private" | string;
+  access_principals: string[];
+  access_mode: "team" | "owner_only" | "restricted" | string;
+  allowed_user_ids: string[];
+  maintainer_user_ids: string[];
+  member_user_ids: string[];
+  status: "active" | "archived" | string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  can_manage: boolean;
+  is_owner: boolean;
+}
+
+export interface WorkspaceBindingInfo {
+  workspace_id: string;
+  display_name: string;
+  root_path: string;
+  enabled: boolean;
+  matched_project_id: string;
+  matched_project_name: string;
+  matched_by: string;
+}
+
+export interface ManagedProjectsResponse {
+  status: string;
+  viewer: string;
+  is_admin: boolean;
+  admin_user_ids: string[];
+  projects: ManagedProjectRecord[];
+  workspace_bindings: WorkspaceBindingInfo[];
+  error?: string;
+}
+
+export interface CentralUserEntry {
+  user_id: string;
+  display_name: string;
+  job_title: string;
+  team_id: string;
+  active_endpoints: number;
+  is_admin: boolean;
+}
+
+export interface AccountRenameResponse {
+  status: string;
+  dry_run?: boolean;
+  old_user_id?: string;
+  new_user_id?: string;
+  is_self?: boolean;
+  reason?: string;
+  ai_message?: string;
+  preview?: {
+    projects: number;
+    project_ids?: string[];
+    active_endpoints: number;
+    playbooks: number;
+    designs: number;
+    resources?: number;
+    handoffs_sent: number;
+    handoffs_received: number;
+    handoff_replies?: number;
+    is_admin?: boolean;
+  };
+  migrated?: Record<string, unknown>;
+  other_active_endpoints?: string[];
+}

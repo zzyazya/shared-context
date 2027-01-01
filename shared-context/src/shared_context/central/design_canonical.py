@@ -814,28 +814,47 @@ def _unique_strings(*values: Any) -> list[str]:
     return result[:100]
 
 
+def _artifact_member_identity_key(
+    item: Mapping[str, Any],
+) -> tuple[str, str] | None:
+    artifact_ref = item.get("artifact_ref")
+    ref = artifact_ref if isinstance(artifact_ref, Mapping) else {}
+    view_id = str(
+        item.get("canonical_view_id")
+        or ref.get("artifact_view_id")
+        or ""
+    ).strip()
+    if view_id:
+        return ("view", view_id)
+    resource_id = str(
+        item.get("canonical_resource_id")
+        or ref.get("artifact_id")
+        or ""
+    ).strip()
+    if resource_id:
+        return ("resource", resource_id)
+    binding = str(item.get("binding_display") or "").strip().replace("\\", "/")
+    if binding:
+        return ("binding", binding.casefold())
+    return None
+
+
 def _unique_artifact_members(*values: Any) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
+    ordered_keys: list[tuple[str, str]] = []
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for value in values:
         if not isinstance(value, list):
             continue
         for item in value:
             if not isinstance(item, Mapping):
                 continue
-            artifact_ref = item.get("artifact_ref", {})
-            if not isinstance(artifact_ref, Mapping):
+            key = _artifact_member_identity_key(item)
+            if key is None:
                 continue
-            key = (
-                str(artifact_ref.get("artifact_id", "")),
-                str(artifact_ref.get("artifact_view_id", "")),
-                str(item.get("full_version_digest", "")),
-            )
-            if key in seen:
-                continue
-            seen.add(key)
-            result.append(dict(item))
-    return result[:50]
+            if key not in by_key:
+                ordered_keys.append(key)
+            by_key[key] = dict(item)
+    return [by_key[key] for key in ordered_keys][-50:]
 
 
 def _mapping(value: Any, path: str) -> Mapping[str, Any]:

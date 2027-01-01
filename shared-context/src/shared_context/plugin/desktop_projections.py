@@ -486,9 +486,26 @@ def _project_resource_rows(
                     str((row.get("source") or {}).get("path_display") or "")
                 ).name
             documents: list[dict[str, Any]] = []
-            for child in row.get("design_artifact_members", []) or []:
-                if not isinstance(child, dict):
-                    continue
+            raw_children = [
+                child
+                for child in (row.get("design_artifact_members", []) or [])
+                if isinstance(child, dict)
+            ]
+            deduped_children: list[dict[str, Any]] = []
+            child_vid_index: dict[str, int] = {}
+            for child in raw_children:
+                c_vid = str(
+                    child.get("canonical_view_id")
+                    or (child.get("exact_selector") or {}).get("canonical_view_id")
+                    or ""
+                ).strip()
+                if c_vid and c_vid in child_vid_index:
+                    deduped_children[child_vid_index[c_vid]] = child
+                else:
+                    if c_vid:
+                        child_vid_index[c_vid] = len(deduped_children)
+                    deduped_children.append(child)
+            for child in deduped_children:
                 binding_display = str(child.get("binding_display") or "").replace("\\", "/").strip()
                 parts = [part for part in binding_display.split("/") if part]
                 if parts:
