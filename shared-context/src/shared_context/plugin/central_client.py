@@ -19,7 +19,13 @@ from ..contracts.design_subject_resolution import (
     validate_design_subject_resolution_response,
 )
 from ..contracts.governance import AuthenticatedPrincipal
-from ..contracts.http_client import current_request_budget, get_json, post_json
+from ..contracts.http_client import (
+    ServiceHTTPConnection,
+    ServiceHTTPSConnection,
+    current_request_budget,
+    get_json,
+    post_json,
+)
 from ..contracts.models import Identity, ProjectRecord, ReadResult, ResourceManifest
 from ..contracts.serde import manifest_from_dict, project_from_dict, read_result_from_dict
 from ..contracts.utils import make_id, to_plain
@@ -869,7 +875,7 @@ class HttpTeamBrokerClient:
         endpoint = urlsplit(self.base_url)
         if endpoint.scheme not in {"http", "https"} or not endpoint.hostname:
             raise ValueError("work_handoff_media_endpoint_invalid")
-        connection_type = HTTPSConnection if endpoint.scheme == "https" else HTTPConnection
+        connection_type = ServiceHTTPSConnection if endpoint.scheme == "https" else ServiceHTTPConnection
         connection = connection_type(endpoint.hostname, endpoint.port, timeout=30)
         return connection, endpoint.path.rstrip("/"), {
             **bearer_header(self.token), **self._principal_headers(),

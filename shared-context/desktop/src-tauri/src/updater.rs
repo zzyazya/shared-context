@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,131 @@ const AUTO_UPDATE_POLL_INTERVAL_SECS: u64 = 120;
 const AUTO_UPDATE_COOLDOWN_SECS: u64 = 600;
 const AUTO_UPDATE_MAX_CONSECUTIVE_ATTEMPTS: u64 = 2;
 const HOT_UPDATE_LOCK_STALE_SECS: u64 = 600;
+const DNS_FALLBACK_SCHEMA: &str = "shared_context_dns_fallback.v1";
+const DNS_FALLBACK_MAX_AGE_SECS: u64 = 30 * 24 * 3600;
+const DNS_FALLBACK_PERSIST_INTERVAL_SECS: u64 = 3600;
+
+fn parse_cacheable_host_port(raw_url: &str) -> Option<(String, u16)> {
+    let trimmed = raw_url.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next()?.split('?').next()?.split('#').next()?;
+    let hostport = authority.rsplit('@').next()?;
+    if hostport.starts_with('[') {
+        // IPv6 literal, never cached as hostname
+        return None;
+    }
+    let (host_raw, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (hostport, default_port),
+    };
+    let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
+        return None;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn read_dns_fallback_ip(home: &Path, host: &str) -> Option<IpAddr> {
+    let cache_path = home.join("dns-fallback-cache.json");
+    let data = read_json_file(&cache_path)?;
+    let entry = data.get("entries")?.get(host)?;
+    let ip_str = entry.get("ip")?.as_str()?.trim();
+    let ip: IpAddr = ip_str.parse().ok()?;
+    if ip.is_unspecified() {
+        return None;
+    }
+    let updated_at = entry.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if updated_at > 0 && now.saturating_sub(updated_at) > DNS_FALLBACK_MAX_AGE_SECS {
+        return None;
+    }
+    Some(ip)
+}
+
+fn write_dns_fallback_ip(home: &Path, host: &str, ip: IpAddr) {
+    if ip.is_unspecified() {
+        return;
+    }
+    let cache_path = home.join("dns-fallback-cache.json");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut root = read_json_file(&cache_path).unwrap_or_else(|| {
+        json!({
+            "schema": DNS_FALLBACK_SCHEMA,
+            "entries": {}
+        })
+    });
+    if !root.is_object() {
+        root = json!({
+            "schema": DNS_FALLBACK_SCHEMA,
+            "entries": {}
+        });
+    }
+    let entries = root
+        .as_object_mut()
+        .and_then(|obj| {
+            obj.insert("schema".into(), json!(DNS_FALLBACK_SCHEMA));
+            if !obj.get("entries").map(|v| v.is_object()).unwrap_or(false) {
+                obj.insert("entries".into(), json!({}));
+            }
+            obj.get_mut("entries")?.as_object_mut()
+        });
+    let Some(entries_map) = entries else {
+        return;
+    };
+    let ip_str = ip.to_string();
+    if let Some(prev) = entries_map.get(host) {
+        let prev_ip = prev.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+        let prev_ts = prev.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(0);
+        if prev_ip == ip_str && now.saturating_sub(prev_ts) < DNS_FALLBACK_PERSIST_INTERVAL_SECS {
+            return;
+        }
+    }
+    entries_map.insert(
+        host.to_string(),
+        json!({
+            "ip": ip_str,
+            "updated_at": now
+        }),
+    );
+    let _ = write_json_atomic(&cache_path, &root);
+}
+
+async fn build_central_http_client_with_fallback(
+    home: &Path,
+    central_url: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if let Some((host, port)) = parse_cacheable_host_port(central_url) {
+        let dns_ok = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map(|mut addrs| addrs.next().is_some())
+            .unwrap_or(false);
+        if !dns_ok {
+            if let Some(cached_ip) = read_dns_fallback_ip(home, &host) {
+                builder = builder.resolve(&host, SocketAddr::new(cached_ip, port));
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| format!("http_client_error: {e}"))
+}
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -656,21 +782,51 @@ pub async fn check_for_updates() -> Value {
     };
 
     let url = format!("{central_url}/releases/latest");
-    let resp = match client
+    let primary_resp = client
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
         .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return json!({
-                "status": "unreachable",
-                "update_available": false,
-                "reason": format!("central_unreachable: {e}"),
-                "local": local,
-                "storage": storage,
-            });
+        .await;
+    let resp = match primary_resp {
+        Ok(r) => {
+            if let (Some((host, _)), Some(remote)) =
+                (parse_cacheable_host_port(&central_url), r.remote_addr())
+            {
+                write_dns_fallback_ip(&ctx.home, &host, remote.ip());
+            }
+            r
+        }
+        Err(primary_err) => {
+            let mut fallback_result: Option<Result<reqwest::Response, reqwest::Error>> = None;
+            if let Some((host, port)) = parse_cacheable_host_port(&central_url) {
+                if let Some(cached_ip) = read_dns_fallback_ip(&ctx.home, &host) {
+                    if let Ok(fb_client) = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(6))
+                        .resolve(&host, SocketAddr::new(cached_ip, port))
+                        .build()
+                    {
+                        fallback_result = Some(
+                            fb_client
+                                .get(&url)
+                                .header("Authorization", format!("Bearer {token}"))
+                                .send()
+                                .await,
+                        );
+                    }
+                }
+            }
+            match fallback_result {
+                Some(Ok(r)) => r,
+                _ => {
+                    return json!({
+                        "status": "unreachable",
+                        "update_available": false,
+                        "reason": format!("central_unreachable: {primary_err}"),
+                        "local": local,
+                        "storage": storage,
+                    });
+                }
+            }
         }
     };
 
@@ -1066,10 +1222,12 @@ async fn apply_hot_update_inner(app: AppHandle, auto_mode: bool) -> Result<Value
     let wb_needs = check["workbench_needs_update"].as_bool().unwrap_or(false);
     let cli_needs = check["client_needs_update"].as_bool().unwrap_or(false);
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("http_client_error: {e}"))?;
+    let http_client = build_central_http_client_with_fallback(
+        &ctx.home,
+        &central_url,
+        Duration::from_secs(180),
+    )
+    .await?;
 
     let mut client_updated = false;
     let mut new_client_dir: Option<PathBuf> = None;
@@ -1362,4 +1520,44 @@ pub fn spawn_auto_update_loop(app: AppHandle) {
             tokio::time::sleep(Duration::from_secs(AUTO_UPDATE_POLL_INTERVAL_SECS)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_fallback_parses_host_and_skips_literals() {
+        assert_eq!(
+            parse_cacheable_host_port("http://GIH-D-27606.game.ntes:8766"),
+            Some(("gih-d-27606.game.ntes".to_string(), 8766))
+        );
+        assert_eq!(
+            parse_cacheable_host_port("https://broker.example.local/api"),
+            Some(("broker.example.local".to_string(), 443))
+        );
+        assert_eq!(parse_cacheable_host_port("http://10.226.101.170:8766"), None);
+        assert_eq!(parse_cacheable_host_port("http://127.0.0.1:8766"), None);
+        assert_eq!(parse_cacheable_host_port("http://localhost:8766"), None);
+        assert_eq!(parse_cacheable_host_port("http://[::1]:8766"), None);
+    }
+
+    #[test]
+    fn dns_fallback_round_trips_shared_json_cache() {
+        let dir = env::temp_dir().join(format!(
+            "sc_dns_fb_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let ip: IpAddr = "10.226.101.170".parse().unwrap();
+        write_dns_fallback_ip(&dir, "gih-d-27606.game.ntes", ip);
+        assert_eq!(
+            read_dns_fallback_ip(&dir, "gih-d-27606.game.ntes"),
+            Some(ip)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

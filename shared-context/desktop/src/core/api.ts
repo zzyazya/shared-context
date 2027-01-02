@@ -16,6 +16,7 @@ import type {
   PagedMembersResponse,
   PagedMethodsResponse,
   ProjectOverviewData,
+  QuickLaunchOptionsResponse,
   QuickLaunchResponse,
   ServicesStatusSnapshot,
   TeamProjectSummary,
@@ -338,6 +339,7 @@ export const api = {
     direction?: "all" | "received" | "sent";
     status?: string;
     hasReplies?: boolean;
+    archived?: "active" | "archived" | "all";
     q?: string;
     offset?: number;
     limit?: number;
@@ -346,11 +348,13 @@ export const api = {
     const p = params || {};
     const direction = p.direction || "received";
     const status = p.status && p.status !== "all" ? p.status : "";
+    const archived = p.archived || "active";
     const limit = p.limit !== undefined ? p.limit : 30;
     return sidecarGet<PagedInboxResponse>(
       `/desktop/team/inbox?direction=${encodeURIComponent(direction)}` +
         `&status=${encodeURIComponent(status)}` +
         `&has_replies=${p.hasReplies ? "1" : "0"}` +
+        `&archived=${encodeURIComponent(archived)}` +
         `&q=${encodeURIComponent(p.q || "")}` +
         `&offset=${Math.max(0, p.offset || 0)}` +
         `&limit=${Math.max(0, limit)}` +
@@ -365,6 +369,21 @@ export const api = {
     sidecarGet<BundleProbeData>(`/desktop/team/handoff/bundle-probe?handoff_id=${encodeURIComponent(handoffId)}`),
   teamInboxStatus: (body: { handoff_id: string; status: string; note?: string }) =>
     sidecarPost("/desktop/team/inbox/status", body),
+  teamInboxArchive: (body: {
+    handoff_id?: string;
+    handoff_ids?: string[];
+    archived?: boolean;
+    archive_resolved?: boolean;
+    direction?: "all" | "received" | "sent";
+  }) =>
+    sidecarPost<{
+      status: string;
+      archived?: boolean;
+      archived_at?: string;
+      handoff_ids?: string[];
+      updated_count?: number;
+      error?: string;
+    }>("/desktop/team/inbox/archive", body),
   teamInboxReply: (body: { handoff_id: string; summary: string; details?: string; status_hint?: string }) =>
     sidecarPost("/desktop/team/inbox/reply", body),
   teamInboxLaunchCli: (body: { handoff_id: string; agent: string; auto_reply?: boolean; permission_mode?: string; mode?: string }) =>
@@ -409,15 +428,34 @@ export const api = {
   teamDiagnostics: () => sidecarGet("/desktop/team/diagnostics"),
   valueSummary: (days = 7) =>
     sidecarGet<ValueSummaryResponse>(`/desktop/value-summary?days=${Math.max(1, Math.min(30, days))}`),
+  quickLaunchOptions: (params?: {
+    agent?: string;
+    project?: string;
+    workspacePath?: string;
+    limit?: number;
+  }) => {
+    const p = params || {};
+    return sidecarGet<QuickLaunchOptionsResponse>(
+      `/desktop/quick-launch/options?agent=${encodeURIComponent(p.agent || "codex")}` +
+        `&project=${encodeURIComponent(p.project || "")}` +
+        `&workspace_path=${encodeURIComponent(p.workspacePath || "")}` +
+        `&limit=${Math.max(1, Math.min(50, p.limit || 20))}`,
+    );
+  },
   quickLaunch: (body: {
     scenario: string;
     agent?: string;
     project_id?: string;
     workspace_path?: string;
+    workspace_name?: string;
     target_id?: string;
     target_name?: string;
+    task_kind?: "bug" | "optimize" | "feature" | string;
     topic?: string;
     prompt?: string;
+    session_id?: string;
+    session_agent?: string;
+    session_title?: string;
     permission_mode?: string;
     dry_run?: boolean;
   }) => sidecarPost<QuickLaunchResponse>("/desktop/quick-launch", body),

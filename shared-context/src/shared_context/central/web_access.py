@@ -18,7 +18,7 @@ WEB_READ_PATHS = frozenset({
     "/generated/read", "/generated/design-member/resolve",
     "/playbooks/list", "/playbooks/search", "/playbooks/read",
     "/designs/list", "/designs/search", "/designs/read",
-    "/web/inbox", "/web/inbox/status", "/web/inbox/launch-cli", "/web/feedback", "/web/methods/action", "/web/design/action", "/web/diagnostics",
+    "/web/inbox", "/web/inbox/status", "/web/inbox/archive", "/web/inbox/launch-cli", "/web/feedback", "/web/methods/action", "/web/design/action", "/web/diagnostics",
     "/web/conflicts/files", "/web/conflicts/files/mutate",
     "/work-intents/read", MEDIA_DOWNLOAD_PATH, "/web/logout", "/web/register",
 })

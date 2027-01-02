@@ -213,3 +213,82 @@ def test_post_json_clamps_connect_timeout_to_current_request_budget(
             )
 
     assert observed == pytest.approx([0.25])
+
+
+def test_dns_fallback_persists_last_known_ip_and_survives_nxdomain(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    cache_file = tmp_path / "dns-fallback-cache.json"
+    http_client.configure_dns_fallback_cache(cache_file, clear_memory=True)
+
+    seen_hosts: list[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_hosts.append(str(self.headers.get("Host") or ""))
+            body = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    real_getaddrinfo = socket.getaddrinfo
+    dns_broken = {"value": False}
+
+    def fake_getaddrinfo(host, p, family=0, socktype=0, proto=0, flags=0):
+        if host == "broker-dns-test.game.ntes":
+            if dns_broken["value"]:
+                raise socket.gaierror(11001, "getaddrinfo failed (NXDOMAIN)")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(p)))]
+        return real_getaddrinfo(host, p, family, socktype, proto, flags)
+
+    monkeypatch.setattr(http_client.socket, "getaddrinfo", fake_getaddrinfo)
+    try:
+        # 1. Normal DNS works -> connects and caches 127.0.0.1 on disk
+        res1 = http_client.get_json(f"http://broker-dns-test.game.ntes:{port}/health", timeout=3.0)
+        assert res1 == {"status": "ok"}
+        assert cache_file.is_file()
+        persisted = json.loads(cache_file.read_text(encoding="utf-8"))
+        assert persisted["schema"] == http_client.DNS_FALLBACK_SCHEMA
+        assert persisted["entries"]["broker-dns-test.game.ntes"]["ip"] == "127.0.0.1"
+
+        # 2. Simulate process restart (clear memory) + DNS NXDOMAIN -> falls back to cached IP
+        http_client.configure_dns_fallback_cache(cache_file, clear_memory=True)
+        dns_broken["value"] = True
+        res2 = http_client.get_json(f"http://broker-dns-test.game.ntes:{port}/health", timeout=3.0)
+        assert res2 == {"status": "ok"}
+        # Original Host header preserved even when dialing cached IP
+        assert seen_hosts == [
+            f"broker-dns-test.game.ntes:{port}",
+            f"broker-dns-test.game.ntes:{port}",
+        ]
+
+        # 3. Literal IPs & localhost must never be cached
+        http_client.record_dns_fallback_ip("127.0.0.1", "127.0.0.1")
+        http_client.record_dns_fallback_ip("localhost", "127.0.0.1")
+        assert http_client.get_dns_fallback_ip("127.0.0.1") is None
+        assert http_client.get_dns_fallback_ip("localhost") is None
+
+        # 4. Expired entry (>30d) is rejected and raises NXDOMAIN
+        persisted["entries"]["broker-dns-test.game.ntes"]["updated_at"] = 1
+        cache_file.write_text(json.dumps(persisted), encoding="utf-8")
+        http_client.configure_dns_fallback_cache(cache_file, clear_memory=True)
+        with pytest.raises(OSError):
+            http_client.get_json(f"http://broker-dns-test.game.ntes:{port}/health", timeout=2.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        http_client.configure_dns_fallback_cache(None, clear_memory=True)

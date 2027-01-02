@@ -22,6 +22,10 @@ from typing import Any, Callable, Iterator
 from urllib import request as urlrequest
 import zipfile
 
+from ..contracts.http_client import (
+    configure_dns_fallback_cache,
+    urlopen as service_urlopen,
+)
 from ..contracts.storage import atomic_write_bytes
 from ..contracts.utils import now_iso
 
@@ -118,7 +122,7 @@ def _http_get_json(url: str, token: str, timeout: float = 6.0) -> dict[str, Any]
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urlrequest.Request(url, headers=headers, method="GET")
-    with urlrequest.urlopen(req, timeout=timeout) as resp:
+    with service_urlopen(req, timeout=timeout) as resp:
         raw = resp.read(2 * 1024 * 1024)
     parsed = json.loads(raw.decode("utf-8-sig"))
     return parsed if isinstance(parsed, dict) else {}
@@ -131,7 +135,7 @@ def _download_and_verify_sha256(url: str, token: str, dest: Path, expected_sha25
         headers["Authorization"] = f"Bearer {token}"
     req = urlrequest.Request(url, headers=headers, method="GET")
     hasher = hashlib.sha256()
-    with urlrequest.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
+    with service_urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
         while True:
             chunk = resp.read(256 * 1024)
             if not chunk:
@@ -255,6 +259,7 @@ def check_and_apply_client_auto_update(
     conn = _resolve_central_connection(home)
     if conn is None:
         return {"status": "skipped", "reason": "central_not_configured"}
+    configure_dns_fallback_cache(home / "dns-fallback-cache.json")
     central_url, token = conn
 
     try:

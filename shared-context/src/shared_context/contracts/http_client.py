@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import ipaddress
 import json
 import math
 from http.client import HTTPConnection, HTTPSConnection
+import os
+from pathlib import Path
 import socket
 from threading import Event, Lock
 import time
@@ -16,20 +19,156 @@ from .auth import bearer_header
 
 DEFAULT_MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
+DNS_FALLBACK_SCHEMA = "shared_context_dns_fallback.v1"
+DNS_FALLBACK_MAX_AGE_SECONDS = 30 * 24 * 3600
+_DNS_FALLBACK_PERSIST_INTERVAL_SECONDS = 3600
+
+_DNS_CACHE_LOCK = Lock()
+_DNS_CACHE_PATH: Path | None = None
+_DNS_CACHE_ENTRIES: dict[str, tuple[str, int]] = {}
+_DNS_CACHE_LAST_PERSISTED: dict[str, tuple[str, int]] = {}
 
 
-def _create_service_connection(
-    address: tuple[str, int],
-    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
-    source_address: Any = None,
-) -> socket.socket:
-    deadline = (
-        time.monotonic() + float(timeout)
-        if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None
-        else None
-    )
-    addresses = socket.getaddrinfo(address[0], address[1], 0, socket.SOCK_STREAM)
-    addresses.sort(key=lambda item: item[0] != socket.AF_INET)
+def _is_cacheable_hostname(host: str) -> bool:
+    clean = str(host or "").strip().rstrip(".").casefold()
+    if not clean or clean == "localhost" or clean.endswith(".localhost"):
+        return False
+    try:
+        ipaddress.ip_address(clean.strip("[]"))
+        return False
+    except ValueError:
+        return True
+
+
+def _normalize_ip_literal(ip_text: str) -> str | None:
+    clean = str(ip_text or "").strip().split("%", 1)[0]
+    if not clean:
+        return None
+    try:
+        parsed = ipaddress.ip_address(clean)
+    except ValueError:
+        return None
+    if parsed.is_unspecified:
+        return None
+    return str(parsed)
+
+
+def _load_dns_cache_file_unlocked(path: Path) -> None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict):
+        return
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return
+    now_epoch = int(time.time())
+    for raw_host, entry in entries.items():
+        host = str(raw_host or "").strip().rstrip(".").casefold()
+        if not _is_cacheable_hostname(host) or not isinstance(entry, dict):
+            continue
+        ip_val = _normalize_ip_literal(str(entry.get("ip") or ""))
+        if not ip_val:
+            continue
+        try:
+            updated_at = int(entry.get("updated_at") or 0)
+        except (TypeError, ValueError):
+            updated_at = 0
+        if updated_at > 0 and (now_epoch - updated_at) > DNS_FALLBACK_MAX_AGE_SECONDS:
+            continue
+        existing = _DNS_CACHE_ENTRIES.get(host)
+        if existing is None or updated_at >= existing[1]:
+            _DNS_CACHE_ENTRIES[host] = (ip_val, updated_at)
+            _DNS_CACHE_LAST_PERSISTED[host] = (ip_val, updated_at)
+
+
+def _persist_dns_cache_unlocked(path: Path) -> None:
+    payload = {
+        "schema": DNS_FALLBACK_SCHEMA,
+        "entries": {
+            host: {"ip": ip_val, "updated_at": updated_at}
+            for host, (ip_val, updated_at) in sorted(_DNS_CACHE_ENTRIES.items())
+        },
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def configure_dns_fallback_cache(
+    cache_path: Path | str | None,
+    *,
+    clear_memory: bool = False,
+) -> None:
+    """Configure persistent disk path for last-known-good DNS IP fallback."""
+    global _DNS_CACHE_PATH
+    resolved = Path(cache_path).expanduser().resolve() if cache_path is not None else None
+    with _DNS_CACHE_LOCK:
+        path_changed = resolved != _DNS_CACHE_PATH
+        _DNS_CACHE_PATH = resolved
+        if clear_memory or path_changed:
+            _DNS_CACHE_ENTRIES.clear()
+            _DNS_CACHE_LAST_PERSISTED.clear()
+        if resolved is not None and resolved.is_file():
+            _load_dns_cache_file_unlocked(resolved)
+
+
+def get_dns_fallback_ip(host: str) -> str | None:
+    """Return cached last-known-good IP for ``host`` if still within TTL."""
+    clean = str(host or "").strip().rstrip(".").casefold()
+    if not _is_cacheable_hostname(clean):
+        return None
+    now_epoch = int(time.time())
+    with _DNS_CACHE_LOCK:
+        entry = _DNS_CACHE_ENTRIES.get(clean)
+        if entry is None and _DNS_CACHE_PATH is not None and _DNS_CACHE_PATH.is_file():
+            _load_dns_cache_file_unlocked(_DNS_CACHE_PATH)
+            entry = _DNS_CACHE_ENTRIES.get(clean)
+        if entry is None:
+            return None
+        ip_val, updated_at = entry
+        if updated_at > 0 and (now_epoch - updated_at) > DNS_FALLBACK_MAX_AGE_SECONDS:
+            _DNS_CACHE_ENTRIES.pop(clean, None)
+            return None
+        return ip_val
+
+
+def record_dns_fallback_ip(host: str, ip: str) -> None:
+    """Record a verified connectable IP for ``host`` (throttled disk persistence)."""
+    clean = str(host or "").strip().rstrip(".").casefold()
+    if not _is_cacheable_hostname(clean):
+        return
+    ip_val = _normalize_ip_literal(ip)
+    if not ip_val:
+        return
+    now_epoch = int(time.time())
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE_ENTRIES[clean] = (ip_val, now_epoch)
+        path = _DNS_CACHE_PATH
+        if path is None:
+            return
+        last = _DNS_CACHE_LAST_PERSISTED.get(clean)
+        should_persist = (
+            last is None
+            or last[0] != ip_val
+            or (now_epoch - last[1]) >= _DNS_FALLBACK_PERSIST_INTERVAL_SECONDS
+        )
+        if should_persist:
+            _DNS_CACHE_LAST_PERSISTED[clean] = (ip_val, now_epoch)
+            _persist_dns_cache_unlocked(path)
+
+
+def _dial_addresses(
+    addresses: list[Any],
+    timeout: Any,
+    deadline: float | None,
+    source_address: Any,
+) -> tuple[socket.socket, str]:
     error: OSError | None = None
     for family, kind, protocol, _canonical_name, target in addresses:
         remaining = None if deadline is None else deadline - time.monotonic()
@@ -42,7 +181,7 @@ def _create_service_connection(
             if source_address:
                 connection.bind(source_address)
             connection.connect(target)
-            return connection
+            return connection, str(target[0])
         except OSError as failure:
             error = failure
             connection.close()
@@ -51,16 +190,66 @@ def _create_service_connection(
     raise OSError("http_address_resolution_empty")
 
 
-class _ServiceHTTPConnection(HTTPConnection):
+def _create_service_connection(
+    address: tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: Any = None,
+) -> socket.socket:
+    host, port = address[0], address[1]
+    deadline = (
+        time.monotonic() + float(timeout)
+        if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None
+        else None
+    )
+    used_fallback = False
+    try:
+        addresses = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except socket.gaierror:
+        cached_ip = get_dns_fallback_ip(host)
+        if not cached_ip:
+            raise
+        addresses = socket.getaddrinfo(
+            cached_ip, port, 0, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST
+        )
+        used_fallback = True
+    addresses.sort(key=lambda item: item[0] != socket.AF_INET)
+    try:
+        connection, connected_ip = _dial_addresses(
+            addresses, timeout, deadline, source_address
+        )
+        if not used_fallback:
+            record_dns_fallback_ip(host, connected_ip)
+        return connection
+    except OSError as exc:
+        if used_fallback or str(exc) == "http_connect_deadline_exceeded":
+            raise
+        cached_ip = get_dns_fallback_ip(host)
+        tried_ips = {str(item[4][0]) for item in addresses if len(item) >= 5 and item[4]}
+        if not cached_ip or cached_ip in tried_ips:
+            raise
+        fallback_addrs = socket.getaddrinfo(
+            cached_ip, port, 0, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST
+        )
+        connection, _ = _dial_addresses(
+            fallback_addrs, timeout, deadline, source_address
+        )
+        return connection
+
+
+class ServiceHTTPConnection(HTTPConnection):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._create_connection = _create_service_connection
 
 
-class _ServiceHTTPSConnection(HTTPSConnection):
+class ServiceHTTPSConnection(HTTPSConnection):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._create_connection = _create_service_connection
+
+
+_ServiceHTTPConnection = ServiceHTTPConnection
+_ServiceHTTPSConnection = ServiceHTTPSConnection
 
 
 class _ServiceHTTPHandler(HTTPHandler):
@@ -329,11 +518,19 @@ def get_json(
 
 __all__ = [
     "DEFAULT_MAX_JSON_RESPONSE_BYTES",
+    "DNS_FALLBACK_MAX_AGE_SECONDS",
+    "DNS_FALLBACK_SCHEMA",
     "RequestBudget",
     "RequestBudgetExceeded",
+    "ServiceHTTPConnection",
+    "ServiceHTTPSConnection",
+    "configure_dns_fallback_cache",
     "current_request_budget",
+    "get_dns_fallback_ip",
     "get_json",
     "post_json",
     "read_json_response",
+    "record_dns_fallback_ip",
     "request_budget_scope",
+    "urlopen",
 ]

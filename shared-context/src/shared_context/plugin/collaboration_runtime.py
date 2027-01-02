@@ -594,6 +594,11 @@ class CollaborationCoordinator:
                     downloaded_paths.append(local_path)
                     if Path(fname or local_path).suffix.casefold() in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
                         image_paths.append(local_path)
+        replies = (
+            [item for item in detail.get("replies", []) if isinstance(item, dict)]
+            if isinstance(detail.get("replies"), list)
+            else None
+        )
         prompt = build_inbound_collaboration_prompt(
             handoff_id=handoff_id,
             thread_id=str(detail.get("thread_id") or intent.get("thread_id") or handoff_id),
@@ -605,6 +610,7 @@ class CollaborationCoordinator:
             intent=intent,
             downloaded_media_paths=downloaded_paths,
             extracted_change_bundle=extracted_bundle,
+            replies=replies,
             expect_reply=expect_reply,
         )
         return prompt, detail, image_paths, extra_dirs

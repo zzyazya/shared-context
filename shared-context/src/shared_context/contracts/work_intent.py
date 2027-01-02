@@ -590,6 +590,7 @@ def build_inbound_collaboration_prompt(
     intent: Mapping[str, Any],
     downloaded_media_paths: list[str] | None = None,
     extracted_change_bundle: Mapping[str, Any] | None = None,
+    replies: list[Mapping[str, Any]] | None = None,
     expect_reply: bool = False,
 ) -> str:
     """Build the mandatory, audit-attributed prompt injected into a recipient agent/CLI."""
@@ -702,6 +703,58 @@ def build_inbound_collaboration_prompt(
         for link in links:
             label = str(link.get("title") or link.get("kind") or "链接").strip()
             lines.append(f"- {label}: {link['url']}")
+
+    valid_replies = [
+        item
+        for item in (replies or [])
+        if isinstance(item, Mapping)
+        and (str(item.get("summary") or "").strip() or str(item.get("details") or "").strip())
+    ]
+    if valid_replies:
+        max_replies = 8
+        total_replies = len(valid_replies)
+        recent_replies = valid_replies[-max_replies:]
+        lines.append("")
+        header = (
+            f"协作补充与回传记录（共 {total_replies} 条，以下展示最近 {len(recent_replies)} 条，请务必一并参考）："
+            if total_replies > len(recent_replies)
+            else f"协作补充与回传记录（共 {total_replies} 条，按时间顺序，请务必一并参考）："
+        )
+        lines.append(header)
+        remaining_budget = 6000
+        truncated_replies = False
+        for idx, rep in enumerate(recent_replies, start=1):
+            author_uid = str(rep.get("author_user_id") or "").strip()
+            author_name = str(rep.get("author_display_name") or "").strip()
+            author_label = (
+                f"{author_name} ({author_uid})"
+                if author_name and author_uid and author_name != author_uid
+                else (author_name or author_uid or "同事")
+            )
+            created_raw = str(rep.get("created_at") or "").strip()
+            time_tag = created_raw[:16].replace("T", " ") if created_raw else ""
+            summary_txt = str(rep.get("summary") or "").strip()
+            details_txt = str(rep.get("details") or "").strip()
+            prefix = f"{idx}. [{time_tag}] {author_label}" if time_tag else f"{idx}. {author_label}"
+            entry_lines: list[str] = []
+            if summary_txt:
+                entry_lines.append(f"{prefix}：{summary_txt}")
+            else:
+                entry_lines.append(f"{prefix}：")
+            if details_txt and details_txt != summary_txt:
+                entry_lines.append(details_txt)
+            block = "\n".join(entry_lines)
+            if len(block) > remaining_budget:
+                if remaining_budget > 120:
+                    lines.append(block[: remaining_budget - 1].rstrip() + "…")
+                truncated_replies = True
+                break
+            lines.append(block)
+            remaining_budget -= len(block)
+        if truncated_replies or total_replies > len(recent_replies):
+            lines.append(
+                f"（如需查看全部完整回传记录，请调用 `inbox_work_intents(action='read', handoff_id='{handoff_id}')`。）"
+            )
 
     lines.append("")
     if mode == "quick_query":

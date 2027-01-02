@@ -106,15 +106,21 @@ def project_inbox(
     summary_only: bool = False,
     direction: str = "received",
     has_replies: bool = False,
+    archived: str = "active",
 ) -> dict[str, Any]:
     clean_direction = str(direction or "received").strip().lower()
     if clean_direction not in {"received", "sent", "all"}:
         clean_direction = "received"
+    clean_archived = str(archived or "active").strip().lower()
+    if clean_archived not in {"active", "archived", "all"}:
+        clean_archived = "active"
     req_body: dict[str, Any] = {}
     if clean_direction != "received":
         req_body["direction"] = clean_direction
     if has_replies:
         req_body["has_replies"] = True
+    if clean_archived != "active":
+        req_body["archived"] = clean_archived
     if status_filter:
         req_body["status_filter"] = status_filter
     if query:
@@ -189,6 +195,8 @@ def project_inbox(
             "thread_reply_count": thread_replies,
             "thread_handoff_count": int(item.get("thread_handoff_count", 1) or 1),
             "latest_reply": latest_reply,
+            "archived": bool(item.get("archived", False)),
+            "archived_at": str(item.get("archived_at") or ""),
             "has_change_bundle": bool(item.get("change_bundle") or item.get("has_change_bundle")),
             **({"change_bundle": item["change_bundle"]} if isinstance(item.get("change_bundle"), dict) else {}),
         }
@@ -225,6 +233,7 @@ def project_inbox(
         )
         or 0
     )
+    archived_count = int(data.get("archived_count", 0) or 0)
     received_pending_count = int(data.get("received_pending_count", pending_count) or 0)
     raw_dir_counts = data.get("direction_counts") if isinstance(data.get("direction_counts"), dict) else None
     direction_counts = (
@@ -246,6 +255,7 @@ def project_inbox(
         "acknowledged_count": acknowledged_count,
         "resolved_count": resolved_count,
         "replied_count": replied_count,
+        "archived_count": archived_count,
         "received_pending_count": received_pending_count,
         "direction_counts": direction_counts,
         "offset": int(data.get("offset", offset) or 0),

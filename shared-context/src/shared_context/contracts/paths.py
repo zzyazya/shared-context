@@ -52,6 +52,10 @@ class ContextPaths:
         return self.root / "config.json"
 
     @property
+    def dns_fallback_cache(self) -> Path:
+        return self.root / "dns-fallback-cache.json"
+
+    @property
     def resources(self) -> Path:
         return self.root / "resources.local.json"
 

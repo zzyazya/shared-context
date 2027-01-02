@@ -692,9 +692,28 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 summary_only=inbox_summary_only,
                 direction=str(payload.get("direction") or "received"),
                 has_replies=bool(payload.get("has_replies", False)),
+                archived=str(payload.get("archived") or "active"),
             )
         if path == "/web/inbox/status":
             return handle_web_inbox_status(principal, payload, work_handoff_service())
+        if path == "/web/inbox/archive":
+            svc = work_handoff_service()
+            if bool(payload.get("archive_resolved", False)):
+                return svc.archive_resolved(
+                    principal,
+                    direction=str(payload.get("direction") or "all"),
+                )
+            raw_ids = payload.get("handoff_ids")
+            if isinstance(raw_ids, list) and raw_ids:
+                ids = [str(item or "").strip() for item in raw_ids if str(item or "").strip()]
+            else:
+                single_id = str(payload.get("handoff_id") or "").strip()
+                ids = [single_id] if single_id else []
+            return svc.set_archive_state(
+                principal,
+                ids,
+                archived=bool(payload.get("archived", True)),
+            )
         if path == "/web/inbox/launch-cli":
             return handle_web_inbox_launch_cli(
                 principal,

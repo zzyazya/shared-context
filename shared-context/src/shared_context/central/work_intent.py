@@ -112,6 +112,15 @@ class CentralWorkHandoffs:
                    ON handoff_replies(team_id, handoff_id, created_at)""",
                 """CREATE INDEX IF NOT EXISTS handoff_replies_thread
                    ON handoff_replies(team_id, thread_id, created_at)""",
+                """CREATE TABLE IF NOT EXISTS handoff_user_archive(
+                    handoff_id TEXT NOT NULL REFERENCES handoffs(handoff_id),
+                    team_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    archived_at TEXT NOT NULL,
+                    PRIMARY KEY(handoff_id, user_id)
+                )""",
+                """CREATE INDEX IF NOT EXISTS handoff_user_archive_lookup
+                   ON handoff_user_archive(team_id, user_id, archived_at)""",
             ),
         )
 
@@ -584,6 +593,7 @@ class CentralWorkHandoffs:
         summary_only: bool = False,
         direction: str = "received",
         has_replies: bool = False,
+        archived: str = "active",
     ) -> dict[str, Any]:
         if type(limit) is not int or (not summary_only and not 1 <= limit <= 50) or (summary_only and not 0 <= limit <= 50):
             raise ValueError("work_handoff_limit_invalid")
@@ -594,6 +604,9 @@ class CentralWorkHandoffs:
         clean_direction = str(direction or "received").strip().lower()
         if clean_direction not in {"received", "sent", "all"}:
             clean_direction = "received"
+        clean_archived = str(archived or "active").strip().lower()
+        if clean_archived not in {"active", "archived", "all"}:
+            clean_archived = "active"
         clean_query = str(query or "").strip().casefold()
         query_tokens = [tok for tok in clean_query.split() if tok]
         want_replies_only = bool(has_replies)
@@ -633,12 +646,16 @@ class CentralWorkHandoffs:
                           COALESCE(hrs.status, 'pending') AS my_recipient_status,
                           COALESCE(hrs.note, '') AS my_recipient_note,
                           COALESCE(hrs.updated_at, '') AS my_recipient_updated_at,
+                          COALESCE(hua.archived_at, '') AS my_archived_at,
                           COALESCE(mp.display_name, '') AS sender_display_name
                    FROM merged m
                    JOIN handoffs h ON h.handoff_id = m.handoff_id
                    LEFT JOIN handoff_recipient_status hrs
                      ON hrs.handoff_id = h.handoff_id
                     AND hrs.user_id = ?
+                   LEFT JOIN handoff_user_archive hua
+                     ON hua.handoff_id = h.handoff_id
+                    AND hua.user_id = ?
                    LEFT JOIN member_profiles mp
                      ON mp.team_id = h.team_id
                     AND mp.user_id = h.owner_user_id
@@ -647,6 +664,7 @@ class CentralWorkHandoffs:
                     principal.team_id,
                     principal.user_id,
                     principal.team_id,
+                    principal.user_id,
                     principal.user_id,
                     principal.user_id,
                 ),
@@ -671,13 +689,16 @@ class CentralWorkHandoffs:
             hid = str(row["handoff_id"])
             is_recipient = bool(row["is_recipient"])
             is_sender = bool(row["is_sender"])
-            direction_counts["all"] += 1
-            if is_recipient:
-                direction_counts["received"] += 1
-                if str(row["my_recipient_status"] or "pending") == "pending":
-                    received_pending_count += 1
-            if is_sender:
-                direction_counts["sent"] += 1
+            archived_at = str(row["my_archived_at"] or "")
+            is_archived = bool(archived_at)
+            if not is_archived:
+                direction_counts["all"] += 1
+                if is_recipient:
+                    direction_counts["received"] += 1
+                    if str(row["my_recipient_status"] or "pending") == "pending":
+                        received_pending_count += 1
+                if is_sender:
+                    direction_counts["sent"] += 1
 
             snapshot = json.loads(row["snapshot_json"])
             intent = snapshot["intent"]
@@ -721,6 +742,8 @@ class CentralWorkHandoffs:
                     "effective_status": effective_status,
                     "direct_reply_count": direct_rc,
                     "direct_latest_reply": direct_latest,
+                    "archived": is_archived,
+                    "archived_at": archived_at,
                 }
             )
 
@@ -728,6 +751,8 @@ class CentralWorkHandoffs:
         scoped_entries: list[dict[str, Any]] = []
         status_counts = {"pending": 0, "acknowledged": 0, "resolved": 0}
         replied_count = 0
+        archived_count = 0
+        active_total_in_direction = 0
 
         for entry in parsed_entries:
             if clean_direction == "received" and not entry["is_recipient"]:
@@ -748,11 +773,20 @@ class CentralWorkHandoffs:
             entry["latest_reply"] = latest_reply
             entry["last_activity_at"] = last_activity_at
 
-            eff_st = entry["effective_status"]
-            if eff_st in status_counts:
-                status_counts[eff_st] += 1
-            if entry["direct_reply_count"] > 0 or t_reply_count > 0:
-                replied_count += 1
+            if entry["archived"]:
+                archived_count += 1
+            else:
+                active_total_in_direction += 1
+                eff_st = entry["effective_status"]
+                if eff_st in status_counts:
+                    status_counts[eff_st] += 1
+                if entry["direct_reply_count"] > 0 or t_reply_count > 0:
+                    replied_count += 1
+
+            if clean_archived == "active" and entry["archived"]:
+                continue
+            if clean_archived == "archived" and not entry["archived"]:
+                continue
             scoped_entries.append(entry)
 
         scoped_entries.sort(
@@ -760,7 +794,7 @@ class CentralWorkHandoffs:
             reverse=True,
         )
 
-        total_in_direction = len(scoped_entries)
+        total_in_direction = active_total_in_direction
         matched_entries: list[dict[str, Any]] = []
         for entry in scoped_entries:
             if clean_status and entry["effective_status"] != clean_status:
@@ -838,12 +872,15 @@ class CentralWorkHandoffs:
                     "thread_reply_count": entry["thread_reply_count"],
                     "thread_handoff_count": entry["thread_handoff_count"],
                     "latest_reply": entry["latest_reply"],
+                    "archived": bool(entry["archived"]),
+                    "archived_at": str(entry["archived_at"] or ""),
                 }
             )
 
         return {
             "status": "ok",
             "direction": clean_direction,
+            "archived_filter": clean_archived,
             "items": items,
             "count": len(items),
             "total": matched_total,
@@ -852,12 +889,114 @@ class CentralWorkHandoffs:
             "acknowledged_count": status_counts["acknowledged"],
             "resolved_count": status_counts["resolved"],
             "replied_count": replied_count,
+            "archived_count": archived_count,
             "received_pending_count": received_pending_count,
             "direction_counts": direction_counts,
             "offset": safe_offset,
             "limit": limit,
             "has_more": (safe_offset + len(items)) < matched_total,
         }
+
+    def set_archive_state(
+        self,
+        principal: AuthenticatedPrincipal,
+        handoff_ids: list[str],
+        *,
+        archived: bool,
+    ) -> dict[str, Any]:
+        """Archive or unarchive one or more handoffs strictly for the calling user."""
+        if not isinstance(handoff_ids, list) or not 1 <= len(handoff_ids) <= 100:
+            raise ValueError("work_handoff_archive_ids_invalid")
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in handoff_ids:
+            hid = str(raw_id or "").strip()
+            work_intent_id(hid)
+            if hid not in seen:
+                seen.add(hid)
+                clean_ids.append(hid)
+
+        updated_ids: list[str] = []
+        archived_at = now_iso() if archived else ""
+        with runtime_sqlite_transaction(self.db_path, foreign_keys=True) as db:
+            for hid in clean_ids:
+                row = db.execute(
+                    """SELECT handoffs.* FROM handoffs
+                       WHERE handoffs.handoff_id=? AND handoffs.team_id=?
+                         AND (handoffs.owner_user_id=? OR EXISTS(
+                             SELECT 1 FROM handoff_recipients
+                             WHERE handoff_recipients.handoff_id=handoffs.handoff_id
+                               AND handoff_recipients.team_id=handoffs.team_id
+                               AND handoff_recipients.user_id=?
+                         ))""",
+                    (hid, principal.team_id, principal.user_id, principal.user_id),
+                ).fetchone()
+                if row is None or not self._has_current_access(principal, row):
+                    if len(clean_ids) == 1:
+                        raise GovernanceAuthorizationError("work_handoff_archive_forbidden")
+                    continue
+                if archived:
+                    db.execute(
+                        """INSERT INTO handoff_user_archive(
+                               handoff_id, team_id, user_id, archived_at
+                           ) VALUES(?,?,?,?)
+                           ON CONFLICT(handoff_id, user_id) DO UPDATE SET
+                               archived_at=excluded.archived_at""",
+                        (hid, principal.team_id, principal.user_id, archived_at),
+                    )
+                else:
+                    db.execute(
+                        """DELETE FROM handoff_user_archive
+                           WHERE handoff_id=? AND team_id=? AND user_id=?""",
+                        (hid, principal.team_id, principal.user_id),
+                    )
+                updated_ids.append(hid)
+        return {
+            "status": "ok",
+            "archived": bool(archived),
+            "archived_at": archived_at,
+            "handoff_ids": updated_ids,
+            "updated_count": len(updated_ids),
+        }
+
+    def archive_resolved(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        direction: str = "all",
+    ) -> dict[str, Any]:
+        """Batch-archive all currently unarchived resolved handoffs visible to caller."""
+        clean_direction = str(direction or "all").strip().lower()
+        if clean_direction not in {"received", "sent", "all"}:
+            clean_direction = "all"
+        target_ids: list[str] = []
+        offset = 0
+        while len(target_ids) < 100:
+            page = self.inbox(
+                principal,
+                50,
+                offset=offset,
+                status_filter="resolved",
+                direction=clean_direction,
+                archived="active",
+            )
+            batch = [str(it.get("handoff_id") or "") for it in (page.get("items") or []) if it.get("handoff_id")]
+            if not batch:
+                break
+            target_ids.extend(batch)
+            if not page.get("has_more"):
+                break
+            offset += len(batch)
+        target_ids = list(dict.fromkeys(target_ids))[:100]
+        if not target_ids:
+            return {
+                "status": "ok",
+                "archived": True,
+                "archived_at": "",
+                "handoff_ids": [],
+                "updated_count": 0,
+            }
+        return self.set_archive_state(principal, target_ids, archived=True)
 
     def update_recipient_status(
         self,
@@ -921,11 +1060,15 @@ class CentralWorkHandoffs:
                           COALESCE(hrs.status, 'pending') AS recipient_status,
                           COALESCE(hrs.note, '') AS recipient_note,
                           COALESCE(hrs.updated_at, '') AS recipient_updated_at,
+                          COALESCE(hua.archived_at, '') AS my_archived_at,
                           COALESCE(mp.display_name, '') AS sender_display_name
                    FROM handoffs
                    LEFT JOIN handoff_recipient_status hrs
                      ON hrs.handoff_id = handoffs.handoff_id
                     AND hrs.user_id = ?
+                   LEFT JOIN handoff_user_archive hua
+                     ON hua.handoff_id = handoffs.handoff_id
+                    AND hua.user_id = ?
                    LEFT JOIN member_profiles mp
                      ON mp.team_id = handoffs.team_id
                     AND mp.user_id = handoffs.owner_user_id
@@ -934,7 +1077,7 @@ class CentralWorkHandoffs:
                        SELECT 1 FROM handoff_recipients
                        WHERE handoff_recipients.handoff_id=handoffs.handoff_id AND user_id=?
                    ))""",
-                (principal.user_id, handoff_id, principal.team_id, principal.user_id, principal.user_id),
+                (principal.user_id, principal.user_id, handoff_id, principal.team_id, principal.user_id, principal.user_id),
             ).fetchone()
             reply_rows = (
                 db.execute(
@@ -986,6 +1129,8 @@ class CentralWorkHandoffs:
             "recipient_status": effective_status,
             "recipient_note": str(row["recipient_note"] or "") if is_recipient else "",
             "recipient_updated_at": str(row["recipient_updated_at"] or "") if is_recipient else "",
+            "archived": bool(row["my_archived_at"]),
+            "archived_at": str(row["my_archived_at"] or ""),
             "replies": replies,
             "reply_count": len(replies),
             "unavailable_artifact_count": len(artifacts) - len(visible),
@@ -1050,6 +1195,12 @@ class CentralWorkHandoffs:
                         encoded,
                         created_at,
                     ),
+                )
+                # Auto-unarchive for other participants when a new reply arrives so follow-ups surface.
+                db.execute(
+                    """DELETE FROM handoff_user_archive
+                       WHERE team_id=? AND handoff_id=? AND user_id<>?""",
+                    (principal.team_id, handoff_id, principal.user_id),
                 )
             # If a recipient replied, also keep recipient_status up to date.
             if principal.user_id != row["owner_user_id"]:
@@ -1436,6 +1587,20 @@ class CentralWorkHandoffs:
                 )
             if st_rows:
                 db.execute("DELETE FROM handoff_recipient_status WHERE user_id=?", (old_id,))
+
+            # 3b. handoff_user_archive
+            arch_rows = db.execute(
+                "SELECT handoff_id, team_id, archived_at FROM handoff_user_archive WHERE user_id=?",
+                (old_id,),
+            ).fetchall()
+            for row in arch_rows:
+                db.execute(
+                    "INSERT OR REPLACE INTO handoff_user_archive(handoff_id, team_id, user_id, archived_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (row["handoff_id"], row["team_id"], new_id, row["archived_at"]),
+                )
+            if arch_rows:
+                db.execute("DELETE FROM handoff_user_archive WHERE user_id=?", (old_id,))
 
             # 4. handoff_replies
             cur = db.execute(

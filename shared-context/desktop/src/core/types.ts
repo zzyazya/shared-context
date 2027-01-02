@@ -418,6 +418,7 @@ export interface PagedInboxResponse {
   acknowledged_count: number;
   resolved_count: number;
   replied_count?: number;
+  archived_count?: number;
   received_pending_count?: number;
   direction_counts?: {
     all: number;
@@ -460,6 +461,8 @@ export interface InboxItem {
   thread_reply_count?: number;
   thread_handoff_count?: number;
   latest_reply?: InboxLatestReply | null;
+  archived?: boolean;
+  archived_at?: string;
   has_change_bundle?: boolean;
   change_bundle?: ChangeBundleSummary;
 }
@@ -498,6 +501,8 @@ export interface HandoffDetail {
   recipient_summary?: InboxRecipientSummary;
   recipient_status: string;
   recipient_note: string;
+  archived?: boolean;
+  archived_at?: string;
   created_at: string;
   thread_id: string;
   title: string;
@@ -759,12 +764,62 @@ export interface ValueSummaryResponse {
   };
 }
 
+export interface QuickLaunchWorkspaceOption {
+  workspace_id: string;
+  display_name: string;
+  root_path: string;
+  project_key: string;
+  project_id: string;
+  project_name: string;
+  aliases: string[];
+  member_user_ids: string[];
+  is_active_project: boolean;
+}
+
+export interface QuickLaunchMemberOption {
+  user_id: string;
+  display_name: string;
+  job_title: string;
+  role: string;
+  project_ids: string[];
+  workspace_ids: string[];
+  in_active_project: boolean;
+  is_self: boolean;
+}
+
+export interface QuickLaunchSessionOption {
+  session_id: string;
+  agent: string;
+  title: string;
+  preview: string;
+  workspace_path: string;
+  workspace_id: string;
+  workspace_name: string;
+  updated_at: string;
+  updated_epoch: number;
+  supports_native_resume: boolean;
+}
+
+export interface QuickLaunchOptionsResponse {
+  status: string;
+  viewer: string;
+  active_project_id: string;
+  agent: string;
+  workspaces: QuickLaunchWorkspaceOption[];
+  members: QuickLaunchMemberOption[];
+  sessions: QuickLaunchSessionOption[];
+}
+
 export interface QuickLaunchResponse {
   status: string;
   agent?: string;
   label?: string;
   prompt_text?: string;
   clipboard_copied?: boolean;
+  resolved_workspace_path?: string;
+  resolved_workspace_name?: string;
+  resumed_session_id?: string;
+  session_context_attached?: boolean;
   reason?: string;
   error?: string;
 }

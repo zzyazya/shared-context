@@ -30,6 +30,11 @@ from ..contracts.playbooks import WEB_IMPACT_SUMMARY_PATH
 from ..contracts.utils import now_iso, to_plain
 from ..contracts.work_intent import QUICK_LAUNCH_PROMPT_PREFIX
 from .agent_launcher import VisibleAgentLauncher, copy_text_to_clipboard
+from .agent_sessions import (
+    extract_session_context_excerpt,
+    list_recent_agent_sessions,
+    resolve_local_session_detail,
+)
 from ..installer import (
     CODEMAKER_HOOK_FILENAME,
     CODEMAKER_HOOK_MARKER,
@@ -484,6 +489,7 @@ class DesktopControlApi:
                 summary_only=q("summary_only", "0") in {"1", "true", "yes"},
                 direction=q("direction", "received")[:16],
                 has_replies=q("has_replies", "0") in {"1", "true", "yes"},
+                archived=q("archived", "active")[:16],
             )
         if path == "/desktop/team/handoff/detail":
             return self.team_handoff_detail(handoff_id=q("handoff_id"))
@@ -517,6 +523,17 @@ class DesktopControlApi:
             except ValueError:
                 days = 7
             return self.value_summary(days=days)
+        if path == "/desktop/quick-launch/options":
+            try:
+                limit = int(q("limit", "20") or 20)
+            except ValueError:
+                limit = 20
+            return self.quick_launch_options(
+                agent=q("agent", "codex")[:32],
+                project_id=q("project")[:128],
+                workspace_path=q("workspace_path")[:512],
+                limit=limit,
+            )
         return {"status": "not_found", "path": path}
 
     def handle_post(self, raw_path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -549,6 +566,8 @@ class DesktopControlApi:
             return self.host_action(body)
         if path == "/desktop/team/inbox/status":
             return self.team_inbox_status(body)
+        if path == "/desktop/team/inbox/archive":
+            return self.team_inbox_archive(body)
         if path == "/desktop/team/inbox/reply":
             return self.team_inbox_reply(body)
         if path == "/desktop/team/inbox/launch-cli":
@@ -2103,6 +2122,7 @@ class DesktopControlApi:
         summary_only: bool = False,
         direction: str = "received",
         has_replies: bool = False,
+        archived: str = "active",
     ) -> dict[str, Any]:
         try:
             call = self._broker_caller()
@@ -2117,6 +2137,7 @@ class DesktopControlApi:
                 summary_only=summary_only,
                 direction=direction,
                 has_replies=has_replies,
+                archived=archived,
             )
         except ProjectionUnavailable as exc:
             return {"status": "unavailable", "error": str(exc), "items": [], "by_project": {}}
@@ -2271,6 +2292,8 @@ class DesktopControlApi:
             "recipient_summary": recipient_summary,
             "recipient_status": str(entry.get("recipient_status") or "pending"),
             "recipient_note": str(entry.get("recipient_note") or ""),
+            "archived": bool(entry.get("archived", False)),
+            "archived_at": str(entry.get("archived_at") or ""),
             "created_at": str(entry.get("created_at") or ""),
             "thread_id": thread_id,
             "thread_handoffs": thread_handoffs,
@@ -2455,6 +2478,47 @@ class DesktopControlApi:
         if status in {"acknowledged", "resolved"}:
             self.sidecar.collaboration.store.mark_handoff_notifications_handled(handoff_id, status=status)
         self.events.publish("state_changed", {"scope": "inbox", "handoff_id": handoff_id, "status": status})
+        return result
+
+    def team_inbox_archive(self, body: dict[str, Any]) -> dict[str, Any]:
+        archive_resolved = bool(body.get("archive_resolved", False))
+        archived = bool(body.get("archived", True))
+        req_payload: dict[str, Any]
+        if archive_resolved:
+            direction = str(body.get("direction") or "all").strip().lower()
+            if direction not in {"all", "received", "sent"}:
+                direction = "all"
+            req_payload = {"archive_resolved": True, "direction": direction}
+        else:
+            raw_ids = body.get("handoff_ids")
+            if isinstance(raw_ids, list) and raw_ids:
+                ids = [str(item or "").strip() for item in raw_ids if str(item or "").strip()]
+            else:
+                single = str(body.get("handoff_id") or "").strip()
+                ids = [single] if single else []
+            if not ids:
+                return {"status": "invalid_request", "error": "缺少要归档的协作单编号"}
+            req_payload = {"handoff_ids": ids, "archived": archived}
+        try:
+            call = self._broker_caller()
+            result = call("/web/inbox/archive", req_payload)
+        except ProjectionUnavailable as exc:
+            return {"status": "unavailable", "error": str(exc)}
+        if result.get("status") == "ok" and (archive_resolved or archived):
+            for hid in (result.get("handoff_ids") or []):
+                clean_hid = str(hid or "").strip()
+                if clean_hid:
+                    self.sidecar.collaboration.store.mark_handoff_notifications_handled(
+                        clean_hid, status="archived"
+                    )
+        self.events.publish(
+            "state_changed",
+            {
+                "scope": "inbox",
+                "action": "archive" if (archive_resolved or archived) else "unarchive",
+                "handoff_ids": result.get("handoff_ids") or [],
+            },
+        )
         return result
 
     def team_inbox_reply(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -2920,17 +2984,247 @@ class DesktopControlApi:
             "team_impact": team_impact,
         }
 
+    def quick_launch_options(
+        self,
+        *,
+        agent: str = "codex",
+        project_id: str = "",
+        workspace_path: str = "",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        viewer = self._viewer_user_id()
+        clean_pid = str(project_id or "").strip()
+        clean_agent = str(agent or "codex").strip().casefold()
+
+        projects_map: dict[str, dict[str, Any]] = {}
+        central_users: list[dict[str, Any]] = []
+        try:
+            call = self._broker_caller()
+            projects_map = self._get_authorized_projects(call)
+            try:
+                users_res = call("/identity/users", {})
+                if isinstance(users_res, dict) and users_res.get("status") == "ok":
+                    central_users = [
+                        u for u in (users_res.get("users") or []) if isinstance(u, dict)
+                    ]
+            except Exception:
+                central_users = []
+        except ProjectionUnavailable:
+            projects_map = {}
+
+        user_profile_map: dict[str, dict[str, str]] = {}
+        for u in central_users:
+            uid = str(u.get("user_id") or "").strip()
+            if not uid:
+                continue
+            user_profile_map[uid] = {
+                "display_name": str(u.get("display_name") or "").strip(),
+                "job_title": str(u.get("job_title") or "").strip(),
+            }
+        identity = self.sidecar.state.get_identity()
+        if identity is not None and identity.user_id:
+            user_profile_map.setdefault(
+                identity.user_id,
+                {
+                    "display_name": str(identity.display_name or "").strip(),
+                    "job_title": str(identity.job_title or "").strip(),
+                },
+            )
+
+        enabled_ws = [
+            ws
+            for ws in self.sidecar.state.list_workspaces()
+            if getattr(ws, "enabled", False)
+            and str(getattr(ws, "root_path", "") or getattr(ws, "workspace_path", "") or "").strip()
+        ]
+
+        # Build enriched workspace options linked with central project metadata
+        workspace_options: list[dict[str, Any]] = []
+        ws_ids_by_project: dict[str, list[str]] = {}
+        active_ws_path = str(workspace_path or "").strip()
+
+        for ws in enabled_ws:
+            root = str(getattr(ws, "root_path", "") or getattr(ws, "workspace_path", "") or "").strip()
+            wid = str(getattr(ws, "workspace_id", "") or "").strip()
+            dname = str(getattr(ws, "display_name", "") or wid or Path(root).name).strip()
+            ws_fps: set[str] = set()
+            try:
+                p = Path(root).expanduser().resolve()
+                if p.exists():
+                    ws_fps = set(repo_fingerprints_for_path(p))
+            except OSError:
+                ws_fps = set()
+
+            matched_proj_key = ""
+            matched_proj: dict[str, Any] | None = None
+            for pk, prec in projects_map.items():
+                if not isinstance(prec, dict):
+                    continue
+                rec_pid = str(prec.get("project_id") or "")
+                rec_wids = {str(x).strip().casefold() for x in (prec.get("workspace_ids") or []) if str(x).strip()}
+                rec_fps = {str(x).strip() for x in (prec.get("repo_fingerprints") or []) if str(x).strip()}
+                if (
+                    wid.casefold() in rec_wids
+                    or wid.casefold() == rec_pid.casefold()
+                    or wid.casefold() == pk.casefold()
+                    or (ws_fps and (ws_fps & rec_fps))
+                ):
+                    matched_proj_key = pk
+                    matched_proj = prec
+                    break
+
+            proj_pid = str(matched_proj.get("project_id") or "") if matched_proj else ""
+            proj_name = str(matched_proj.get("display_name") or "") if matched_proj else ""
+            proj_aliases = [
+                str(a).strip()
+                for a in ((matched_proj.get("aliases") or []) if matched_proj else [])
+                if str(a).strip()
+            ]
+            proj_members: list[str] = []
+            if matched_proj:
+                seen_m: set[str] = set()
+                for entry in (matched_proj.get("maintainers") or []):
+                    uid = str(entry.get("user_id") or "").strip() if isinstance(entry, dict) else ""
+                    if uid and uid not in seen_m:
+                        seen_m.add(uid)
+                        proj_members.append(uid)
+                for uid in (matched_proj.get("member_user_ids") or []):
+                    clean_u = str(uid or "").strip()
+                    if clean_u and clean_u not in seen_m:
+                        seen_m.add(clean_u)
+                        proj_members.append(clean_u)
+                creator = str(matched_proj.get("created_by") or "").strip()
+                if creator and creator not in seen_m:
+                    seen_m.add(creator)
+                    proj_members.append(creator)
+
+            is_active = bool(
+                clean_pid
+                and (
+                    clean_pid.casefold() in {matched_proj_key.casefold(), proj_pid.casefold(), wid.casefold()}
+                )
+            )
+            if is_active and not active_ws_path:
+                active_ws_path = root
+
+            if matched_proj_key:
+                ws_ids_by_project.setdefault(matched_proj_key, []).append(wid)
+            if proj_pid:
+                ws_ids_by_project.setdefault(proj_pid, []).append(wid)
+
+            workspace_options.append(
+                {
+                    "workspace_id": wid,
+                    "display_name": dname,
+                    "root_path": root,
+                    "project_key": matched_proj_key,
+                    "project_id": proj_pid,
+                    "project_name": proj_name or dname,
+                    "aliases": proj_aliases,
+                    "member_user_ids": proj_members,
+                    "is_active_project": is_active,
+                }
+            )
+
+        # Build unified member directory across active project + all visible projects + central users
+        member_agg: dict[str, dict[str, Any]] = {}
+
+        def _ensure_member(uid: str) -> dict[str, Any]:
+            clean_u = str(uid or "").strip()
+            if clean_u not in member_agg:
+                prof = user_profile_map.get(clean_u) or {}
+                member_agg[clean_u] = {
+                    "user_id": clean_u,
+                    "display_name": prof.get("display_name") or "",
+                    "job_title": prof.get("job_title") or "",
+                    "role": "",
+                    "project_ids": [],
+                    "workspace_ids": [],
+                    "in_active_project": False,
+                    "is_self": (bool(viewer) and clean_u == viewer),
+                }
+            return member_agg[clean_u]
+
+        for pk, prec in projects_map.items():
+            if not isinstance(prec, dict):
+                continue
+            rec_pid = str(prec.get("project_id") or pk)
+            is_act_proj = bool(clean_pid and clean_pid.casefold() in {pk.casefold(), rec_pid.casefold()})
+            linked_wids = list(dict.fromkeys([*ws_ids_by_project.get(pk, []), *ws_ids_by_project.get(rec_pid, [])]))
+            maintainers = {
+                str(e.get("user_id") or "").strip()
+                for e in (prec.get("maintainers") or [])
+                if isinstance(e, dict) and str(e.get("user_id") or "").strip()
+            }
+            creator = str(prec.get("created_by") or "").strip()
+            all_uids = list(
+                dict.fromkeys(
+                    [
+                        *maintainers,
+                        *[str(u or "").strip() for u in (prec.get("member_user_ids") or []) if str(u or "").strip()],
+                        *([creator] if creator else []),
+                    ]
+                )
+            )
+            for uid in all_uids:
+                rec = _ensure_member(uid)
+                if rec_pid and rec_pid not in rec["project_ids"]:
+                    rec["project_ids"].append(rec_pid)
+                for wid in linked_wids:
+                    if wid not in rec["workspace_ids"]:
+                        rec["workspace_ids"].append(wid)
+                if is_act_proj:
+                    rec["in_active_project"] = True
+                    if uid in maintainers:
+                        rec["role"] = "项目维护者"
+                    elif uid == creator and not rec["role"]:
+                        rec["role"] = "项目创建者"
+                    elif not rec["role"]:
+                        rec["role"] = "项目成员"
+
+        for u in central_users:
+            uid = str(u.get("user_id") or "").strip()
+            if not uid:
+                continue
+            rec = _ensure_member(uid)
+            if not rec["role"]:
+                rec["role"] = "团队成员"
+
+        members_list = sorted(
+            member_agg.values(),
+            key=lambda m: (
+                1 if m["is_self"] else 0,
+                0 if m["in_active_project"] else 1,
+                0 if m["workspace_ids"] else 1,
+                str(m["display_name"] or m["user_id"]).casefold(),
+            ),
+        )
+
+        sessions = list_recent_agent_sessions(
+            clean_agent,
+            workspaces=workspace_options,
+            workspace_path=active_ws_path,
+            limit=limit,
+            home=self.paths.root,
+        )
+
+        return {
+            "status": "ok",
+            "viewer": viewer,
+            "active_project_id": clean_pid,
+            "agent": clean_agent,
+            "workspaces": workspace_options,
+            "members": members_list,
+            "sessions": sessions,
+        }
+
     def _resolve_quick_launch_workspace(
         self,
         *,
         workspace_path: str = "",
         project_id: str = "",
-    ) -> Path | None:
-        raw_ws = str(workspace_path or "").strip()
-        if raw_ws:
-            cand = Path(raw_ws).expanduser().resolve()
-            if cand.is_dir():
-                return cand
+        session_workspace_path: str = "",
+    ) -> tuple[Path | None, str]:
         enabled = [
             ws
             for ws in self.sidecar.state.list_workspaces()
@@ -2945,12 +3239,35 @@ class DesktopControlApi:
             cand = Path(raw).expanduser().resolve()
             return cand if cand.is_dir() else None
 
+        def _label_for_dir(target: Path) -> str:
+            tkey = str(target.resolve()).casefold()
+            for ws in enabled:
+                cand = _ws_dir(ws)
+                if cand is not None and str(cand.resolve()).casefold() == tkey:
+                    return str(getattr(ws, "display_name", "") or getattr(ws, "workspace_id", "") or cand.name).strip()
+            return target.name
+
+        for candidate_raw in (workspace_path, session_workspace_path):
+            raw_ws = str(candidate_raw or "").strip()
+            if raw_ws:
+                try:
+                    cand = Path(raw_ws).expanduser().resolve()
+                    if cand.is_dir():
+                        return cand, _label_for_dir(cand)
+                except OSError:
+                    pass
+
         if project_id:
             clean_pid = str(project_id).strip()
             candidate_ws_ids: set[str] = {clean_pid}
             try:
                 projects = self._get_authorized_projects(self._broker_caller())
                 proj_rec = projects.get(clean_pid)
+                if not isinstance(proj_rec, dict):
+                    for prec in projects.values():
+                        if isinstance(prec, dict) and str(prec.get("project_id") or "").strip().casefold() == clean_pid.casefold():
+                            proj_rec = prec
+                            break
                 if isinstance(proj_rec, dict):
                     if proj_rec.get("project_id"):
                         candidate_ws_ids.add(str(proj_rec["project_id"]).strip())
@@ -2971,81 +3288,155 @@ class DesktopControlApi:
                     or dname in candidate_cf
                     or cand.name.casefold() in candidate_cf
                 ):
-                    return cand
+                    return cand, _label_for_dir(cand)
         for ws in enabled:
             cand = _ws_dir(ws)
             if cand is not None:
-                return cand
-        return None
+                return cand, _label_for_dir(cand)
+        return None, ""
 
     @staticmethod
-    def _build_quick_launch_prompt(body: dict[str, Any]) -> tuple[str, str]:
+    def _build_quick_launch_prompt(
+        body: dict[str, Any],
+        *,
+        resolved_workspace_name: str = "",
+        session_context_block: str = "",
+    ) -> tuple[str, str]:
         scenario = str(body.get("scenario") or "help").strip().casefold()
         target_name = str(body.get("target_name") or "").strip()
         target_id = str(body.get("target_id") or "").strip()
         topic = str(body.get("topic") or "").strip()
+        task_kind = str(body.get("task_kind") or "bug").strip().casefold()
         custom_prompt = str(body.get("prompt") or "").strip()
+        ws_label = str(resolved_workspace_name or body.get("workspace_name") or "").strip()
+
+        def _who_text(default: str = "") -> str:
+            if target_name and target_id and target_name.casefold() != target_id.casefold():
+                return f"{target_name}（{target_id}）"
+            return target_name or target_id or default
+
+        ws_clause = f"【目标工作区：{ws_label}】\n" if ws_label else ""
+        session_suffix = f"\n\n{session_context_block}" if session_context_block else ""
 
         if scenario == "roleplay":
-            who = target_name or target_id or "指定同事"
-            uid_hint = f"（工号 {target_id}）" if target_id and target_id != who else ""
-            focus_clause = f"重点针对「{topic}」" if topic else "先了解我当前要评审的方案或改动"
+            who = _who_text("指定同事")
+            focus_clause = f"重点针对「{topic}」" if topic else "结合当前会话上下文、方案或改动"
             return (
-                f"{QUICK_LAUNCH_PROMPT_PREFIX} 请同事分身审方案（{who}）\n"
-                f"请先通过 shared-context（consult_context / manage_my_methods）检索同事 {who}{uid_hint} "
-                f"已分享的评审标尺、判断框架与工作流，精读后以 TA 的专业视角为我评审与提建议（{focus_clause}）。",
-                f"请 {who} 分身审方案",
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 扮演同事视角（{who}）\n"
+                f"{ws_clause}"
+                f"请先通过 shared-context（consult_context / manage_my_methods）检索同事 {who} "
+                f"已分享的评审标尺、判断框架、代码习惯与工作流，精读后以 TA 的专业视角为我开展评审、开发或给出具体修改建议（{focus_clause}）。"
+                f"{session_suffix}",
+                f"扮演 {who}",
             )
-        if scenario == "workflow":
-            title = target_name or topic or "团队实战工作流"
-            if target_id.startswith("pb_"):
-                return (
-                    f"{QUICK_LAUNCH_PROMPT_PREFIX} 按团队工作流执行（{title}）\n"
-                    f"请先调用 read_context(resource_id='{target_id}', operation='full_text') "
-                    f"读取团队实战工作流《{title}》的完整步骤、工具链与避坑要求"
-                    + (f"，然后围绕「{topic}」带我逐步执行。" if topic else "，然后核对当前任务并带我按步骤执行。"),
-                    f"执行工作流：{title}",
-                )
+        if scenario == "submit_review":
+            who = _who_text("")
+            who_clause = f"同事 {who}" if who else "合适同事（请结合当前工作区成员确认）"
+            topic_clause = f"（补充说明：{topic}）" if topic else ""
             return (
-                f"{QUICK_LAUNCH_PROMPT_PREFIX} 查找并执行团队工作流\n"
-                f"请调用 consult_context(goal='{topic or title}', domains=['team_methods', 'project_rules']) "
-                "帮我找到当前项目最匹配的团队实战工作流（Playbooks），列出工具与步骤并带我执行。",
-                f"团队工作流：{title}",
-            )
-        if scenario == "brief":
-            mod = topic or target_name or "当前核心模块"
-            return (
-                f"{QUICK_LAUNCH_PROMPT_PREFIX} 生成模块接手简报（{mod}）\n"
-                f"请调用 get_module_brief(module_or_topic='{mod}', include_methods=True)，"
-                f"为我输出一页清晰可上手的《{mod}》接手简报（聚合项目规则、设计演进与同事工作流）。",
-                f"模块简报：{mod}",
-            )
-        if scenario == "conflict":
-            return (
-                f"{QUICK_LAUNCH_PROMPT_PREFIX} 提前撞车与 Excel 预审\n"
-                "请调用 review_conflicts(action='check', include_related_repos=True)，"
-                "检查我当前未提交的代码和 Excel 配置表改动是否与同事撞车；若有重叠请按规则发起预审并给出合并建议。",
-                "提前冲突预审",
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 请求同事协助提审（{who or '待确认'}）\n"
+                f"{ws_clause}"
+                f"请结合当前会话上下文与本工作区最新改动，先快速核查代码/配置规范与改动范围，整理清晰的提审摘要（背景、改动点、自测结果、风险注意项），"
+                f"确认后调用 handoff_work_intent(action='handoff', include_local_changes='auto') 投递给 {who_clause}，明确请求对方协助评审并帮忙提审{topic_clause}。"
+                f"{session_suffix}",
+                f"请 {who or '同事'} 帮我提审",
             )
         if scenario == "handoff":
-            who = target_name or target_id
-            who_clause = f"给同事 {who}" if who else "给相关同事"
-            topic_clause = f"（说明：{topic}）" if topic else ""
+            who = _who_text("")
+            who_clause = f"同事 {who}" if who else "相关同事（请结合当前工作区成员确认）"
+            topic_clause = f"（补充说明：{topic}）" if topic else ""
             return (
-                f"{QUICK_LAUNCH_PROMPT_PREFIX} 打包本地改动交接\n"
-                f"请帮我整理当前本地未提交代码/配置表改动并交接{who_clause}{topic_clause}，"
-                "确认收件人与期望动作后调用 handoff_work_intent(action='handoff', include_local_changes='auto') 投递变更包。",
-                "打包变更交接",
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 打包上下文与改动交接（{who or '待确认'}）\n"
+                f"{ws_clause}"
+                f"请结合当前会话的关键上下文结论以及本地未提交的代码 Diff / Excel 配置表变更，"
+                f"整理成结构化交接摘要并确认收件人与期望动作，随后调用 handoff_work_intent(action='handoff', include_local_changes='auto') 打包投递给 {who_clause}{topic_clause}，让对方 AI 可直接接力。"
+                f"{session_suffix}",
+                f"打包交接给 {who or '同事'}",
+            )
+        if scenario == "delegate_task":
+            kind_labels = {
+                "bug": "Bug 修复",
+                "optimize": "优化改造",
+                "feature": "新需求开发",
+            }
+            kind_label = kind_labels.get(task_kind, "Bug / 优化 / 需求")
+            who = _who_text("")
+            who_clause = f"同事 {who}" if who else "负责该模块的同事（请结合当前工作区成员确认）"
+            desc_clause = f"需求/问题描述：「{topic}」" if topic else "请先结合当前会话上下文整理具体的 Bug/优化/需求描述"
+            return (
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 投递{kind_label}任务（{who or '待确认'}）\n"
+                f"{ws_clause}"
+                f"{desc_clause}。请整理清晰的背景、涉及模块/文件线索、预期改动目标与验收口径，"
+                f"确认后调用 handoff_work_intent(action='handoff', include_local_changes='auto') 投递给 {who_clause}，请对方 AI 直接接手开发/修改并在完成后回传结论。"
+                f"{session_suffix}",
+                f"投递{kind_label}给 {who or '同事'}",
+            )
+        if scenario == "conflict":
+            who = _who_text("")
+            who_clause = f"，并重点核对与同事 {who} 的重叠改动" if who else ""
+            topic_clause = f"（重点关注：{topic}）" if topic else ""
+            return (
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 开启改动冲突预审\n"
+                f"{ws_clause}"
+                f"请调用 review_conflicts(action='check', include_related_repos=True)，"
+                f"检查我当前未提交的代码和 Excel 配置表改动是否与同事撞车{who_clause}{topic_clause}；若有重叠请按规则发起冲突预审并给出合并建议。"
+                f"{session_suffix}",
+                "开启冲突预审",
+            )
+        if scenario == "workflow":
+            title = topic or "当前任务"
+            if target_id.startswith("pb_"):
+                pb_title = target_name or topic or "团队实战工作流"
+                return (
+                    f"{QUICK_LAUNCH_PROMPT_PREFIX} 按工作流开发（{pb_title}）\n"
+                    f"{ws_clause}"
+                    f"请先调用 read_context(resource_id='{target_id}', operation='full_text') "
+                    f"读取团队实战工作流《{pb_title}》的完整步骤、工具链与避坑要求"
+                    + (f"，然后围绕「{topic}」带我逐步开发执行。" if topic else "，然后核对当前任务并带我按步骤开发执行。")
+                    + session_suffix,
+                    f"按工作流开发：{pb_title}",
+                )
+            who = _who_text("")
+            if who:
+                return (
+                    f"{QUICK_LAUNCH_PROMPT_PREFIX} 按同事工作流开发（{who}）\n"
+                    f"{ws_clause}"
+                    f"请优先检索同事 {who} 在本项目中沉淀的实战工作流（Playbooks）与开发规范（consult_context / manage_my_methods），"
+                    f"围绕「{title}」列出关键 Skill、工具链与避坑步骤，并带我按该工作流逐步开发执行。"
+                    f"{session_suffix}",
+                    f"按 {who} 工作流开发",
+                )
+            return (
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 按工作流开发（AI 自动匹配）\n"
+                f"{ws_clause}"
+                f"请调用 consult_context(goal='{title}', domains=['team_methods', 'project_rules'])，"
+                "由你自主判断并检索当前项目最匹配的团队实战工作流（Playbooks），列出关键 Skill/工具链与避坑步骤，带我按步骤开发执行。"
+                f"{session_suffix}",
+                f"按工作流开发：{title}",
+            )
+        if scenario == "brief":
+            mod = topic or "当前核心模块"
+            who = _who_text("")
+            who_clause = f"（并重点整理同事 {who} 在该模块下的相关沉淀与约定）" if who else ""
+            return (
+                f"{QUICK_LAUNCH_PROMPT_PREFIX} 获取模块相关信息（{mod}）\n"
+                f"{ws_clause}"
+                f"请调用 get_module_brief(module_or_topic='{mod}', include_methods=True)，"
+                f"为我聚合输出《{mod}》的必守项目规则、设计演进背景、关联文档与团队实战工作流{who_clause}。"
+                f"{session_suffix}",
+                f"模块信息：{mod}",
             )
         if scenario == "custom" and custom_prompt:
-            prompt_text = (
-                custom_prompt
-                if custom_prompt.lstrip().startswith(QUICK_LAUNCH_PROMPT_PREFIX)
-                else f"{QUICK_LAUNCH_PROMPT_PREFIX}\n{custom_prompt}"
-            )
+            who = _who_text("")
+            who_line = f"【关联同事：{who}】\n" if who else ""
+            if custom_prompt.lstrip().startswith(QUICK_LAUNCH_PROMPT_PREFIX):
+                prompt_text = f"{custom_prompt}{session_suffix}"
+            else:
+                prompt_text = f"{QUICK_LAUNCH_PROMPT_PREFIX}\n{ws_clause}{who_line}{custom_prompt}{session_suffix}"
             return prompt_text, topic or "自定义快启"
         return (
             f"{QUICK_LAUNCH_PROMPT_PREFIX} 能力导航与状态自检\n"
+            f"{ws_clause}"
             "请调用 shared_context_help(action='overview')，告诉我当前账号与项目共享状态，以及最适合我马上试用的核心能力。",
             "能力导航",
         )
@@ -3055,7 +3446,62 @@ class DesktopControlApi:
         actor_uid = str(identity.user_id) if identity is not None else "local_user"
         agent = str(body.get("agent") or "codex").strip().lower()
         dry_run = bool(body.get("dry_run", False))
-        prompt_text, window_label = self._build_quick_launch_prompt(body)
+        session_id = str(body.get("session_id") or "").strip()
+        session_agent = str(body.get("session_agent") or "").strip().lower()
+        session_title = str(body.get("session_title") or "").strip()
+
+        enabled_ws = [
+            ws
+            for ws in self.sidecar.state.list_workspaces()
+            if getattr(ws, "enabled", False)
+        ]
+
+        session_detail: dict[str, Any] | None = None
+        if session_id:
+            session_detail = resolve_local_session_detail(
+                session_agent or (agent if agent != "clipboard" else ""),
+                session_id,
+                workspaces=enabled_ws,
+                home=self.paths.root,
+            )
+            if session_detail and not session_agent:
+                session_agent = str(session_detail.get("agent") or "").strip().lower()
+            if session_detail and not session_title:
+                session_title = str(session_detail.get("title") or "").strip()
+
+        ws_dir, resolved_ws_name = self._resolve_quick_launch_workspace(
+            workspace_path=str(body.get("workspace_path") or ""),
+            project_id=str(body.get("project_id") or ""),
+            session_workspace_path=str((session_detail or {}).get("workspace_path") or ""),
+        )
+
+        can_native_resume = bool(
+            session_id
+            and agent in {"codex", "claude-code", "codemaker"}
+            and (not session_agent or session_agent == agent)
+        )
+
+        def _build_session_context_block() -> str:
+            if not session_id:
+                return ""
+            extracted = extract_session_context_excerpt(
+                session_agent or (agent if agent != "clipboard" else ""),
+                session_id,
+                workspaces=enabled_ws,
+                home=self.paths.root,
+            )
+            excerpt = str(extracted.get("excerpt") or "").strip()
+            title = str(extracted.get("title") or session_title or session_id[:12]).strip()
+            if not excerpt:
+                return ""
+            return f"【关联本地会话上下文：{title}】\n{excerpt}"
+
+        session_context_block = "" if can_native_resume else _build_session_context_block()
+        prompt_text, window_label = self._build_quick_launch_prompt(
+            body,
+            resolved_workspace_name=resolved_ws_name,
+            session_context_block=session_context_block,
+        )
         ledger = getattr(self.sidecar, "value_ledger", None)
 
         if agent == "clipboard":
@@ -3071,21 +3517,31 @@ class DesktopControlApi:
                 "clipboard_copied": copied,
                 "prompt_text": prompt_text,
                 "label": window_label,
+                "resolved_workspace_path": str(ws_dir) if ws_dir else "",
+                "resolved_workspace_name": resolved_ws_name,
+                "resumed_session_id": "",
+                "session_context_attached": bool(session_context_block),
             }
 
-        ws_dir = self._resolve_quick_launch_workspace(
-            workspace_path=str(body.get("workspace_path") or ""),
-            project_id=str(body.get("project_id") or ""),
-        )
         if ws_dir is None:
-            copied = copy_text_to_clipboard(prompt_text) if not dry_run else True
+            fallback_block = session_context_block or _build_session_context_block()
+            fallback_prompt, _ = self._build_quick_launch_prompt(
+                body,
+                resolved_workspace_name=resolved_ws_name,
+                session_context_block=fallback_block,
+            )
+            copied = copy_text_to_clipboard(fallback_prompt) if not dry_run else True
             return {
                 "status": "fallback_clipboard",
                 "reason": "no_enabled_workspace_found",
                 "agent": agent,
                 "clipboard_copied": copied,
-                "prompt_text": prompt_text,
+                "prompt_text": fallback_prompt,
                 "label": window_label,
+                "resolved_workspace_path": "",
+                "resolved_workspace_name": resolved_ws_name,
+                "resumed_session_id": "",
+                "session_context_attached": bool(fallback_block),
             }
 
         policies = self.sidecar.state.get_policies()
@@ -3103,13 +3559,40 @@ class DesktopControlApi:
             prompt_text=prompt_text,
             handoff_id=launch_id,
             mode="interactive",
+            resume_session_id=session_id if can_native_resume else "",
             window_title=f"shared-context | {window_label}",
             permission_mode=perm_mode,
             dry_run=dry_run,
         )
+        # If CLI was unavailable and fell back to clipboard while native resume was planned,
+        # re-copy with session excerpt attached so context is preserved.
+        attached_context = bool(session_context_block)
+        final_prompt = prompt_text
+        if result.get("status") == "fallback_clipboard" and can_native_resume and session_id:
+            fallback_block = _build_session_context_block()
+            if fallback_block:
+                final_prompt, _ = self._build_quick_launch_prompt(
+                    body,
+                    resolved_workspace_name=resolved_ws_name,
+                    session_context_block=fallback_block,
+                )
+                if not dry_run:
+                    copy_text_to_clipboard(final_prompt)
+                attached_context = True
+
         if ledger is not None and result.get("status") in {"ok", "fallback_clipboard"}:
             try:
                 ledger.record_metric("quick_launches", 1)
             except Exception:
                 pass
-        return {**result, "prompt_text": prompt_text, "label": window_label}
+        return {
+            **result,
+            "prompt_text": final_prompt,
+            "label": window_label,
+            "resolved_workspace_path": str(ws_dir),
+            "resolved_workspace_name": resolved_ws_name,
+            "resumed_session_id": (
+                session_id if (can_native_resume and result.get("status") == "ok") else ""
+            ),
+            "session_context_attached": attached_context,
+        }

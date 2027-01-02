@@ -7,6 +7,7 @@ import secrets
 from typing import Any
 
 from ..contracts.conflict_review import normalize_git_origin_url
+from ..contracts.http_client import configure_dns_fallback_cache
 from ..contracts.identity import normalize_identity_profile, validate_user_id
 from ..contracts.models import (
     AccessPolicy,
@@ -29,6 +30,7 @@ from ..contracts.utils import now_iso, safe_name, sha256_text, stable_id, to_pla
 class LocalState:
     def __init__(self, home: Path | None = None, team_home: Path | None = None):
         self.paths = ContextPaths(home, team_home)
+        configure_dns_fallback_cache(self.paths.dns_fallback_cache)
         self.store = JsonStore(self.paths)
         self.ensure_defaults()
 

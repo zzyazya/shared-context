@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
   ArrowDownLeft,
   ArrowLeft,
   ArrowRight,
@@ -62,7 +64,7 @@ interface InboxCacheSnapshot {
   items: InboxItem[];
   total: number;
   hasMore: boolean;
-  counts: { all: number; pending: number; acknowledged: number; resolved: number; replied: number };
+  counts: { all: number; pending: number; acknowledged: number; resolved: number; replied: number; archived: number };
   directionCounts: { all: number; received: number; sent: number };
   receivedPendingCount: number;
 }
@@ -117,6 +119,7 @@ function InboxView({ tab }: ModuleViewProps) {
   const [direction, setDirection] = useState<DirectionFilter>(initialDirection);
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [hasRepliesOnly, setHasRepliesOnly] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebouncedValue(search, 280);
   const [selectedId, setSelectedId] = useState<string>(tab.params?.selected || "");
@@ -125,11 +128,13 @@ function InboxView({ tab }: ModuleViewProps) {
   const [items, setItems] = useState<InboxItem[]>([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
-  const [counts, setCounts] = useState({ all: 0, pending: 0, acknowledged: 0, resolved: 0, replied: 0 });
+  const [counts, setCounts] = useState({ all: 0, pending: 0, acknowledged: 0, resolved: 0, replied: 0, archived: 0 });
   const [directionCounts, setDirectionCounts] = useState({ all: 0, received: 0, sent: 0 });
   const [receivedPendingCount, setReceivedPendingCount] = useState(0);
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [archivingId, setArchivingId] = useState("");
+  const [archivingResolved, setArchivingResolved] = useState(false);
   const reqSeqRef = useRef(0);
 
   const [detail, setDetail] = useState<HandoffDetail | null>(null);
@@ -197,6 +202,7 @@ function InboxView({ tab }: ModuleViewProps) {
       setDirection("all");
       setFilter("all");
       setHasRepliesOnly(false);
+      setShowArchived(false);
     }
   }, [tab.params?.selected, tab.params?.focusReply]);
 
@@ -234,8 +240,9 @@ function InboxView({ tab }: ModuleViewProps) {
   }, []);
 
   const cacheKey = useMemo(
-    () => `inbox:${direction}:${filter}:r${hasRepliesOnly ? 1 : 0}:${debouncedSearch.trim()}:v${inboxVersion}`,
-    [direction, filter, hasRepliesOnly, debouncedSearch, inboxVersion],
+    () =>
+      `inbox:${direction}:${showArchived ? "archived" : filter}:r${hasRepliesOnly ? 1 : 0}:${debouncedSearch.trim()}:v${inboxVersion}`,
+    [direction, showArchived, filter, hasRepliesOnly, debouncedSearch, inboxVersion],
   );
 
   const loadInboxPage = useCallback(
@@ -258,8 +265,9 @@ function InboxView({ tab }: ModuleViewProps) {
       try {
         const res = await api.teamInbox({
           direction,
-          status: filter,
-          hasReplies: hasRepliesOnly,
+          status: showArchived ? "all" : filter,
+          hasReplies: showArchived ? false : hasRepliesOnly,
+          archived: showArchived ? "archived" : "active",
           q: debouncedSearch.trim(),
           offset,
           limit: PAGE_SIZE,
@@ -283,6 +291,7 @@ function InboxView({ tab }: ModuleViewProps) {
             acknowledged: res.acknowledged_count ?? 0,
             resolved: res.resolved_count ?? 0,
             replied: res.replied_count ?? 0,
+            archived: res.archived_count ?? 0,
           };
           const nextDirCounts = {
             all: res.direction_counts?.all ?? nextCounts.all,
@@ -300,7 +309,7 @@ function InboxView({ tab }: ModuleViewProps) {
           setInboxCounts(
             nextReceivedPending,
             nextDirCounts.all,
-            direction === "all" && filter === "all" && !hasRepliesOnly && !debouncedSearch.trim()
+            !showArchived && direction === "all" && filter === "all" && !hasRepliesOnly && !debouncedSearch.trim()
               ? deduped.slice(0, 6)
               : undefined,
           );
@@ -320,7 +329,7 @@ function InboxView({ tab }: ModuleViewProps) {
         }
       }
     },
-    [cacheKey, direction, debouncedSearch, filter, hasRepliesOnly, items, setInboxCounts],
+    [cacheKey, direction, debouncedSearch, filter, hasRepliesOnly, showArchived, items, setInboxCounts],
   );
 
   useEffect(() => {
@@ -475,6 +484,76 @@ function InboxView({ tab }: ModuleViewProps) {
       }
     } finally {
       setUpdatingStatus("");
+    }
+  };
+
+  const handleArchive = async (handoffId: string, nextArchived: boolean) => {
+    if (!handoffId) return;
+    setArchivingId(handoffId);
+    try {
+      const res = await api.teamInboxArchive({ handoff_id: handoffId, archived: nextArchived });
+      if (res.status === "ok") {
+        // Advance selection smoothly if the archived/unarchived item disappears from current view
+        if (handoffId === selectedId && ((nextArchived && !showArchived) || (!nextArchived && showArchived))) {
+          const idx = items.findIndex((it) => it.handoff_id === handoffId);
+          const remaining = items.filter((it) => it.handoff_id !== handoffId);
+          const nextItem = remaining[idx] || remaining[idx - 1] || null;
+          setSelectedId(nextItem ? nextItem.handoff_id : "");
+        }
+        notify(
+          nextArchived ? "已归档该协作记录（仅影响本人视图）" : "已取消归档，恢复到主列表",
+          "success",
+          nextArchived
+            ? { label: "撤销", onClick: () => void handleArchive(handoffId, false) }
+            : undefined,
+        );
+        await Promise.all([
+          refreshInbox(),
+          handoffId === selectedId && ((nextArchived && showArchived) || (!nextArchived && !showArchived))
+            ? loadDetail(handoffId)
+            : Promise.resolve(),
+          nextArchived ? dismissHandoffNotifications(handoffId) : Promise.resolve(),
+        ]);
+      } else {
+        notify(String(res.error || "归档操作失败"), "danger");
+      }
+    } finally {
+      setArchivingId("");
+    }
+  };
+
+  const handleArchiveResolved = async () => {
+    if (archivingResolved || counts.resolved <= 0) return;
+    setArchivingResolved(true);
+    try {
+      const res = await api.teamInboxArchive({ archive_resolved: true, direction });
+      if (res.status === "ok") {
+        const n = res.updated_count ?? 0;
+        const archivedSet = new Set(res.handoff_ids || []);
+        if (selectedId && archivedSet.has(selectedId)) {
+          const remaining = items.filter((it) => !archivedSet.has(it.handoff_id));
+          setSelectedId(remaining[0]?.handoff_id || "");
+        }
+        notify(
+          n > 0 ? `已批量归档 ${n} 条已解决协作记录` : "当前没有可归档的已解决记录",
+          n > 0 ? "success" : "info",
+          n > 0
+            ? {
+                label: "查看已归档",
+                onClick: () => {
+                  setFilter("all");
+                  setHasRepliesOnly(false);
+                  setShowArchived(true);
+                },
+              }
+            : undefined,
+        );
+        await Promise.all([refreshInbox(), refreshNotifications()]);
+      } else {
+        notify(String(res.error || "批量归档失败"), "danger");
+      }
+    } finally {
+      setArchivingResolved(false);
     }
   };
 
@@ -655,12 +734,13 @@ function InboxView({ tab }: ModuleViewProps) {
               acknowledged: `已确认 (${counts.acknowledged})`,
               resolved: `已解决 (${counts.resolved})`,
             };
-            const isActive = !hasRepliesOnly && filter === f;
+            const isActive = !showArchived && !hasRepliesOnly && filter === f;
             return (
               <button
                 key={f}
                 type="button"
                 onClick={() => {
+                  setShowArchived(false);
                   setHasRepliesOnly(false);
                   setFilter(f);
                 }}
@@ -677,15 +757,16 @@ function InboxView({ tab }: ModuleViewProps) {
           <button
             type="button"
             onClick={() => {
-              if (hasRepliesOnly) {
+              if (!showArchived && hasRepliesOnly) {
                 setHasRepliesOnly(false);
               } else {
+                setShowArchived(false);
                 setFilter("all");
                 setHasRepliesOnly(true);
               }
             }}
             className={`px-2 py-1 rounded-md text-xs cursor-pointer transition-colors inline-flex items-center gap-1 ${
-              hasRepliesOnly
+              !showArchived && hasRepliesOnly
                 ? "bg-emerald-500/15 text-emerald-400 font-medium"
                 : "text-[var(--text-muted)] hover:text-[var(--text)]"
             }`}
@@ -694,6 +775,39 @@ function InboxView({ tab }: ModuleViewProps) {
             <MessageSquareReply className="w-3 h-3" />
             有回复 ({counts.replied})
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (showArchived) {
+                setShowArchived(false);
+              } else {
+                setFilter("all");
+                setHasRepliesOnly(false);
+                setShowArchived(true);
+              }
+            }}
+            className={`px-2 py-1 rounded-md text-xs cursor-pointer transition-colors inline-flex items-center gap-1 ${
+              showArchived
+                ? "bg-amber-500/15 text-amber-400 font-medium"
+                : "text-[var(--text-muted)] hover:text-[var(--text)]"
+            }`}
+            title="查看已归档的历史协作记录（随时可恢复）"
+          >
+            <Archive className="w-3 h-3" />
+            已归档 ({counts.archived})
+          </button>
+          {!showArchived && counts.resolved > 0 && (
+            <button
+              type="button"
+              disabled={archivingResolved}
+              onClick={() => void handleArchiveResolved()}
+              className="ml-auto px-2 py-1 rounded-md text-[11px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] transition-colors inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              title="将当前方向下所有已解决的协作记录一键归档"
+            >
+              <Archive className="w-3 h-3" />
+              {archivingResolved ? "归档中…" : "归档已解决"}
+            </button>
+          )}
         </div>
       </div>
 
@@ -702,28 +816,31 @@ function InboxView({ tab }: ModuleViewProps) {
           <Spinner label="按页加载同步记录…" />
         ) : filtered.length === 0 ? (
           <EmptyState
-            icon={<Inbox className="w-8 h-8" />}
+            icon={showArchived ? <Archive className="w-8 h-8" /> : <Inbox className="w-8 h-8" />}
             title={
-              direction === "sent" && filter === "all" && !hasRepliesOnly && !search.trim()
-                ? "暂无我发出的同步记录"
-                : hasRepliesOnly
-                  ? "暂无包含回复的同步记录"
-                  : filter === "pending"
-                    ? "当前没有待处理的同步记录"
-                    : "暂无匹配的同步记录"
+              showArchived
+                ? "暂无已归档的同步记录"
+                : direction === "sent" && filter === "all" && !hasRepliesOnly && !search.trim()
+                  ? "暂无我发出的同步记录"
+                  : hasRepliesOnly
+                    ? "暂无包含回复的同步记录"
+                    : filter === "pending"
+                      ? "当前没有待处理的同步记录"
+                      : "暂无匹配的同步记录"
             }
             action={
-              filter !== "all" || hasRepliesOnly || search.trim() ? (
+              showArchived || filter !== "all" || hasRepliesOnly || search.trim() ? (
                 <Button
                   size="xs"
                   variant="secondary"
                   onClick={() => {
+                    setShowArchived(false);
                     setFilter("all");
                     setHasRepliesOnly(false);
                     setSearch("");
                   }}
                 >
-                  显示全部记录
+                  返回活跃列表
                 </Button>
               ) : undefined
             }
@@ -768,7 +885,7 @@ function InboxView({ tab }: ModuleViewProps) {
                       jumpToHandoff(item.handoff_id);
                     }
                   }}
-                  className={`relative w-full text-left px-4 py-3.5 cursor-pointer transition-colors outline-none ${
+                  className={`group/row relative w-full text-left px-4 py-3.5 cursor-pointer transition-colors outline-none ${
                     active ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
                   }`}
                 >
@@ -777,7 +894,7 @@ function InboxView({ tab }: ModuleViewProps) {
                   )}
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      {showUnreadDot && (
+                      {showUnreadDot && !item.archived && (
                         <span className="w-2 h-2 rounded-full bg-[var(--accent)] shrink-0" />
                       )}
                       <span
@@ -805,13 +922,32 @@ function InboxView({ tab }: ModuleViewProps) {
                         {item.title}
                       </span>
                     </div>
-                    <span className="text-xs font-mono text-[var(--text-muted)] shrink-0">
-                      {activityTime}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={archivingId === item.handoff_id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleArchive(item.handoff_id, !item.archived);
+                        }}
+                        className="opacity-0 group-hover/row:opacity-100 focus:opacity-100 p-1 rounded hover:bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)] transition-opacity cursor-pointer disabled:opacity-40"
+                        title={item.archived ? "取消归档（恢复到主列表）" : "归档此记录"}
+                      >
+                        {item.archived ? (
+                          <ArchiveRestore className="w-3.5 h-3.5 text-amber-400" />
+                        ) : (
+                          <Archive className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      <span className="text-xs font-mono text-[var(--text-muted)]">
+                        {activityTime}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 mt-2">
                     <Badge tone={st.tone}>{multiSentLabel}</Badge>
+                    {item.archived && <Badge tone="warning">已归档</Badge>}
                     <Badge tone="neutral">
                       {MODE_LABELS[item.collaboration_mode] || item.collaboration_mode}
                     </Badge>
@@ -944,6 +1080,7 @@ function InboxView({ tab }: ModuleViewProps) {
                 <Badge tone={(STATUS_META[detail.recipient_status] || STATUS_META.pending).tone}>
                   {(STATUS_META[detail.recipient_status] || STATUS_META.pending).label}
                 </Badge>
+                {detail.archived && <Badge tone="warning">已归档</Badge>}
                 <Badge tone="neutral">
                   {MODE_LABELS[detail.collaboration_mode] || detail.collaboration_mode}
                 </Badge>
@@ -977,31 +1114,50 @@ function InboxView({ tab }: ModuleViewProps) {
               </div>
             </div>
 
-            {detail.is_recipient !== false && (
-              <div className="flex items-center gap-1.5 shrink-0">
-                {detail.recipient_status !== "acknowledged" &&
-                  detail.recipient_status !== "resolved" && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              {detail.is_recipient !== false && (
+                <>
+                  {detail.recipient_status !== "acknowledged" &&
+                    detail.recipient_status !== "resolved" && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={updatingStatus === "acknowledged"}
+                        onClick={() => void handleStatus("acknowledged")}
+                      >
+                        <Check className="w-3.5 h-3.5" /> 确认接收
+                      </Button>
+                    )}
+                  {detail.recipient_status !== "resolved" && (
                     <Button
                       size="sm"
-                      variant="secondary"
-                      loading={updatingStatus === "acknowledged"}
-                      onClick={() => void handleStatus("acknowledged")}
+                      variant="primary"
+                      loading={updatingStatus === "resolved"}
+                      onClick={() => void handleStatus("resolved")}
                     >
-                      <Check className="w-3.5 h-3.5" /> 确认接收
+                      <CheckCircle2 className="w-3.5 h-3.5" /> 标记已解决
                     </Button>
                   )}
-                {detail.recipient_status !== "resolved" && (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={updatingStatus === "resolved"}
-                    onClick={() => void handleStatus("resolved")}
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" /> 标记已解决
-                  </Button>
+                </>
+              )}
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={archivingId === detail.handoff_id}
+                onClick={() => void handleArchive(detail.handoff_id, !detail.archived)}
+                title={detail.archived ? "恢复到活跃协作列表" : "归档收纳（仅影响本人视图，有新回复会自动重新浮现）"}
+              >
+                {detail.archived ? (
+                  <>
+                    <ArchiveRestore className="w-3.5 h-3.5" /> 取消归档
+                  </>
+                ) : (
+                  <>
+                    <Archive className="w-3.5 h-3.5" /> 归档
+                  </>
                 )}
-              </div>
-            )}
+              </Button>
+            </div>
           </div>
         </div>
 
